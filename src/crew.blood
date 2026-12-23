@@ -106,6 +106,7 @@ priv struct Slots {
     sleepers: u64
     boss_waits: bool
     closed: bool
+    /// Windows that nobody needs any more.
     spare: Vec<Vec<u8>>
 }
 
@@ -172,6 +173,8 @@ pub fn Crew.finish(c: Crew, move done: Done) {
     let (wake, boss) = c.all.with { mut s =>
         if given.take() is .Some(d) {
             let i = d.id % SLOTS
+            let d = d
+            if d.window.len() > 0 { s.spare.push(std.mem.take(mut d.window)) }
             s.slots[i].state = .Done
             s.slots[i].done = .Some(d)
         }
@@ -218,6 +221,9 @@ pub fn Crew.reap(c: Crew) -> Vec<Done> {
         out
     }
 }
+
+/// The windows of jobs that are done, whether or not those before them are.
+pub fn Crew.windows(c: Crew) -> Vec<Vec<u8>> { c.all.with { mut s => std.mem.take(mut s.spare) } }
 
 /// How many jobs nobody works on yet.
 pub fn Crew.waiting(c: Crew) -> u64 {

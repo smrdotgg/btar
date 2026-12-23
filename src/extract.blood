@@ -105,7 +105,10 @@ priv fn conduct(mut p: btar.plan.Planner, crew: btar.crew.Crew, rules: btar.plac
     }
 }
 
-priv fn report(mut p: btar.plan.Planner, crew: btar.crew.Crew) needs { btar.report.Report } { for d in move crew.reap() { take_in(mut p, d) } }
+priv fn report(mut p: btar.plan.Planner, crew: btar.crew.Crew) needs { btar.report.Report } {
+    for w in move crew.windows() { p.reader.source.spare.push(w) }
+    for d in move crew.reap() { take_in(mut p, d) }
+}
 
 /// Do a job, or wait for one to be done. False if there's none left.
 priv fn lend(crew: btar.crew.Crew, mut w: btar.crew.Worker, rules: btar.place.Rules, log: Shared<std.sync.Mutex<Vec<btar.report.Event>>>) -> bool needs { btar.place.Placing } {

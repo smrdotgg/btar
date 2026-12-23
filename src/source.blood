@@ -291,7 +291,8 @@ pub fn Source.move_on(mut s: Source, size: u64) {
     if next.len() < size || next.len() < have { next = std.Vec.zeroed_u8(std.num.max<u64>(size, have)) }
     let _ = std.slice.copy_bytes(mut next[0..have], s.data[s.at..s.end])
     let old = std.mem.replace(mut s.data, move next)
-    if s.keep { s.old.push(old) }
+    // There's none after a jump.
+    if s.keep && old.len() > 0 { s.old.push(old) }
     s.base += s.at
     s.at = 0
     s.end = have
