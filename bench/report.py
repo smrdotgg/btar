@@ -23,8 +23,12 @@ def load(folder):
     return out
 
 
-def cell(row, base):
-    return f"{row['median']:.2f}" + (f" ({row['median'] / base:.1f}×)" if base else "") if row else ""
+def cell(row, ours, least):
+    """A time, in bold if it's the least of its line."""
+    if not row:
+        return ""
+    time = f"{row['median'] * 1000:.0f} ms" if row["median"] < 0.02 else f"{row['median']:.2f}"
+    return (f"**{time}**" if row["median"] == least else time) + (f" ({row['median'] / ours:.1f}×)" if row["tool"] != "btar" else "")
 
 
 def table(run):
@@ -34,11 +38,13 @@ def table(run):
         rows = {r["tool"]: r for r in run["rows"] if r["task"] == task}
         if "btar" not in rows:
             continue
-        ours = rows.pop("btar")["median"]
+        btar = rows.pop("btar")
         gnu = min((r for t, r in rows.items() if t.startswith("GNU tar")), key=lambda r: r["median"], default=None)
         others = [r for t, r in rows.items() if not t.startswith("GNU tar") and t != "bsdtar" and r["result"] == ""]
         best = min(others, key=lambda r: r["median"], default=None)
-        lines.append(f"| {name} | **{ours:.2f}** | {cell(gnu, ours)} | {cell(rows.get('bsdtar'), ours)} | " + (f"{cell(best, ours)}, {best['tool']}" if best else "") + " |")
+        shown = [btar, gnu, rows.get("bsdtar"), best]
+        least = min(r["median"] for r in shown if r)
+        lines.append(f"| {name} | " + " | ".join(cell(r, btar["median"], least) for r in shown) + (f", {best['tool']}" if best else "") + " |")
     return "\n".join(lines)
 
 
