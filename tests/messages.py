@@ -150,6 +150,7 @@ STEPS["losing"] = "$ mkdir a e; echo x > a/f; tar -cf y.tar a\n" + "\n".join(f"$
         "-vf w.tar --delete a/f", "-xf y.tar -C e --to-command=cat", "--show-defaults", "--show-snapshot-field-ranges", "--version", "--help", "--usage")] + [
     "-cf w.tar /dev/null 2>&-", "-cf w.tar /dev/null 2>/dev/full", "-cvf w.tar gone a 2>&-", "-cf w.tar a --totals 2>&-", "-tf y.tar --checkpoint=1 2>/dev/full", "-tf y.tar --checkpoint=1 --checkpoint-action=totals 2>&-",
     "-xOvf y.tar 2>&-", "-tvf y.tar <&- >&- 2>&-", "-cvf w.tar a <&- >&- 2>&-", "-tf - <&-", "-cf w.tar a <&-", "-xwf y.tar <&-", "-xvf y.tar -C e <&- 2>&-"])
+STEPS["losing"] += "\n$ [ -e /dev/full ] || exit 0; exec 2>&1; mkdir z; cd z; rmdir ../z; tar -cvf ../z.tar .; echo $?; tar -xf ../y.tar; echo $?"
 
 
 def header(name, kind=b"0", size=0, link=b"", more=()):

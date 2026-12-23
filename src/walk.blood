@@ -629,7 +629,8 @@ pub fn read_directory(fd: i32, mut chunk: std.bytes.Bytes) -> btar.board.Entries
         Option<std.os.Errno>.None
     } catch { e => .Some(e) }
     let _ = d.into_raw()
-    if failed is .Some(e) { fail e }
+    // There's nothing left in a directory that was deleted meanwhile.
+    if failed is .Some(e) { if e.code != std.os.ENOENT { fail e } }
     all
 }
 
