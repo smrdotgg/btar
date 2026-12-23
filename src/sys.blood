@@ -28,6 +28,7 @@ pub shareable extern service Sys {
     fn clock_gettime(clock: i32, mut at: Moment) -> i32 = "clock_gettime";
     fn umask(mask: u32) -> u32 = "umask";
     fn getpid() -> u32 = "getpid";
+    fn getppid() -> u32 = "getppid";
     fn geteuid() -> u32 = "geteuid";
     fn getegid() -> u32 = "getegid";
     fn isatty(fd: i32) -> i32 = "isatty";
@@ -153,6 +154,22 @@ pub fn readable(fd: i32) -> bool needs { Sys } {
 
 /// The same, but it waits for up to a tenth of a second.
 pub fn readable_soon(fd: i32) -> bool needs { Sys } { soon(fd, 1) }
+
+/// Whether the process that started this one can also read from the pipe that `st` is about. If so, it may want
+/// what comes after what we're there for.
+pub fn shared(st: std.sys.CStat) -> bool needs { Sys, std.os.Libc } {
+    if !std.os.linux() { return true }
+    let parent = Sys.getppid()
+    for i in 0..10 {
+        let path = "/proc/$parent/fd/$i"
+        let there = try { std.os.stat_bytes(std.bytes.of_str(path))? } catch { e => if e.code == std.os.ENOENT { continue } else { return true } }
+        if std.sys.stat_ino(there) != std.sys.stat_ino(st) || std.sys.stat_dev(there) != std.sys.stat_dev(st) { continue }
+        // It may be the other end.
+        let end = std.os.lstat_bytes(std.bytes.of_str(path)) ?? there
+        if std.sys.stat_mode(end) & 0o400 != 0 { return true }
+    }
+    false
+}
 
 /// Whether `fd` takes a few bytes without a wait. This also waits for up to a tenth of a second.
 pub fn writable_soon(fd: i32) -> bool needs { Sys } { soon(fd, 4) }

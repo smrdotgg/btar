@@ -164,6 +164,14 @@ STEPS["changing"] = "$ mkdir -p t/d; echo 1 > t/f; echo 2 > t/d/g\n" + "\n".join
     ("touch t/new", ""), ("touch t/d/new", ""), ("touch t/new t/d/new", "--warning=no-file-changed"), ("touch t/new t/d/new", "--ignore-failed-read"), ("chmod 700 t", "-b1"), ("chmod 700 t", ""), ("ln t/f f; touch -d 2020-01-01T00:00:00Z t", "") if sys.platform != "darwin" else ("ln t/f f", ""), ("rm f", ""), ("touch t/d/new", "t/f"), ("rm t/d/new", "--exclude-tag=g"),
     ("mv t/f t/g", ""), ("touch t/d/h", "--remove-files; ls t")))
 
+# Someone else may read what comes after an archive, and whoever writes it should get to the end of its last record.
+STEPS["sharing"] = "$ mkdir e; head -c 30000 /dev/zero > z; tar -cf 1.tar a:b z p:p; tar -cf 2.tar -b 7 d:d; tar -cf 3.tar s:s; cat 1.tar 2.tar 3.tar > all.tar\n$ gzip < all.tar > all.gz; (tar -tzf -; echo $?; cat | cksum) < all.gz; cat all.gz | (tar -tzf -; echo $?; cat | cksum)\n" + "\n".join(
+    f"$ exec 2>&1; {before}(for i in 1 2; do tar {o}; echo $?; done; cat | cksum){after}" for o in (
+        "-tf -", "-xvf - -C e", "-xOf -", "-dvf -", "-tvRf -", "-tMf -", "-tb7f -", "-tb1f -", "-tf - z", "-tf - no:pe", "-tf - --occurrence=1 z", "-xf - -C e --to-command=cat", "-tf - --totals=USR1", "--test-label -f -")
+    for before, after in (("cat all.tar | ", ""), ("", " < all.tar"))) + "\n" + "\n".join(
+    f"$ exec 2>&1; (head -c {n} 3.tar; sleep 0.1; tail -c +{n + 1} 3.tar || echo broken) | tar {o}; echo $?" for n in (1024, 1536, 2048) for o in (
+        "-tf -", "-xvf - -C e", "-xOf -", "-df -", "-tMf -", "-xMf - -C e", "-tf - no:pe", "-tf - --occurrence=1 s:s", "--test-label -f -", "-Af 1.tar /dev/stdin"))
+
 
 def header(name, kind=b"0", size=0, link=b"", more=()):
     h = bytearray(512)

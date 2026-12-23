@@ -25,6 +25,13 @@ pub struct Source {
     /// How large the next one may be, which doubles up to `most`.
     priv window: u64 = EARLY
     pub most: u64 = WINDOW
+    /// Where the archive starts in the file.
+    pub start: u64 = 0
+    /// Whether what comes after the archive is for someone else, who reads from the same pipe. Then we read no
+    /// more than the records that go up to `known`, where something of the archive is, and to what's needed.
+    priv shared: bool = false
+    pub known: u64 = 0
+    priv limit: u64 = 0
     /// Windows that are free to be used.
     pub spare: Vec<Vec<u8>> = []
     /// The size of the archive when we last asked, if it's a file.
@@ -105,8 +112,10 @@ pub fn on(fd: i32, move far: Option<btar.far.Passage>, name: Vec<u8>, o: btar.op
     let base: u64 = if fd == 0 && regular { (btar.sys.Sys.lseek(0, 0, 1) ?? 0).to_u64() } else { 0 }
     let s = Source { fd, name: name.clone(), record: o.blocking * 512, seekable: far is .None && (o.seek ?? regular), regular, ahead: base, data: [], keep: o.mode is .Extract | .Compare }
     s.origin(base)
+    s.shared = (std.sys.stat_mode(st) & 0o170000 is 0o010000 | 0o140000) && btar.sys.shared(st)
     if o.multi_volume {
         s.volumes.push(btar.volumes.Reader.new(o, fd, far.take(), !unpack)?)
+        s.volumes[0].shared = s.shared || fd == 0
         s.seekable = false
         s.regular = false
     }
@@ -175,19 +184,38 @@ pub fn Source.route(mut s: Source) -> Option<btar.scouts.Route> needs { btar.sys
 pub fn Source.finish(mut s: Source, early: bool) needs { btar.unpack.Unpacking, btar.child.Spawn } fails { btar.report.Stop } {
     if s.pumped {
         while !early && !s.ended {
-            // The window may have been given away.
-            s.base += s.end
-            s.at = 0
-            s.end = 0
+            s.empty()
             let _ = s.pull(1)?
         }
         if s.failed { fail btar.report.gone() }
         if !early { s.arrived()? }
-        return
+    } else {
+        if s.unpacker.len() > 0 { s.unpacker[0].finish(early)? }
+        if s.volumes.len() > 0 { s.volumes[0].finish() }
+        if s.packed() && !early { s.arrived()? }
     }
-    if s.unpacker.len() > 0 { s.unpacker[0].finish(early)? }
-    if s.volumes.len() > 0 { s.volumes[0].finish() }
-    if s.packed() && !early { s.arrived()? }
+    s.leave()?
+}
+
+/// Leave the last record behind, but nothing else: what comes after the archive may be for someone else.
+pub fn Source.leave(mut s: Source) needs { btar.unpack.Unpacking } fails { btar.report.Stop } {
+    let to = s.whole(s.place())
+    if s.regular {
+        if s.fd != 0 { return }
+        let end = btar.sys.Sys.lseek(0, 0, 2) ?? 0
+        if !s.packed() && to.to_i64() < end { let _ = btar.sys.Sys.lseek(0, to.to_i64(), 0) ?? 0 }
+    } else if !s.packed() && s.volumes.len() == 0 && s.far.is_none() {
+        // Someone may still be writing it, who shouldn't find that nobody reads it.
+        if s.data.len() == 0 { s.empty() }
+        if to > s.ahead { let _ = s.need(s.held() + to - s.ahead)? }
+    }
+}
+
+/// Leave what's in the window, which may have been given away.
+priv fn Source.empty(mut s: Source) {
+    s.base += s.end
+    s.at = 0
+    s.end = 0
 }
 
 /// Complain if there's no more of the archive because the way to another machine broke off.
@@ -207,7 +235,7 @@ priv fn Source.arrived(mut s: Source) needs { btar.unpack.Unpacking } fails { bt
 pub fn Source.packed(s: Source) -> bool { s.pumped || s.unpacker.len() > 0 }
 
 /// Count from where the file is now.
-priv fn Source.origin(mut s: Source, at: u64) { s.base = at }
+priv fn Source.origin(mut s: Source, at: u64) { s.start = at; s.base = at }
 
 /// Bytes from here on that are in the window.
 @inline
@@ -229,7 +257,8 @@ priv fn Source.fill(mut s: Source, n: u64) -> bool needs { btar.unpack.Unpacking
     if s.ended { return false }
     s.save()
     if s.pumped { return s.pull(n)? }
-    let size = std.num.max<u64>(WINDOW, n + n / 2)
+    s.limit = s.whole(std.num.max<u64>(s.known + 1, s.place() + n))
+    let size = std.num.max<u64>(if s.regular { WINDOW } else { std.num.max<u64>(WINDOW, s.record) }, n + n / 2)
     let room = s.data.len() - s.end
     if room >= s.data.len() / 8 && room > 0 && room >= n - have && (s.regular || room >= s.record) {
         // What came last was short, so go on with this window.
@@ -327,15 +356,16 @@ pub fn Source.move_on(mut s: Source, size: u64) {
 
 /// Whether so little is left that it isn't worth starting threads for.
 pub fn Source.nearly_done(mut s: Source) -> bool needs { std.os.Libc } {
-    if s.regular { !s.reaches(s.ahead + ALONE) } else { s.ahead < WINDOW }
+    if s.regular && s.seekable { !s.reaches(s.ahead + ALONE) } else { s.ahead < WINDOW }
 }
 
 /// The size for a new window.
 pub fn Source.next(mut s: Source) -> u64 needs { std.os.Libc } {
     let size = s.window
     s.window = std.num.min<u64>(size * 2, s.most)
-    if s.regular && s.reaches(s.ahead + 1) { size = std.num.min<u64>(size, std.num.max<u64>((s.size - s.ahead) / 16, EARLY)) }
-    size
+    // Tapes want to be asked for whole records.
+    if !s.regular { return std.num.max<u64>(size, s.held() + s.record) }
+    if s.reaches(s.ahead + 1) { std.num.min<u64>(size, std.num.max<u64>((s.size - s.ahead) / 16, EARLY)) } else { size }
 }
 
 /// Read more of the archive into the window, from `at` on.
@@ -365,6 +395,7 @@ priv fn Source.read_at(mut s: Source, at: u64) -> u64 needs { btar.unpack.Unpack
             size = std.num.min<u64>(size, at + (to - to % PEEK - s.ahead))
             s.pace *= 4
         }
+        if s.shared { size = std.num.min<u64>(size, at + s.limit - s.ahead) }
         if s.tally.asked() && !s.seekable { while !btar.sys.readable_soon(s.fd) { s.tally.answer(s.ahead, 0) } }
         let started = if jumped { btar.sys.ticks() } else { 0 }
         let failed: Option<std.os.Errno> = .None
@@ -407,6 +438,9 @@ pub fn Source.jump(mut s: Source, place: u64) {
 
 /// Take note of how far we are.
 pub fn Source.count(mut s: Source) needs { btar.report.Report } { s.tally.read(s.place()) }
+
+/// The number of the block where we are.
+pub fn Source.block(s: Source) -> u64 { (s.place() - s.start) / 512 }
 
 /// Move `n` bytes on. False if the archive ends before that.
 pub fn Source.skip(mut s: Source, n: u64) -> bool needs { btar.unpack.Unpacking } fails { btar.report.Stop } {
@@ -457,10 +491,13 @@ priv fn Source.leap(mut s: Source, n: u64) -> bool needs { btar.unpack.Unpacking
 /// The archive ends before `n` bytes after `start`. GNU tar has its own words for that if it would
 /// have jumped from a short last record.
 priv fn Source.lacks(s: Source, start: u64, n: u64) -> bool needs { btar.report.Report } fails { btar.report.Stop } {
-    let record = (start / s.record + 1) * s.record
+    let record = s.whole(start + 1)
     if s.seekable && record > s.ahead && start + n >= record + s.record { fail btar.report.fatal(b"rmtlseek not stopped at a record boundary") }
     false
 }
 
 /// The bytes in all records so far.
-pub fn Source.records(s: Source) -> u64 { (s.place() + s.record - 1) / s.record * s.record }
+pub fn Source.records(s: Source) -> u64 { s.whole(s.place()) - s.start }
+
+/// Where the record ends that has the byte before `place`.
+priv fn Source.whole(s: Source, place: u64) -> u64 { s.start + (place - s.start + s.record - 1) / s.record * s.record }

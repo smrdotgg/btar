@@ -30,7 +30,7 @@ pub fn list(o: btar.options.Options, move source: btar.source.Source, started: i
             out.clear()
             if brief { btar.report.Report.push_name(mut out, m.name); out.push_byte('\n') } else { lister.push(mut out, btar.listing.Line {
                 meta: m.meta, user: m.user.clone(), group: m.group.clone(), name: if !o.show_transformed { m.name.clone() } else if m.meta.kind == 'V' { name.clone() } else { btar.names.placed(o.top_level, name) }, outside: o.show_transformed && btar.names.trimmed(m.name) < m.name.len(),
-                link: link.clone(), block: m.header_at / 512, offset: m.offset, mark: btar.attributes.mark(o, m.records),
+                link: link.clone(), block: (m.header_at - r.source.start) / 512, offset: m.offset, mark: btar.attributes.mark(o, m.records),
             }) }
             if o.verbose > 1 { btar.attributes.describe(o, m.records, mut out) }
             btar.report.Report.print(out.view_of())
@@ -70,6 +70,8 @@ pub fn test_label(o: btar.options.Options, move source: btar.source.Source) need
     r.check_label(o)?
     if !r.source.need(512)? { if !r.source.packed() { btar.report.failure(b"This does not look like a tar archive") }; r.source.finish(false)?; return }
     let label = r.label()?
+    let _ = r.source.skip(512)?
+    r.source.leave()?
     let names: u64 = 0
     let hit = false
     for item in o.items { if item is .Name { text, flags, .. } {

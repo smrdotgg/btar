@@ -558,6 +558,8 @@ pub struct Reader {
     endless: bool
     /// Whether there needn't be anything yet, as more is to be written.
     fresh: bool
+    /// Whether what comes after the archive is for someone else, so that we should read one record at a time.
+    pub shared: bool = false
 }
 
 pub fn Reader.new(o: btar.options.Options, fd: i32, move way: Option<btar.far.Passage>, writing: bool) -> Reader needs { Spreading, std.sys.Env } fails { btar.report.Stop } {
@@ -593,11 +595,15 @@ priv fn Reader.refill(mut r: Reader) -> bool needs { Spreading } fails { btar.re
     true
 }
 
+/// How much of this volume was read.
+priv fn Reader.read_of(r: Reader) -> u64 { r.extra + r.place - r.began + r.filled - r.end }
+
 /// See to it that `n` bytes are there. False if the volume ends before that.
 priv fn Reader.have(mut r: Reader, n: u64) -> bool needs { Spreading } fails { btar.report.Stop } {
     while r.filled < n {
         let size = r.data.len()
         if n > size { return false }
+        if r.shared { size = std.num.min<u64>(size, r.filled + r.record - r.read_of() % r.record) }
         let got = try { std.os.Libc.read(r.fd, mut r.data[r.filled..size])?.to_u64() } catch {
             e => {
                 if e.code == std.os.EINTR { continue }
@@ -713,8 +719,16 @@ priv fn Reader.fits(r: Reader, part: Option<(Vec<u8>, u64, u64)>) -> bool needs 
     false
 }
 
-/// Keep the number of the last volume.
-pub fn Reader.finish(r: Reader) needs { Spreading } { save_number(r.shelf.file, r.shelf.number) }
+/// Read the last record to its end, as someone may still be writing it, and keep the number of the last volume.
+pub fn Reader.finish(mut r: Reader) needs { Spreading } {
+    let read = r.read_of()
+    while r.shelf.way.is_none() && read % r.record != 0 {
+        let got = std.os.Libc.read(r.fd, mut r.data) ?? 0
+        if got <= 0 { break }
+        read += got.to_u64()
+    }
+    save_number(r.shelf.file, r.shelf.number)
+}
 
 /// Go on writing at `end`, where the archive is to have more members.
 pub fn Reader.writer(move r: Reader, o: btar.options.Options, end: u64) -> Writer needs { Spreading } fails { btar.report.Stop } {

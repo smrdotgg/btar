@@ -339,7 +339,7 @@ priv fn Planner.choose(mut p: Planner) -> bool needs { Planning } fails { btar.r
         if p.o.verify { out.push_str("Verify ") }
         p.lister.push(mut out, btar.listing.Line {
             meta: p.m.meta, user: p.m.user.clone(), group: p.m.group.clone(), name: if p.o.show_transformed { if kind == 'V' { p.name.clone() } else { btar.names.placed(p.o.top_level, p.name) } } else { p.m.name.clone() }, outside: p.o.show_transformed && btar.names.trimmed(p.m.name) < p.m.name.len(),
-            link: p.link.clone(), block: p.m.header_at / BLOCK + (if p.o.verify { 0 } else { 1 }), offset: p.m.offset, mark: btar.attributes.mark(p.o, p.m.records),
+            link: p.link.clone(), block: (p.m.header_at - p.reader.source.start) / BLOCK + (if p.o.verify { 0 } else { 1 }), offset: p.m.offset, mark: btar.attributes.mark(p.o, p.m.records),
         })
         if p.o.verbose > 2 { btar.attributes.describe(p.o, p.m.records, mut out) }
         btar.report.Report.print(out.view_of())

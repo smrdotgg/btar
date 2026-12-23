@@ -29,6 +29,11 @@
   extracting a few members, and for finding the end to add more. Small ones take less time than before, too.
 - A listing that can't be written, to a full disk for example, is an error, as is a message. Before, the exit
   status didn't tell.
+- What comes after an archive on standard input is left for the next program, so
+  `cat a.tar b.tar | (tar -x; tar -x)` and `(tar -x; cat > rest) < file` work. Before, it was lost, or the same
+  archive was read twice.
+- The last record of an archive from a pipe is read to its end. Before, the program that writes it could be killed for
+  writing to nobody, which `set -o pipefail` takes for a failure.
 - If standard output or error is closed (`2>&-`), messages can't end up in the archive.
 - A file that others make links to while it is read hasn't changed. What counts is what the archive tells of it.
 - Directories that changed while they were archived are reported, with exit status 1, as files are. A new file in

@@ -71,6 +71,7 @@ Some things are better on purpose:
   extracting and `--delete`.
 - `--one-top-level` is for all members, as GNU tar's manual says. GNU tar 1.35 does without it if some are
   named on the command line.
+- An archive on standard input may start anywhere in the file. GNU tar gives up if it isn't at the start.
 - `-d` compares the modes of directories in incremental archives, too.
 - `-u` with a directory adds what's new in it, whatever the archive has of it. If that has only some of the
   files, GNU tar adds nothing at all. With `--wildcards`, the members that a pattern matches are updated, each of
