@@ -61,7 +61,8 @@ pub struct Unpacker {
     priv claimed: Option<u64> = .None
     /// Bytes to pass over before the next frame.
     priv unused: u64 = 0
-    priv failed: bool = false
+    /// Whether something was wrong with the data.
+    pub failed: bool = false
 }
 
 /// How much Zstandard data is decoded at a time, so that it's still in the cache when it's copied.
@@ -115,10 +116,8 @@ pub fn Unpacker.read(mut u: Unpacker, mut into: [u8]) -> u64 needs { Unpacking }
     }
 }
 
-/// What others would have to do to help. `size` is that of the archive if it's a file.
-pub fn Unpacker.work(u: Unpacker, size: u64) -> Option<btar.options.Coding> {
-    if u.child != 0 || u.place is .Some(_) && size < INPUT { .None } else { .Some(u.coding) }
-}
+/// Whether decoding is worth another thread. `size` is that of the archive if it's a file.
+pub fn Unpacker.is_work(u: Unpacker, size: u64) -> bool { u.child == 0 && (u.place is .None || size >= INPUT) }
 
 /// Whether there's input to be had without waiting for somebody.
 priv fn Unpacker.flows(u: Unpacker) -> bool needs { btar.sys.Sys } { u.place is .Some(_) || btar.sys.readable(u.fd) }
@@ -158,7 +157,11 @@ priv fn Unpacker.take_in(mut u: Unpacker, mut into: [u8]) -> u64 needs { Unpacki
                 let got = std.os.Libc.pread(u.fd, mut into, p.to_i64())?.to_u64()
                 u.place = .Some(p + got)
                 got
-            } else { std.os.Libc.read(u.fd, mut into)?.to_u64() }
+            } else {
+                // Nobody has to wait for more when it isn't needed.
+                while btar.mill.Help.helpers() > 0 && !btar.sys.readable_soon(u.fd) { if btar.mill.Help.over() { return 0 } }
+                std.os.Libc.read(u.fd, mut into)?.to_u64()
+            }
         } catch { e => e }
         if e.code != std.os.EINTR { btar.report.cannot("read", u.name, e); fail btar.report.gone() }
     }

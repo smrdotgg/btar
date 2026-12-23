@@ -2,7 +2,8 @@
 ///
 /// Helpers do what takes the most time and doesn't need any earlier output: they turn the blocks of
 /// a Zstandard frame into lists of copies, and stretches of a gzip member into lists of steps.
-/// Whoever reads the archive follows these lists, one after the other, and has the output.
+/// Another thread, the pump, follows these lists one after the other and has the output, some of it
+/// ahead of whoever reads the archive.
 namespace btar.mill
 
 /// Something for helpers to do, or done by one.
@@ -12,6 +13,20 @@ pub enum Work {
     Chunk { chunk: bgzip.inflate.Chunk }
 }
 
+/// Some of the decoded archive.
+pub struct Load {
+    /// The bytes are at `from..to`. Unless it's the first, there's room before them for what's left
+    /// of the last one.
+    pub data: Vec<u8>
+    pub from: u64
+    pub to: u64
+    /// What was said on the way, and the exit status if there's no going on after that.
+    pub events: Vec<btar.report.Event>
+    pub stop: Option<u8> = .None
+    /// Whether something is wrong with the archive, which has been said.
+    pub failed: bool = false
+}
+
 /// Has others do some of the work, if there are any.
 pub shareable service Help {
     /// How many there are.
@@ -19,6 +34,11 @@ pub shareable service Help {
     fn give(move w: Work);
     /// Something that is done, which has to be waited for. Nothing if nobody does anything.
     fn take() -> Option<Work>;
+    /// Whether nobody waits for the archive anymore.
+    fn over() -> bool;
+    /// More of the archive from the pump, in exchange for what isn't used anymore. Nothing comes
+    /// after the one that is empty or says `stop`.
+    fn load(move spare: Vec<Vec<u8>>) -> Option<Load>;
 }
 
 /// Whoever reads the archive is on their own.
@@ -26,19 +46,90 @@ pub layer Help.Nobody: Help {
     fn helpers() -> u64 { 0 }
     fn give(move w: Work) {}
     fn take() -> Option<Work> { .None }
+    fn over() -> bool { false }
+    fn load(move spare: Vec<Vec<u8>>) -> Option<Load> { .None }
 }
 
-/// `n` helpers, who get their work and leave it when it's done as in `serve`.
-pub layer Help.Mill(n: u64, move todo: Shared<std.sync.Mutex<Vec<Work>>>, move given: Shared<std.sync.Semaphore>, move done: Shared<std.sync.Mutex<Vec<Work>>>, move ready: Shared<std.sync.Semaphore>): Help {
+/// For the pump: `n` helpers, who get their work and leave it when it's done as in `serve`.
+pub layer Help.Mill(n: u64, move pipe: Shared<std.sync.Mutex<Pipe>>, move todo: Shared<std.sync.Mutex<Vec<Work>>>, move given: Shared<std.sync.Semaphore>, move done: Shared<std.sync.Mutex<Vec<Work>>>, move ready: Shared<std.sync.Semaphore>): Help {
     fn helpers() -> u64 { n }
     fn give(move w: Work) { put(todo, given, move w) }
     fn take() -> Option<Work> { next(done, ready) }
+    fn over() -> bool { pipe.with_mutex { mut p => p.closed } }
+    fn load(move spare: Vec<Vec<u8>>) -> Option<Load> { .None }
 }
 
-/// How many helpers decoding should have, if anybody can help with it.
-pub fn helpers_for(coding: Option<btar.options.Coding>) -> u64 needs { std.tasks.Tasks } {
-    if coding is .None { return 0 }
-    let width = std.tasks.Tasks.width()
+/// For whoever reads the archive, while the pump is at work.
+pub layer Help.Pump(move pipe: Shared<std.sync.Mutex<Pipe>>, move room: Shared<std.sync.Semaphore>, move filled: Shared<std.sync.Semaphore>): Help {
+    fn helpers() -> u64 { 0 }
+    fn give(move w: Work) {}
+    fn take() -> Option<Work> { .None }
+    fn over() -> bool { false }
+    fn load(move spare: Vec<Vec<u8>>) -> Option<Load> {
+        filled.with { c => c.acquire(1) }
+        let old: Option<Vec<Vec<u8>>> = .Some(move spare)
+        let load = pipe.with_mutex { mut p =>
+            if old.take() is .Some(all) { for v in move all { p.spare.push(v) } }
+            p.full.try_remove(0)
+        }
+        room.with { c => c.release(1) }
+        load
+    }
+}
+
+/// What's between the pump and the reader.
+pub struct Pipe {
+    priv full: Vec<Load> = []
+    priv spare: Vec<Vec<u8>> = []
+    priv closed: bool = false
+}
+
+pub fn Pipe.new() -> Pipe { Pipe {} }
+
+/// How many loads there may be ahead of the reader.
+pub const AHEAD: u64 = 4
+/// Most of what's left of one load when the next is needed is less than this.
+const HEADROOM: u64 = 264 << 10
+
+/// Decode the archive until it ends or `close` is called.
+pub fn pump(u: std.sync.Mutex<Option<btar.unpack.Unpacker>>, pipe: Shared<std.sync.Mutex<Pipe>>, room: Shared<std.sync.Semaphore>, filled: Shared<std.sync.Semaphore>) needs { btar.unpack.Unpacking } {
+    let .Some(from) = (u.with { mut u => u.take() }) else { return }
+    let unpacker = from
+    let log = Shared.new_mutex<Vec<btar.report.Event>>([])
+    let first = true
+    loop {
+        room.with { c => c.acquire(1) }
+        let (old, closed) = pipe.with_mutex { mut p => (p.spare.pop() ?? [], p.closed) }
+        if closed { break }
+        let load = Load { data: old, from: if first { 0 } else { HEADROOM }, to: 0, events: [] }
+        if load.data.len() != HEADROOM + btar.source.WINDOW { load.data = std.Vec.zeroed_u8(HEADROOM + btar.source.WINDOW) }
+        load.to = load.from
+        first = false
+        let size = load.data.len()
+        provide { btar.report.Report.Recorder(log.share()) } {
+            try {
+                load.to += unpacker.read(mut load.data[load.from..size])?
+                load.failed = unpacker.failed
+            } catch { btar.report.Stop { code } => load.stop = .Some(code) }
+        }
+        load.events = log.with_mutex { mut v => std.mem.take(mut v) }
+        let last = load.to == load.from || load.stop is .Some(_)
+        let given: Option<Load> = .Some(move load)
+        pipe.with_mutex { mut p => if given.take() is .Some(l) { p.full.push(move l) } }
+        filled.with { c => c.release(1) }
+        if last { break }
+    }
+    log.release_mutex()
+}
+
+/// Have the pump stop.
+pub fn close(pipe: Shared<std.sync.Mutex<Pipe>>, room: Shared<std.sync.Semaphore>) {
+    pipe.with_mutex { mut p => { p.closed = true } }
+    room.with { c => c.release(1) }
+}
+
+/// How many helpers the pump should have.
+pub fn helpers_for(width: u64) -> u64 {
     if width < 3 { 0 } else { std.num.min<u64>(width - 1, MOST_HELPERS) }
 }
 

@@ -35,6 +35,10 @@ pub struct Source {
     priv saved: Vec<u8> = []
     /// What decompresses the archive, if that's needed.
     priv unpacker: Vec<btar.unpack.Unpacker> = []
+    /// Whether the pump does that. See `btar.mill`.
+    priv pumped: bool = false
+    /// Whether what it found was damaged.
+    priv failed: bool = false
 }
 
 pub const WINDOW: u64 = 1 << 20
@@ -103,22 +107,35 @@ priv fn Source.unpack(mut s: Source, coding: btar.options.Coding, program: Vec<u
     s.seekable = false
 }
 
-/// What others would have to do to help with decoding, if that's worth it.
-pub fn Source.work(s: Source) -> Option<btar.options.Coding> needs { std.os.Libc } {
+/// Have the pump decode the archive, if that's worth it. This is what it needs for that.
+pub fn Source.hand_over(mut s: Source) -> Option<btar.unpack.Unpacker> needs { std.os.Libc } {
     if s.unpacker.len() == 0 { return .None }
     let st = std.sys.zero_stat()
     let _ = std.os.Libc.fstat(s.fd, mut st) ?? 0
-    s.unpacker[0].work(std.sys.stat_size(st).to_u64())
+    if !s.unpacker[0].is_work(std.sys.stat_size(st).to_u64()) { return .None }
+    s.pumped = true
+    s.unpacker.try_remove(0)
 }
 
 /// See a compressed archive through to its end, to know whether the data was whole. If reading
 /// stopped `early`, it doesn't matter.
 pub fn Source.finish(mut s: Source, early: bool) needs { btar.unpack.Unpacking, btar.child.Spawn } fails { btar.report.Stop } {
+    if s.pumped {
+        while !early && !s.ended {
+            // The window may have been given away.
+            s.base += s.end
+            s.at = 0
+            s.end = 0
+            let _ = s.pull(1)?
+        }
+        if s.failed { fail btar.report.gone() }
+        return
+    }
     if s.unpacker.len() > 0 { s.unpacker[0].finish(early)? }
 }
 
 /// Whether the archive is compressed.
-pub fn Source.packed(s: Source) -> bool { s.unpacker.len() > 0 }
+pub fn Source.packed(s: Source) -> bool { s.pumped || s.unpacker.len() > 0 }
 
 /// Count from where the file is now.
 priv fn Source.origin(mut s: Source, at: u64) { s.base = at }
@@ -142,6 +159,7 @@ priv fn Source.fill(mut s: Source, n: u64) -> bool needs { btar.unpack.Unpacking
     let have = s.held()
     if s.ended { return false }
     s.save()
+    if s.pumped { return s.pull(n)? }
     let size = std.num.max<u64>(WINDOW, n + n / 2)
     let room = s.data.len() - s.end
     if room >= WINDOW / 8 && room >= n - have {
@@ -157,6 +175,46 @@ priv fn Source.fill(mut s: Source, n: u64) -> bool needs { btar.unpack.Unpacking
         if got == 0 { s.ended = true; return false }
         s.end += got
         s.ahead += got
+    }
+    true
+}
+
+/// Have `n` bytes in the window, with what the pump has ready.
+priv fn Source.pull(mut s: Source, n: u64) -> bool needs { btar.unpack.Unpacking } fails { btar.report.Stop } {
+    while s.held() < n {
+        let .Some(load) = btar.mill.Help.load(std.mem.take(mut s.spare)) else { s.ended = true; return false }
+        let l = load
+        let none: u64 = 0
+        btar.report.replay(l.events, mut none)
+        s.failed = l.failed
+        if l.stop is .Some(code) { s.ended = true; fail btar.report.Stop { code } }
+        let more = l.to - l.from
+        if more == 0 { s.ended = true; return false }
+        let have = s.held()
+        let place = s.place()
+        s.ahead += more
+        if more <= WINDOW / 8 && s.data.len() - s.end >= more {
+            let _ = std.slice.copy_bytes(mut s.data[s.end..s.end + more], l.data[l.from..l.to])
+            s.end += more
+            s.spare.push(move l.data)
+            continue
+        }
+        if have <= l.from && l.from - have <= place {
+            let _ = std.slice.copy_bytes(mut l.data[l.from - have..l.from], s.data[s.at..s.end])
+        } else {
+            // It's more than there's room for.
+            let all = std.Vec.zeroed_u8(std.num.max<u64>(have + more, n + n / 2))
+            let _ = std.slice.copy_bytes(mut all[0..have], s.data[s.at..s.end])
+            let _ = std.slice.copy_bytes(mut all[have..have + more], l.data[l.from..l.to])
+            s.spare.push(std.mem.replace(mut l.data, move all))
+            l.from = have
+            l.to = have + more
+        }
+        let old = std.mem.replace(mut s.data, move l.data)
+        if s.keep { s.old.push(move old) } else { s.spare.push(move old) }
+        s.at = l.from - have
+        s.end = l.to
+        s.base = place - s.at
     }
     true
 }
@@ -184,7 +242,7 @@ pub fn Source.let_go(mut s: Source) -> (u64, Vec<u8>) {
 pub fn Source.move_on(mut s: Source, size: u64) {
     let have = s.held()
     let next: Vec<u8> = s.spare.pop() ?? []
-    if next.len() < size { next = std.Vec.zeroed_u8(size) }
+    if next.len() < size || next.len() < have { next = std.Vec.zeroed_u8(std.num.max<u64>(size, have)) }
     let _ = std.slice.copy_bytes(mut next[0..have], s.data[s.at..s.end])
     let old = std.mem.replace(mut s.data, move next)
     if s.keep { s.old.push(old) }

@@ -115,6 +115,12 @@ pub fn readable(fd: i32) -> bool needs { Sys } {
     Sys.poll(mut all, 1, 0) != 0
 }
 
+/// The same, but it waits for up to a tenth of a second.
+pub fn readable_soon(fd: i32) -> bool needs { Sys } {
+    let all: [Watch; 1] = [Watch { fd, events: 1, revents: 0 }]
+    Sys.poll(mut all, 1, 100) != 0
+}
+
 /// Where `bytes` start, which is where their first byte is found.
 pub fn address(bytes: [u8]) -> u64 needs { Sys } { Sys.memchr(bytes, bytes[0].to_i32(), 1) }
 

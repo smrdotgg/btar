@@ -8,26 +8,41 @@ pub fn open(o: btar.options.Options) needs { Opening } fails { btar.report.Stop 
     if o.to_stdout { btar.report.Report.redirect(2) }
     let started = std.time.wall_ns()
     let source = btar.source.open(name(o), o)?
-    let helpers = btar.mill.helpers_for(source.work())
-    if helpers == 0 { act(o, move source, started)?; return }
+    let width = std.tasks.Tasks.width()
+    let unpacker = if width > 1 { source.hand_over() } else { Option<btar.unpack.Unpacker>.None }
+    if unpacker is .None { act(o, move source, started)?; return }
+    let helpers = btar.mill.helpers_for(width)
+    let desk = std.sync.Mutex.new<Option<btar.unpack.Unpacker>>(move unpacker)
     let todo = Shared.new_mutex<Vec<btar.mill.Work>>([])
     let given = Shared.new(std.sync.Semaphore.new(0))
     let done = Shared.new_mutex<Vec<btar.mill.Work>>([])
     let ready = Shared.new(std.sync.Semaphore.new(0))
+    let pipe = Shared.new_mutex<btar.mill.Pipe>(btar.mill.Pipe.new())
+    let room = Shared.new(std.sync.Semaphore.new(btar.mill.AHEAD))
+    let filled = Shared.new(std.sync.Semaphore.new(0))
     let stop: Option<btar.report.Stop> = .None
     scope {
+        let pump = fork {
+            provide { btar.mill.Help.Mill(helpers, pipe.share(), todo.share(), given.share(), done.share(), ready.share()) } { btar.mill.pump(desk, pipe, room, filled) }
+        }
         let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         for _ in 0..helpers { crew.push(fork { btar.mill.serve(todo, given, done, ready) }) }
-        provide { btar.mill.Help.Mill(helpers, todo.share(), given.share(), done.share(), ready.share()) } {
+        provide { btar.mill.Help.Pump(pipe.share(), room.share(), filled.share()) } {
             try { act(o, move source, started)? } catch { e => stop = .Some(e) }
         }
+        btar.mill.close(pipe, room)
+        std.tasks.Task.join_ok(move pump)
         given.with { c => c.release(helpers) }
         for t in move crew { std.tasks.Task.join_ok(move t) }
     }
+    let _ = desk.into_inner()
     todo.release_mutex()
     given.release()
     done.release_mutex()
     ready.release()
+    pipe.release_mutex()
+    room.release()
+    filled.release()
     if stop is .Some(e) { fail e }
 }
 
