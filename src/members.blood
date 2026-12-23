@@ -259,11 +259,11 @@ priv fn Reader.find(mut r: Reader, mut m: Member) -> Step needs { Reading } fail
     m.runs.clear()
     m.globals.clear()
     m.sparse = false
-    let long_name = false
-    let long_link = false
+    // Where long names came from.
+    let long_name: Option<u64> = .None
+    let long_link: Option<u64> = .None
     let extended: Vec<(Vec<u8>, Vec<u8>)> = []
     let lost = false
-    let first: Option<u64> = .None
     let start: Option<u64> = .None
     loop {
         if !r.source.need(BLOCK)? {
@@ -278,7 +278,17 @@ priv fn Reader.find(mut r: Reader, mut m: Member) -> Step needs { Reading } fail
         let at = r.source.at
         if is_blank(r.source.data[at..at + BLOCK]) {
             if r.tells { btar.report.Report.print(std.bytes.of_str("block ${r.source.place() / BLOCK}: ** Block of NULs **\n")) }
-            if r.ignore_zeros { r.found = true; r.source.at += BLOCK; continue }
+            if r.ignore_zeros {
+                r.found = true
+                r.source.at += BLOCK
+                long_name = .None
+                long_link = .None
+                start = .None
+                m.name.clear()
+                m.link.clear()
+                extended.clear()
+                continue
+            }
             r.zeros_at = r.source.place()
             r.source.at += BLOCK
             let second = r.source.need(BLOCK)?
@@ -306,10 +316,17 @@ priv fn Reader.find(mut r: Reader, mut m: Member) -> Step needs { Reading } fail
             }
             r.found = true
             r.source.at += BLOCK
+            // What came before was about this one.
+            long_name = .None
+            long_link = .None
+            start = .None
+            m.name.clear()
+            m.link.clear()
+            extended.clear()
             continue
         }
-        r.found = true
-        m.header_at = first ?? r.source.place()
+        let here = r.source.place()
+        m.header_at = std.num.min<u64>(std.num.min<u64>(long_name ?? here, long_link ?? here), here)
         if start is .None { start = .Some(m.header_at) }
         m.starts_at = start ?? 0
         r.source.at += BLOCK
@@ -317,8 +334,7 @@ priv fn Reader.find(mut r: Reader, mut m: Member) -> Step needs { Reading } fail
             'L' | 'K' => {
                 let data = r.contents(size.to_u64())?
                 data.truncate(std.bytes.find_byte(data, 0, data.len(), 0))
-                first = .Some(m.header_at)
-                if kind == 'L' { m.name = data; long_name = true } else { m.link = data; long_link = true }
+                if kind == 'L' { m.name = data; long_name = .Some(here) } else { m.link = data; long_link = .Some(here) }
                 continue
             }
             'x' | 'X' => { extended = []; let data = r.contents(size.to_u64())?; r.parse_records(data, mut extended); continue }
@@ -333,6 +349,7 @@ priv fn Reader.find(mut r: Reader, mut m: Member) -> Step needs { Reading } fail
                 start = .None
                 if label is .None { m.globals.push((m.header_at, r.source.place())) }
                 if label is .Some(l) {
+                    r.found = true
                     // This is what other formats have a member for.
                     m.name = l
                     m.meta = btar.header.Meta { kind: 'V', mtime: btar.dates.Time { sec: r.field(h[136..148], "time_t", FIRST, LAST) } }
@@ -345,7 +362,8 @@ priv fn Reader.find(mut r: Reader, mut m: Member) -> Step needs { Reading } fail
             _ => {}
         }
         // Some old programs gave sizes to what has no contents.
-        r.decode(h, if kind is '1' | '2' | '3' | '4' | '5' | '6' { 0 } else { size }, mut m, long_name, long_link)
+        r.decode(h, if kind is '1' | '2' | '3' | '4' | '5' | '6' { 0 } else { size }, mut m, long_name.is_some(), long_link.is_some())
+        r.found = true
         r.apply(mut m, extended)
         if m.meta.kind is '0' | '7' && m.name.len() > 0 && m.name[m.name.len() - 1] == '/' { m.meta.kind = '5' }
         r.sparse_map(h, mut m)?

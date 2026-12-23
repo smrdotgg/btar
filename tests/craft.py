@@ -1,5 +1,5 @@
 """Archives put together by hand, many of them odd or damaged."""
-import re
+import io, random, re, tarfile
 
 
 def hdr(name=b"f", mode=b"0000644\0", uid=b"0001751\0", gid=b"0001751\0", size=0, mtime=b"07000000000\0", kind=b"0", link=b"", magic=b"ustar\x0000",
@@ -107,3 +107,40 @@ CRAFTED = {
 }
 for i, text in enumerate((b"x y=z\n", b"9999 a=b\n", b"6 ab\n", b"7 a=b\nz", b"5 a=\n", b"10 a=b\ncde\n", b"7 a=b\nq", b"0 a=b\n", b"7  a=b\n", b"\n", b"6 a=b\n5 b=\n", b"99999999999999999999999 a=b\n", b"5a=b\n", b"6 =b\n\n", b"")):
     CRAFTED[f"malformed{i}"] = raw(text) + F + G + END
+
+# Headers that say something about a member that isn't there.
+_l, _k = (hdr(b"././@LongLink", kind=c, size=200, magic=GNU) + data(c * 199 + b"\0") for c in (b"L", b"K"))
+_bad = bytearray(F)
+_bad[100] ^= 1
+_x, _g = pax([(b"path", b"zz")]), pax([(b"comment", b"zz")], b"g")
+for name, body in {"L": _l, "LK": _l + _k, "x": _x, "g": _g, "xL": _x + _l, "Lx": _l + _x, "gL": _g + _l, "badL": _bad + _l}.items():
+    CRAFTED[f"lost-{name}"] = F + body + _bad + G + END
+    CRAFTED[f"void-{name}"] = F + body + bytes(512) + G + END
+    CRAFTED[f"last-{name}"] = F + body
+CRAFTED |= {"lost-first": _l + _bad + _l + F + END, "twice-L": F + _l + _l + F + END, "twice-LKL": F + _l + _k + _l + F + END}
+
+
+def legion(seed, pax, count=11000, depth=0):
+    """An archive of so many members that several threads look for them, with archives in it."""
+    r = random.Random(seed)
+    out = io.BytesIO()
+    t = tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT if pax else tarfile.GNU_FORMAT)
+    for i in range(count):
+        m = tarfile.TarInfo(f"{i % 7}/{i}" + "x" * r.choice((0, 0, 1, 9, 95, 180)))
+        m.mtime = r.randrange(10 ** 9)
+        k = r.random()
+        body = b""
+        if k < 0.1:
+            m.type = tarfile.DIRTYPE
+        elif k < 0.2:
+            m.type, m.linkname = r.choice((tarfile.SYMTYPE, tarfile.LNKTYPE)), "y" * r.choice((2, 100, 101, 300))
+        elif k < 0.3 and depth < 2:
+            # Some of them are cut off, some start anywhere, and some have nothing at their end.
+            body = legion(r.random(), not pax, r.choice((1, 4, 12)), depth + 1)
+            body = r.choice((b"", b"", b"junk")) + body[:r.choice((len(body), len(body) - 1024, r.randrange(len(body))))]
+        else:
+            body = bytes([i % 256]) * r.choice((0, 1, 511, 512, 513, 3000, 5000, 9000))
+        m.size = len(body)
+        t.addfile(m, io.BytesIO(body))
+    t.close()
+    return out.getvalue()

@@ -4,7 +4,7 @@
 usage: read.py BTAR [GNU_TAR] [-k TEXT]"""
 import concurrent.futures, os, random, re, shutil, subprocess, sys, tempfile
 
-from craft import CRAFTED
+from craft import CRAFTED, legion
 
 args = sys.argv[1:]
 only = ""
@@ -77,6 +77,10 @@ for t in ("labelled", "labelpax", "twice"):
     CASES += [["-tf", t, "-V", "lab el"], ["-tvf", t, "-V", "l*"], ["-tf", t, "-V", "nope"]]
 CASES += [["-tf", "missing"], ["-tf", "missing", "-C", "nodir"], ["-tf", "text", "-C", "nodir", "-V", "x"], ["-tf", "zeros", "-V", "x"], ["-tf", "empty", "-V", "x"], ["-tf", "text", "-V", "x"], ["-tf", "names", "z"], ["-tf", "."], ["-tvvf", "b1"], ["-tvf", "b1"], ["-tf", "b1"], ["-tf", "b1", "-B"], ["-tf", "-"], ["-tf", "many", "many/7"], ["-tf", "many", "many/7", "many/49/49", "many/nope"], ["-tf", "many", "-T", "names"], ["-tvf", "many", "--exclude-from=names"],
           ["--test-label", "-f", "missing"], ["--test-label", "-f", "text"], ["--test-label", "-f", "empty"], ["--test-label", "-f", "zeros"]]
+LEGIONS = ["legion-gnu", "legion-pax", "legion-cut", "legion-bad"]
+CASES += [[o, n] + a for n in LEGIONS for o, *a in (["-tf"], ["-tvf"], ["-tRvf"], ["-tif"], ["-tvf", "3/500", "--wildcards", "2/*99*"], ["-tf", "-K", "4/9999"], ["-tf", "0/7", "--occurrence"], ["-xOvf", "1/8", "--no-anchored", "--wildcards", "*/77?"], ["-tvf", "--exclude=*1*"], ["-tf", "-b1"], ["-tvf", "-n"])
+          # GNU tar gets the number of the block wrong if the member before had a long name.
+          if (o, n) != ("-tRvf", "legion-bad")]
 # These read from a pipe.
 PIPED = [["-tvf", "-"], ["-tf", "-", "d"], ["-tvRf", "-"]]
 
@@ -123,6 +127,17 @@ def check(job):
 try:
     os.chdir(work)
     for name, body in CRAFTED.items():
+        with open(name + ".tar", "wb") as f:
+            f.write(body)
+    for name in LEGIONS:
+        body = legion(name, name == "legion-pax")
+        if name == "legion-cut":
+            body = body[:len(body) // 3 * 2 + 77]
+        elif name == "legion-bad":
+            # Some headers are damaged.
+            body = bytearray(body)
+            for i in range(1000, len(body), 3_000_011):
+                body[i // 512 * 512 + 100] ^= 1
         with open(name + ".tar", "wb") as f:
             f.write(body)
     make_trees()

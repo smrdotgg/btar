@@ -36,6 +36,7 @@
   - Hard links that lead out of the directory aren't lost if they are in the archive twice.
   - `--newer` is for directories, too, when an archive is read. `-K` finds what's in the directory it names.
   - `flags=` in `--transform` starts anew, and is for the rules of later options as well.
+  - A long name isn't given to another member if the header it belongs to is damaged.
   - Pipes and devices are stored as such each time, and not as links to each other.
   - `-tRi` shows every empty block, `--utc` implies a long listing, and `--warning=missing-zero-blocks` works.
 
