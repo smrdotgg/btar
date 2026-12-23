@@ -1,7 +1,7 @@
 /// Taking archives apart, whichever `tar` made them.
 namespace btar.members
 
-pub bundle Reading = { btar.sys.Sys, std.os.Libc, btar.report.Report }
+pub bundle Reading = { btar.sys.Sys, std.os.Libc, btar.report.Report, btar.mill.Help }
 
 /// A member of an archive.
 pub struct Member {

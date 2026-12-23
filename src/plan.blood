@@ -2,7 +2,7 @@
 /// right away, so that they are there for whoever puts files in them.
 namespace btar.plan
 
-pub bundle Planning = { btar.sys.Sys, std.os.Libc, btar.report.Report, btar.transform.Regex }
+pub bundle Planning = { btar.sys.Sys, std.os.Libc, btar.report.Report, btar.mill.Help, btar.transform.Regex }
 
 @derive(Copy, Eq)
 priv enum Is { Directory, File, Held }

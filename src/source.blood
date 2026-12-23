@@ -103,6 +103,14 @@ priv fn Source.unpack(mut s: Source, coding: btar.options.Coding, program: Vec<u
     s.seekable = false
 }
 
+/// What others would have to do to help with decoding, if that's worth it.
+pub fn Source.work(s: Source) -> Option<btar.options.Coding> needs { std.os.Libc } {
+    if s.unpacker.len() == 0 { return .None }
+    let st = std.sys.zero_stat()
+    let _ = std.os.Libc.fstat(s.fd, mut st) ?? 0
+    s.unpacker[0].work(std.sys.stat_size(st).to_u64())
+}
+
 /// See a compressed archive through to its end, to know whether the data was whole. If reading
 /// stopped `early`, it doesn't matter.
 pub fn Source.finish(mut s: Source, early: bool) needs { btar.unpack.Unpacking, btar.child.Spawn } fails { btar.report.Stop } {
@@ -125,12 +133,12 @@ pub fn Source.place(s: Source) -> u64 { s.base + s.at }
 
 /// See to it that the next `n` bytes are in the window. False if the archive ends before that.
 @inline
-pub fn Source.need(mut s: Source, n: u64) -> bool needs { btar.sys.Sys, std.os.Libc, btar.report.Report } fails { btar.report.Stop } {
+pub fn Source.need(mut s: Source, n: u64) -> bool needs { btar.unpack.Unpacking } fails { btar.report.Stop } {
     if s.end - s.at >= n { return true }
     s.fill(n)?
 }
 
-priv fn Source.fill(mut s: Source, n: u64) -> bool needs { btar.sys.Sys, std.os.Libc, btar.report.Report } fails { btar.report.Stop } {
+priv fn Source.fill(mut s: Source, n: u64) -> bool needs { btar.unpack.Unpacking } fails { btar.report.Stop } {
     let have = s.held()
     if s.ended { return false }
     s.save()
@@ -186,7 +194,7 @@ pub fn Source.move_on(mut s: Source, size: u64) {
 }
 
 /// Read more of the archive into the window, from `at` on.
-priv fn Source.read_at(mut s: Source, at: u64) -> u64 needs { std.os.Libc, btar.sys.Sys, btar.report.Report } fails { btar.report.Stop } {
+priv fn Source.read_at(mut s: Source, at: u64) -> u64 needs { btar.unpack.Unpacking } fails { btar.report.Stop } {
     if s.unpacker.len() > 0 {
         let size = s.data.len()
         return s.unpacker[0].read(mut s.data[at..size])?
@@ -239,7 +247,7 @@ pub fn Source.jump(mut s: Source, place: u64) {
 }
 
 /// Move `n` bytes on. False if the archive ends before that.
-pub fn Source.skip(mut s: Source, n: u64) -> bool needs { btar.sys.Sys, std.os.Libc, btar.report.Report } fails { btar.report.Stop } {
+pub fn Source.skip(mut s: Source, n: u64) -> bool needs { btar.unpack.Unpacking } fails { btar.report.Stop } {
     let left = n
     let start = s.place()
     loop {

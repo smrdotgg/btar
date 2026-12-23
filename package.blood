@@ -5,5 +5,5 @@ Package {
     src: "src"
     entry: "btar.main"
     ffi: Ffi { symbols: ["*"] }
-    deps: [Dep { name: "bgzip", source: .Git { url: "https://github.com/smrdotgg/bgzip.git", tag: "v0.3.0" }, allow_ffi: true }]
+    deps: [Dep { name: "bgzip", source: .Git { url: "https://github.com/smrdotgg/bgzip.git", rev: "ccad579643e5fc6ebcc6b8252c687ea992a3f8b2" }, allow_ffi: true }]
 }

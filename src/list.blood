@@ -1,10 +1,8 @@
 /// Listing what's in archives.
 namespace btar.list
 
-pub fn list(o: btar.options.Options) needs { btar.members.Reading, btar.child.Spawn, std.sys.Env, btar.transform.Regex, std.sys.Clock } fails { btar.report.Stop } {
-    if o.to_stdout { btar.report.Report.redirect(2) }
-    let started = std.time.wall_ns()
-    let r = btar.members.Reader.new(btar.source.open(archive_of(o), o)?, o)
+pub fn list(o: btar.options.Options, move source: btar.source.Source, started: i64) needs { btar.members.Reading, btar.child.Spawn, std.sys.Env, btar.transform.Regex, std.sys.Clock } fails { btar.report.Stop } {
+    let r = btar.members.Reader.new(source, o)
     let picker = btar.select.Picker.new(o)
     r.check_label(o)?
     let lister = btar.listing.Lister.of(o, o.verbose > 0)
@@ -49,12 +47,9 @@ pub fn list(o: btar.options.Options) needs { btar.members.Reading, btar.child.Sp
     if o.totals { btar.totals.say("read", r.source.records(), std.time.wall_ns() - started) }
 }
 
-/// The archive to read.
-pub fn archive_of(o: btar.options.Options) -> Vec<u8> { if o.archives.len() > 0 { o.archives[0].clone() } else { std.bytes.of_str("-") } }
-
 /// Show the archive's label, or tell whether it's one of those given.
-pub fn test_label(o: btar.options.Options) needs { btar.members.Reading, btar.child.Spawn, std.sys.Env } fails { btar.report.Stop } {
-    let r = btar.members.Reader.new(btar.source.open(archive_of(o), o)?, o)
+pub fn test_label(o: btar.options.Options, move source: btar.source.Source) needs { btar.members.Reading, btar.child.Spawn, std.sys.Env } fails { btar.report.Stop } {
+    let r = btar.members.Reader.new(source, o)
     r.check_label(o)?
     if !r.source.need(512)? { if !r.source.packed() { btar.report.failure(b"This does not look like a tar archive") }; r.source.finish(false)?; return }
     let label = r.label()?

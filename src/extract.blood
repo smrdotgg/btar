@@ -1,11 +1,8 @@
 /// Taking files out of archives, or comparing them with what's there.
 namespace btar.extract
 
-pub fn extract(o: btar.options.Options) needs { btar.pour.Pouring, std.tasks.Tasks } fails { btar.report.Stop } {
+pub fn extract(o: btar.options.Options, move source: btar.source.Source, started: i64) needs { btar.pour.Pouring, std.tasks.Tasks } fails { btar.report.Stop } {
     let compare = o.mode is .Compare
-    if o.to_stdout { btar.report.Report.redirect(2) }
-    let started = std.time.wall_ns()
-    let source = btar.source.open(btar.list.archive_of(o), o)?
     source.keep = true
     let root = btar.sys.Sys.geteuid() == 0
     let rules = btar.place.Rules {

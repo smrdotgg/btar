@@ -4,7 +4,7 @@
 /// to a pipe.
 namespace btar.unpack
 
-pub bundle Unpacking = { btar.sys.Sys, std.os.Libc, btar.report.Report }
+pub bundle Unpacking = { btar.sys.Sys, std.os.Libc, btar.report.Report, btar.mill.Help }
 
 @derive(Copy, Eq)
 priv enum Phase {
@@ -13,8 +13,11 @@ priv enum Phase {
     /// At the end of a gzip member or a Zstandard frame.
     Between
     Inside
-    /// At a gzip member's checksum.
+    /// The same, with help from the mill.
+    Shared
+    /// At a gzip member's checksum, or at that of a frame that went through the mill.
     Trailer
+    Sum
     Over
 }
 
@@ -47,6 +50,15 @@ pub struct Unpacker {
     priv wrapped: u64 = 0
     /// Up to where decoded bytes were handed out.
     priv given: u64 = 0
+    /// What others help with: a frame or a gzip member, once there was one that was worth it.
+    priv frame: Vec<btar.mill.Frame> = []
+    priv member: Vec<btar.mill.Member> = []
+    /// How much of the input the gzip member took, and with how much to look for help again.
+    priv used: u64 = 0
+    priv retry: u64 = 0
+    /// The checksum of what a frame in the mill had so far, if it has one, and the size it should have.
+    priv hash: Option<std.hash.Xxh64> = .None
+    priv claimed: Option<u64> = .None
     /// Bytes to pass over before the next frame.
     priv unused: u64 = 0
     priv failed: bool = false
@@ -55,6 +67,12 @@ pub struct Unpacker {
 /// How much Zstandard data is decoded at a time, so that it's still in the cache when it's copied.
 const CHUNK: u64 = 256 << 10
 const INPUT: u64 = 256 << 10
+/// The same for a frame in the mill, so that nobody waits for reading.
+const LARGE: u64 = 1 << 20
+/// How much of a gzip member has to be there before it's worth having help, and when to try again
+/// if it wasn't.
+const WORTH: u64 = 512 << 10
+const TRY_AGAIN: u64 = 64 << 20
 
 /// Decode what comes from `fd`. The first of it may be in `input[at..end]` already.
 pub fn Unpacker.new(coding: btar.options.Coding, name: Vec<u8>, fd: i32, place: Option<u64>, move input: Vec<u8>, at: u64, end: u64) -> Unpacker {
@@ -89,10 +107,47 @@ pub fn Unpacker.read(mut u: Unpacker, mut into: [u8]) -> u64 needs { Unpacking }
         match u.phase {
             .Start | .Between => if u.coding is .Gzip { u.begin_member() } else { u.begin_frame() },
             .Inside => if u.coding is .Gzip { u.inflate() } else { u.decode() },
+            .Shared => if u.coding is .Gzip { u.follow() } else { u.join() },
             .Trailer => u.check(),
+            .Sum => u.check_frame(),
             .Over => {}
         }
     }
+}
+
+/// What others would have to do to help. `size` is that of the archive if it's a file.
+pub fn Unpacker.work(u: Unpacker, size: u64) -> Option<btar.options.Coding> {
+    if u.child != 0 || u.place is .Some(_) && size < INPUT { .None } else { .Some(u.coding) }
+}
+
+/// Whether there's input to be had without waiting for somebody.
+priv fn Unpacker.flows(u: Unpacker) -> bool needs { btar.sys.Sys } { u.place is .Some(_) || btar.sys.readable(u.fd) }
+
+/// Make room for more input.
+priv fn Unpacker.enlarge(mut u: Unpacker, size: u64) {
+    if u.input.len() >= size { return }
+    let room = std.Vec.zeroed_u8(size)
+    let have = u.end - u.at
+    let _ = std.slice.copy_bytes(mut room[0..have], u.input[u.at..u.end])
+    u.input = room
+    u.at = 0
+    u.end = have
+}
+
+/// Put bytes in front of the rest of the input.
+priv fn Unpacker.put_back(mut u: Unpacker, bytes: Vec<u8>) {
+    let n = bytes.len()
+    if n > u.at {
+        let have = u.end - u.at
+        let room = std.Vec.zeroed_u8(std.num.max<u64>(u.input.len(), n + have))
+        let _ = std.slice.copy_bytes(mut room[n..n + have], u.input[u.at..u.end])
+        u.input = room
+        u.at = n
+        u.end = n + have
+    }
+    let from = u.at - n
+    let _ = std.slice.copy_bytes(mut u.input[from..from + n], bytes)
+    u.at = from
 }
 
 /// Read from the archive or the program.
@@ -188,22 +243,65 @@ priv fn Unpacker.begin_member(mut u: Unpacker) needs { btar.report.Report } {
     u.given = 0
     u.crc = 0
     u.made = 0
+    u.used = 0
+    u.retry = WORTH
     u.phase = .Inside
 }
 
-priv fn Unpacker.inflate(mut u: Unpacker) needs { btar.report.Report } {
-    let status: Option<bgzip.inflate.Status> = .None
-    let short = false
-    try { status = .Some(u.inflater[0].run(u.input.view_of()[0..u.end], mut u.at, u.ended)?) } catch { e => short = e is .Truncated }
+/// Have what the decoder just made handed out.
+priv fn Unpacker.take_output(mut u: Unpacker) {
     u.given = 0
     u.crc = std.hash.crc32_from(u.crc, u.inflater[0].fresh())
     u.made += u.inflater[0].fresh().len()
+}
+
+priv fn Unpacker.inflate(mut u: Unpacker) needs { btar.report.Report, btar.sys.Sys, btar.mill.Help } {
+    if u.used >= u.retry && btar.mill.Help.helpers() > 0 && u.made >= bgzip.inflate.WINDOW {
+        u.enlarge(btar.mill.APPETITE)
+        if u.end - u.at < WORTH && !u.ended && u.flows() { u.hungry = true; return }
+        if u.end - u.at >= WORTH {
+            u.member.push(btar.mill.Member.new(u.used, u.made))
+            u.phase = .Shared
+            return
+        }
+    }
+    let status: Option<bgzip.inflate.Status> = .None
+    let short = false
+    let from = u.at
+    try { status = .Some(u.inflater[0].run(u.input.view_of()[0..u.end], mut u.at, u.ended)?) } catch { e => short = e is .Truncated }
+    u.used += u.at - from
+    u.take_output()
     match status {
         .None => if short { u.short() } else { u.damaged() },
         .Some(.Done) => u.phase = .Trailer,
         .Some(.NeedInput) => u.want(),
-        .Some(.NeedOutput) => {}
+        .Some(.NeedOutput | .Between) => {}
     }
+}
+
+/// Go on with a gzip member that's in the mill.
+priv fn Unpacker.follow(mut u: Unpacker) needs { btar.report.Report, btar.sys.Sys, btar.mill.Help } {
+    let flows = u.flows()
+    let back: Vec<u8> = []
+    let turn: Option<btar.mill.Turn> = .None
+    let short = false
+    try { turn = .Some(u.member[0].turn(mut u.inflater[0], u.input.view_of()[0..u.end], mut u.at, u.ended, flows, mut back)?) } catch { e => short = e is .Truncated }
+    if u.member[0].fresh { u.take_output() }
+    match turn {
+        .None => if short { u.short() } else { u.damaged() },
+        .Some(.Output) => {}
+        .Some(.Hungry) => u.want(),
+        .Some(.Done) => { u.leave(back); u.phase = .Trailer }
+        .Some(.Enough) => { u.leave(back); u.retry = u.used + TRY_AGAIN; u.phase = .Inside }
+    }
+}
+
+/// Take a member out of the mill, with the input that wasn't used.
+priv fn Unpacker.leave(mut u: Unpacker, back: Vec<u8>) {
+    u.used += u.member[0].used()
+    u.at += u.member[0].beyond()
+    u.member.clear()
+    u.put_back(back)
 }
 
 priv fn Unpacker.check(mut u: Unpacker) needs { btar.report.Report } {
@@ -215,7 +313,7 @@ priv fn Unpacker.check(mut u: Unpacker) needs { btar.report.Report } {
     if crc != u.crc || size.to_u64() != u.made & 0xffff_ffff { u.damaged() }
 }
 
-priv fn Unpacker.begin_frame(mut u: Unpacker) needs { btar.report.Report } {
+priv fn Unpacker.begin_frame(mut u: Unpacker) needs { btar.report.Report, btar.mill.Help } {
     if !u.more() { return }
     if u.phase is .Start && u.end - u.at >= 2 && u.input[u.at] == bgzip.gzip.MAGIC_0 && u.input[u.at + 1] == bgzip.gzip.MAGIC_1 {
         // The `zstd` program takes this too.
@@ -243,15 +341,54 @@ priv fn Unpacker.begin_frame(mut u: Unpacker) needs { btar.report.Report } {
                 return
             }
             u.at += h.len
-            u.decoder[0].start(h, true)
+            let help = btar.mill.takes(h, u.end - u.at)
             let size = std.num.max<u64>(bgzip.zstd.ring_size(h.window), 2 * CHUNK)
             if u.ring.len() < size { u.ring = std.Vec.zeroed_u8(size) }
             u.pos = 0
             u.wrapped = 0
             u.given = 0
-            u.phase = .Inside
+            if !help { u.decoder[0].start(h, true); u.phase = .Inside; return }
+            u.enlarge(LARGE)
+            if u.frame.len() == 0 { u.frame.push(btar.mill.Frame.new()) }
+            u.frame[0].start(h.window)
+            u.hash = if h.checksum { .Some(std.hash.Xxh64.new(0)) } else { .None }
+            u.claimed = h.content_size
+            u.made = 0
+            u.phase = .Shared
         }
     }
+}
+
+/// Go on with a frame that's in the mill.
+priv fn Unpacker.join(mut u: Unpacker) needs { btar.report.Report, btar.sys.Sys, btar.mill.Help } {
+    let short = u.frame[0].feed(u.input.view_of()[0..u.end], mut u.at)
+    if short && !u.ended && (u.frame[0].away == 0 || u.flows()) { u.hungry = true; return }
+    if u.frame[0].away == 0 { u.short(); return }
+    if u.ring.len() - u.pos < bgzip.zstd.OUT_ROOM {
+        u.wrapped = u.pos
+        u.pos = 0
+    }
+    u.given = u.pos
+    let end: Option<u64> = .None
+    try { end = .Some(u.frame[0].join(mut u.ring, u.pos, u.wrapped)?) } catch { _ => {} }
+    let .Some(to) = end else { u.damaged(); return }
+    u.pos = to
+    u.made += to - u.given
+    if u.hash is .Some(h) {
+        h.update(u.ring[u.given..to])
+        u.hash = .Some(h)
+    }
+    if !u.frame[0].ended() || u.frame[0].away > 0 { return }
+    if u.claimed is .Some(n) && n != u.made { u.damaged(); return }
+    u.phase = if u.hash is .Some(_) { .Sum } else { .Between }
+}
+
+priv fn Unpacker.check_frame(mut u: Unpacker) needs { btar.report.Report } {
+    if u.end - u.at < 4 { u.want(); return }
+    let sum = std.bytes.load_u32_le(u.input, u.at).to_u64()
+    u.at += 4
+    u.phase = .Between
+    if u.hash is .Some(h) && h.finish() & 0xffff_ffff != sum { u.damaged() }
 }
 
 priv fn Unpacker.decode(mut u: Unpacker) needs { btar.report.Report } {

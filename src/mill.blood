@@ -1,0 +1,314 @@
+/// Decoding compressed archives on several threads.
+///
+/// Helpers do what takes the most time and doesn't need any earlier output: they turn the blocks of
+/// a Zstandard frame into lists of copies, and stretches of a gzip member into lists of steps.
+/// Whoever reads the archive follows these lists, one after the other, and has the output.
+namespace btar.mill
+
+/// Something for helpers to do, or done by one.
+pub enum Work {
+    /// Of the frame with this number.
+    Block { block: bgzip.zstd.SplitBlock, frame: u64 }
+    Chunk { chunk: bgzip.inflate.Chunk }
+}
+
+/// Has others do some of the work, if there are any.
+pub shareable service Help {
+    /// How many there are.
+    fn helpers() -> u64;
+    fn give(move w: Work);
+    /// Something that is done, which has to be waited for. Nothing if nobody does anything.
+    fn take() -> Option<Work>;
+}
+
+/// Whoever reads the archive is on their own.
+pub layer Help.Nobody: Help {
+    fn helpers() -> u64 { 0 }
+    fn give(move w: Work) {}
+    fn take() -> Option<Work> { .None }
+}
+
+/// `n` helpers, who get their work and leave it when it's done as in `serve`.
+pub layer Help.Mill(n: u64, move todo: Shared<std.sync.Mutex<Vec<Work>>>, move given: Shared<std.sync.Semaphore>, move done: Shared<std.sync.Mutex<Vec<Work>>>, move ready: Shared<std.sync.Semaphore>): Help {
+    fn helpers() -> u64 { n }
+    fn give(move w: Work) { put(todo, given, move w) }
+    fn take() -> Option<Work> { next(done, ready) }
+}
+
+/// How many helpers decoding should have, if anybody can help with it.
+pub fn helpers_for(coding: Option<btar.options.Coding>) -> u64 needs { std.tasks.Tasks } {
+    if coding is .None { return 0 }
+    let width = std.tasks.Tasks.width()
+    if width < 3 { 0 } else { std.num.min<u64>(width - 1, MOST_HELPERS) }
+}
+
+/// With more helpers than this, whoever follows the lists can't keep up.
+const MOST_HELPERS: u64 = 6
+
+/// Put work where someone gets it with `next`, in this order.
+priv fn put(all: Shared<std.sync.Mutex<Vec<Work>>>, count: Shared<std.sync.Semaphore>, move w: Work) {
+    let w: Option<Work> = .Some(move w)
+    all.with_mutex { mut v => if w.take() is .Some(w) { v.push(move w) } }
+    count.with { c => c.release(1) }
+}
+
+/// Wait for what's next. Nothing if there won't be more.
+priv fn next(all: Shared<std.sync.Mutex<Vec<Work>>>, count: Shared<std.sync.Semaphore>) -> Option<Work> {
+    count.with { c => c.acquire(1) }
+    all.with_mutex { mut v => v.try_remove(0) }
+}
+
+/// Do a helper's work until there won't be more.
+pub fn serve(todo: Shared<std.sync.Mutex<Vec<Work>>>, given: Shared<std.sync.Semaphore>, done: Shared<std.sync.Mutex<Vec<Work>>>, ready: Shared<std.sync.Semaphore>) {
+    let decoder: Vec<bgzip.inflate.Decoder> = []
+    let splitter: Vec<bgzip.zstd.Splitter> = []
+    let last: u64 = 0
+    while next(todo, given) is .Some(w) {
+        match move w {
+            .Block { block, frame } => {
+                // It remembers tables, but only by their place in the frame.
+                if splitter.len() == 0 || frame != last { splitter.clear(); splitter.push(bgzip.zstd.Splitter.new()); last = frame }
+                let b = block
+                splitter[0].start(mut b)
+                put(done, ready, .Block { block: move b, frame })
+            }
+            .Chunk { chunk } => {
+                if decoder.len() == 0 { decoder.push(bgzip.inflate.Decoder.new()) }
+                let c = chunk
+                decoder[0].explore(mut c)
+                put(done, ready, .Chunk { chunk: move c })
+            }
+        }
+    }
+}
+
+/// The blocks of a frame on their way through the mill.
+pub struct Frame {
+    priv scout: bgzip.zstd.Scout
+    priv joiner: bgzip.zstd.Joiner
+    /// Which frame of the archive this is, of those that went through the mill.
+    priv number: u64 = 0
+    priv most: u64
+    /// How many blocks are away, and which one comes next.
+    pub away: u64 = 0
+    priv next: u64 = 0
+    priv waiting: Vec<Option<bgzip.zstd.SplitBlock>> = []
+    priv spare: Vec<bgzip.zstd.SplitBlock> = []
+}
+
+/// Whether the frame that starts with `h` is worth it, when `ready` bytes of it are there.
+pub fn takes(h: bgzip.zstd.FrameHeader, ready: u64) -> bool needs { Help } {
+    Help.helpers() > 0 && h.window <= bgzip.zstd.MOST_SPLIT && (if h.content_size is .Some(n) { n >= 1 << 20 } else { ready >= 1 << 15 })
+}
+
+pub fn Frame.new() -> Frame needs { Help } {
+    let f = Frame { scout: bgzip.zstd.Scout.new(0), joiner: bgzip.zstd.Joiner.new(), most: Help.helpers() * 4 }
+    for _ in 0..f.most { f.waiting.push(.None) }
+    f
+}
+
+/// Get ready for a frame with this window, after the last one is through.
+pub fn Frame.start(mut f: Frame, window: u64) {
+    f.scout = bgzip.zstd.Scout.new(window)
+    f.joiner = bgzip.zstd.Joiner.new()
+    f.number += 1
+    f.next = 0
+}
+
+/// Whether all blocks were handed out.
+pub fn Frame.ended(f: Frame) -> bool { f.scout.ended }
+
+/// Hand out blocks from `input[at..]`. True if there's room for more than there are.
+pub fn Frame.feed(mut f: Frame, input: [u8], mut at: u64) -> bool needs { Help } {
+    // Once there's enough to do, helpers aren't woken for every block.
+    if f.away > f.most / 2 { return false }
+    while f.away < f.most && !f.scout.ended {
+        let b = f.spare.pop() ?? bgzip.zstd.SplitBlock.new()
+        if !f.scout.read(input, mut at, mut b) { f.spare.push(b); return true }
+        Help.give(.Block { block: move b, frame: f.number })
+        f.away += 1
+    }
+    false
+}
+
+/// Write what the next block stands for to `out[pos..]`, and return where that ends. See
+/// `bgzip.zstd.Joiner.finish`.
+pub fn Frame.join(mut f: Frame, mut out: [u8], pos: u64, wrapped: u64) -> u64 needs { Help } fails { bgzip.zstd.Error } {
+    loop {
+        if f.waiting[f.next % f.most].take() is .Some(b) {
+            f.next += 1
+            f.away -= 1
+            let end = f.joiner.finish(b, mut out, pos, wrapped)?
+            f.spare.push(move b)
+            return end
+        }
+        let .Some(.Block { block: b, .. }) = Help.take() else { fail .Truncated }
+        let i = b.index % f.most
+        f.waiting[i] = .Some(move b)
+    }
+}
+
+/// How much output a stretch of a gzip member should have, about, and how much input that may be.
+const STRETCH: u64 = 3 << 20
+const LEAST: u64 = 1 << 16
+const MOST: u64 = 1 << 20
+/// How much of what's before and after it comes with it. The decoder may still have been before a
+/// stretch when it ran short, and a block may go on after it.
+const LEAD: u64 = 2_048
+const PAST: u64 = 1 << 17
+/// After so many without use, it isn't worth it.
+const MOST_MISSES: u64 = 12
+
+/// A gzip member on its way through the mill, from some block on.
+pub struct Member {
+    priv share: u64
+    priv most: u64
+    /// Where the next stretch starts, counting from `LEAD` before the first, and what's before it.
+    priv at: u64 = LEAD
+    priv lead: Vec<u8>
+    /// Whether the last one was handed out.
+    priv finished: bool = false
+    priv dealt: u64 = 0
+    priv taken: u64 = 0
+    priv spare: Vec<bgzip.inflate.Chunk> = []
+    priv waiting: Vec<Option<bgzip.inflate.Chunk>> = []
+    /// Up to where there is output, and whether that's between two blocks.
+    priv here: u64 = LEAD
+    priv between: bool = false
+    priv misses: u64 = 0
+    /// The stretch at hand, how far we are in it, and whether its list was followed.
+    priv chunk: Option<bgzip.inflate.Chunk> = .None
+    priv place: u64 = 0
+    priv took: bool = false
+    /// Whether the last turn left output in the decoder.
+    pub fresh: bool = false
+}
+
+/// What to do next about a member.
+@derive(Copy, Eq)
+pub enum Turn {
+    /// There's output.
+    Output
+    /// More input would help.
+    Hungry
+    /// The member has ended.
+    Done
+    /// The rest is better done without help.
+    Enough
+}
+
+/// Go on with a member that made `made` bytes from `used`.
+pub fn Member.new(used: u64, made: u64) -> Member needs { Help } {
+    let all = Member { share: std.num.min<u64>(std.num.max<u64>(used * STRETCH / (made + 1), LEAST), MOST), most: Help.helpers() * 2 + 2, lead: std.Vec.zeroed_u8(LEAD) }
+    for _ in 0..all.most { all.waiting.push(.None) }
+    all
+}
+
+/// How much input there should be room for.
+pub const APPETITE: u64 = 4 * (MOST + PAST)
+
+/// How much input was used so far.
+pub fn Member.used(b: Member) -> u64 { b.here - LEAD }
+
+/// Hand out the next stretch of `input`, of which `ended` tells whether it's all there is.
+priv fn Member.deal(mut b: Member, input: [u8], mut at: u64, ended: bool) -> bool needs { Help } {
+    let ready = input.len() - at
+    let away = b.dealt - b.taken
+    if b.finished || away == b.most || !ended && (ready == 0 || ready < b.share && away > 0) { return false }
+    let c = b.spare.pop() ?? bgzip.inflate.Chunk.new(b.share)
+    let own = std.num.min<u64>(ready, b.share)
+    let len = std.num.min<u64>(ready, own + PAST)
+    if c.data.len() == 0 { c.data = std.Vec.zeroed_u8(LEAD + b.share + PAST) }
+    let _ = std.slice.copy_bytes(mut c.data[0..LEAD], b.lead)
+    let _ = std.slice.copy_bytes(mut c.data[LEAD..LEAD + len], input[at..at + len])
+    let _ = std.slice.copy_bytes(mut b.lead[0..LEAD], c.data[own..own + LEAD])
+    c.index = b.dealt
+    c.from = LEAD
+    c.to = LEAD + own
+    c.len = LEAD + len
+    c.base = b.at - LEAD
+    c.final = ended && len == ready
+    b.finished = c.final && own == len
+    b.at += own
+    at += own
+    b.dealt += 1
+    Help.give(.Chunk { chunk: move c })
+    true
+}
+
+/// Wait for the next stretch in turn.
+priv fn Member.take(mut b: Member) -> Option<bgzip.inflate.Chunk> needs { Help } {
+    loop {
+        if b.waiting[b.taken % b.most].take() is .Some(c) { b.taken += 1; return .Some(move c) }
+        let .Some(.Chunk { chunk: c }) = Help.take() else { return .None }
+        let i = c.index % b.most
+        b.waiting[i] = .Some(move c)
+    }
+}
+
+/// Go on until `d` has made something of `input[at..]`, or something else is needed. If `eager`, it
+/// takes no waiting to have more input. When it's over, what's left of the input that was handed out
+/// is put into `back`.
+pub fn Member.turn(mut b: Member, mut d: bgzip.inflate.Decoder, input: [u8], mut at: u64, ended: bool, eager: bool, mut back: Vec<u8>) -> Turn needs { Help } fails { bgzip.inflate.Error } {
+    b.fresh = false
+    if b.chunk is .None {
+        loop {
+            let ready = input.len() - at
+            if eager && !ended && ready < b.share + PAST && b.dealt - b.taken < b.most { return .Hungry }
+            if !b.deal(input, mut at, ended) { break }
+        }
+        if b.dealt == b.taken { return .Hungry }
+        b.chunk = b.take()
+        b.took = false
+        if b.chunk is .Some(c) { b.place = b.here - c.base }
+    }
+    let .Some(c) = b.chunk.take() else { return .Hungry }
+    while d.used(b.place) < c.to * 8 || c.final {
+        let stop = if c.final { 1u64 << 62 } else { c.to * 8 }
+        if c.found is .Some((first, last)) && !b.took {
+            if b.between && first == d.used(b.place) {
+                b.fresh = true
+                if d.play(mut c) {
+                    let place = b.place
+                    d.jump(c.data, mut place, last)
+                    b.place = place
+                    b.took = true
+                }
+                b.chunk = .Some(move c)
+                return .Output
+            }
+            if first > d.used(b.place) { stop = first }
+        }
+        let place = b.place
+        // What was made before something wrong is good.
+        b.fresh = true
+        let status = d.run(c.data.view_of()[0..c.len], mut place, c.final, stop)?
+        b.place = place
+        b.between = status is .Between
+        if status is .Done { b.stop(move c, mut back); return .Done }
+        if status is .NeedInput { break }
+        if d.fresh().len() > 0 { b.chunk = .Some(move c); return .Output }
+    }
+    b.misses = if b.took { 0 } else { b.misses + 1 }
+    if b.misses == MOST_MISSES { b.stop(move c, mut back); return .Enough }
+    b.here = c.base + b.place
+    b.spare.push(move c)
+    .Output
+}
+
+/// Collect what comes after the current place, `chunk` being the stretch at hand.
+priv fn Member.stop(mut b: Member, move chunk: bgzip.inflate.Chunk, mut back: Vec<u8>) needs { Help } {
+    let c = chunk
+    let at = b.place
+    b.here = c.base + at
+    loop {
+        if at < c.to { back.push_bytes(c.data[at..c.to]) }
+        if b.taken == b.dealt { return }
+        let next = b.take()
+        if next is .Some(n) { c = move n } else { return }
+        at = std.num.max<u64>(c.base + c.from, b.here) - c.base
+    }
+}
+
+/// How far the decoder went into input that was never handed out.
+pub fn Member.beyond(b: Member) -> u64 { if b.here > b.at { b.here - b.at } else { 0 } }

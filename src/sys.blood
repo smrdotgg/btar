@@ -158,7 +158,7 @@ pub fn codeset() -> str needs { Sys } {
 }
 
 /// Everything the program may use.
-pub layer System = { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, btar.child.Spawn, std.tasks.PoolTasks, btar.transform.Regex }
+pub layer System = { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, btar.child.Spawn, std.tasks.PoolTasks, btar.transform.Regex, btar.mill.Help.Nobody }
 
 /// `path` with a NUL after it.
 pub fn cpath(path: [u8]) -> Vec<u8> {

@@ -1,0 +1,43 @@
+/// Doing something with an archive that's there, with the help of other threads if it's compressed.
+namespace btar.archive
+
+pub bundle Opening = { btar.pour.Pouring, std.tasks.Tasks }
+
+/// Open the archive and do what `o` says.
+pub fn open(o: btar.options.Options) needs { Opening } fails { btar.report.Stop } {
+    if o.to_stdout { btar.report.Report.redirect(2) }
+    let started = std.time.wall_ns()
+    let source = btar.source.open(name(o), o)?
+    let helpers = btar.mill.helpers_for(source.work())
+    if helpers == 0 { act(o, move source, started)?; return }
+    let todo = Shared.new_mutex<Vec<btar.mill.Work>>([])
+    let given = Shared.new(std.sync.Semaphore.new(0))
+    let done = Shared.new_mutex<Vec<btar.mill.Work>>([])
+    let ready = Shared.new(std.sync.Semaphore.new(0))
+    let stop: Option<btar.report.Stop> = .None
+    scope {
+        let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..helpers { crew.push(fork { btar.mill.serve(todo, given, done, ready) }) }
+        provide { btar.mill.Help.Mill(helpers, todo.share(), given.share(), done.share(), ready.share()) } {
+            try { act(o, move source, started)? } catch { e => stop = .Some(e) }
+        }
+        given.with { c => c.release(helpers) }
+        for t in move crew { std.tasks.Task.join_ok(move t) }
+    }
+    todo.release_mutex()
+    given.release()
+    done.release_mutex()
+    ready.release()
+    if stop is .Some(e) { fail e }
+}
+
+priv fn act(o: btar.options.Options, move source: btar.source.Source, started: i64) needs { Opening } fails { btar.report.Stop } {
+    match o.mode {
+        .List => btar.list.list(o, move source, started)?,
+        .TestLabel => btar.list.test_label(o, move source)?,
+        _ => btar.extract.extract(o, move source, started)?,
+    }
+}
+
+/// The archive to read.
+pub fn name(o: btar.options.Options) -> Vec<u8> { if o.archives.len() > 0 { o.archives[0].clone() } else { std.bytes.of_str("-") } }

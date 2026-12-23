@@ -75,7 +75,7 @@ priv fn describe(mut p: btar.plan.Planner, o: btar.options.Options, mut all: Vec
     let wall = std.time.wall_ns()
     let now = btar.dates.Time { sec: wall / 1_000_000_000, nsec: wall % 1_000_000_000 }
     all.push(btar.child.variable(b"TAR_VERSION", b"1.35"))
-    all.push(btar.child.variable(b"TAR_ARCHIVE", btar.list.archive_of(o)))
+    all.push(btar.child.variable(b"TAR_ARCHIVE", btar.archive.name(o)))
     all.push(btar.child.variable(b"TAR_VOLUME", b"1"))
     all.push(btar.child.variable(b"TAR_BLOCKING_FACTOR", std.bytes.of_str("${o.blocking}")))
     all.push(btar.child.variable(b"TAR_FORMAT", std.bytes.of_str(match m.format { .V7 => "v7", .Ustar => "ustar", .Pax => "posix", _ => "gnu" })))

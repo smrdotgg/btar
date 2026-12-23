@@ -53,6 +53,10 @@ def make():
     os.utime("t", (0, 1_500_000_000))
     subprocess.run([gnu, "--sort=name", "-cf", "full.tar", "t"], check=True)
     subprocess.run([gnu, "--sort=name", "-cf", "tiny.tar", "t/one", "t/small/7"], check=True)
+    # Large enough for several threads to help with it.
+    for i in range(30):
+        write(f"l/{i}", b"".join(random.choice((prose, prose, random.randbytes, bytes))(int(10 ** random.uniform(1, 5.7))) for _ in range(5)))
+    subprocess.run([gnu, "--sort=name", "--mtime=@1500000000", "-cf", "large.tar", "l"], check=True)
     # A name that looks like compressed data.
     write("./BZh91AY", b"x")
     subprocess.run([gnu, "-cf", "sly.tar", "BZh91AY"], check=True)
@@ -79,6 +83,18 @@ def make():
                 add(f"{name}-zeros.{end}", packed + bytes(3000))
             for at in (3, len(packed) // 3, len(packed) - 6):
                 add(f"{name}-bad{at}.{end}", packed[:at] + bytes([packed[at] ^ 0x55]) + packed[at + 1:])
+    large = open("large.tar", "rb").read()
+    part = len(large) // 4 + 1
+    parts = [large[i:i + part] for i in range(0, len(large), part)]
+    for end, program in ("gz", ["gzip", "-1"]), ("gz9", ["gzip", "-9"]), ("pgz", ["pigz"]), ("zst", ["zstd", "-q", "-1"]), ("zst19", ["zstd", "-q", "-12", "--long=24"]), ("zstm", ["zstd", "-q", "-T0", "-5"]):
+        if shutil.which(program[0]):
+            packed = pack(program, large)
+            add(f"large.{end}", packed)
+            add(f"large-parts.{end}", b"".join(pack(program, p) for p in parts))
+            for cut in random.sample(range(len(packed) // 5, len(packed)), 2):
+                add(f"large-cut{cut}.{end}", packed[:cut])
+            for at in random.sample(range(len(packed) // 5, len(packed)), 4):
+                add(f"large-bad{at}.{end}", packed[:at] + bytes([packed[at] ^ 0x55]) + packed[at + 1:])
     half = len(tiny) // 1024 * 512
     add("joined.gz", b"".join(pack(["gzip"], tiny[i:i + 1000]) for i in range(0, len(tiny), 1000)))
     add("joined.zst", b"".join(pack(["zstd", "-q"], tiny[i:i + 1000]) for i in range(0, len(tiny), 1000)))
@@ -109,12 +125,12 @@ def read_cases(names):
     for n in names:
         yield ["-tf", n]
         yield ["-xf", n]
-        if n.startswith("full") and DAMAGED.search(n):
+        if n.startswith(("full", "large")) and DAMAGED.search(n):
             continue
         if n.startswith(("tiny", "sly", "half", "joined")):
             yield ["-tvf", n, "t/one"]
             yield ["-xOf", n, "t/small/7/7", "nope"]
-        option = {"gz": "-z", "gz0": "-z", "pgz": "-z", "bz2": "-j", "xz": "-J", "zst": "--zstd", "zst19": "--zstd", "zstn": "--zstd", "lzma": "--lzma"}.get(n.rpartition(".")[2])
+        option = {"gz": "-z", "gz0": "-z", "gz9": "-z", "pgz": "-z", "bz2": "-j", "xz": "-J", "zst": "--zstd", "zst19": "--zstd", "zstn": "--zstd", "zstm": "--zstd", "lzma": "--lzma"}.get(n.rpartition(".")[2])
         if option:
             yield ["<", n, option, "-tf", "-"]
             yield ["<", n, option, "-xf", "-"]
@@ -195,7 +211,8 @@ def check_read(job):
     if DAMAGED.search(" ".join(case)):
         differ = sorted(k for k in want[3].keys() & got[3].keys() if want[3][k] != got[3][k])
         if want[0].startswith(got[0]) or got[0].startswith(want[0]):
-            got = want[0], want[1], got[2], want[3] if len(differ) < 2 else got[3]
+            # GNU tar may take damaged data for the end of the archive, and leave it at that.
+            got = want[0], want[1], want[2] if got[2] == 2 else got[2], want[3] if len(differ) < 2 else got[3]
     for what, a, b in zip(("stdout", "stderr", "exit status"), want, got):
         if a != b:
             wrong.append(f"  {what}: GNU {str(a)[-300:]}\n    btar {str(b)[-300:]}")
