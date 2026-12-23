@@ -16,6 +16,9 @@ pub struct Load {
     pub out: Vec<u8> = []
     pub size: u64 = 0
     pub crc: u32 = 0
+    /// How long the archive is up to its end, and the checksum if this is the last.
+    priv total: u64 = 0
+    priv sum: u64 = 0
 }
 
 @derive(Copy)
@@ -118,21 +121,18 @@ pub struct Packer {
     pub load: Load
     priv full: u64
     priv next: u64 = 0
-    /// Loads that aren't back yet, and how many may be.
-    priv away: u64 = 0
-    priv most: u64
-    priv crc: u32 = 0
+    /// How many loads may be on their way.
+    pub most: u64
     priv hash: std.hash.Xxh64
     priv total: u64 = 0
     priv press: Press
-    priv spare: Vec<Load> = []
 }
 
 pub fn Packer.new(plan: Plan, width: u64) -> Packer {
     Packer { plan, load: plan.new_load(), full: LOAD, most: 2 * width + 1, hash: std.hash.Xxh64.new(0), press: Press.new() }
 }
 
-priv fn Plan.new_load(p: Plan) -> Load { Load { data: std.Vec.zeroed_u8(p.history + p.load) } }
+pub fn Plan.new_load(p: Plan) -> Load { Load { data: std.Vec.zeroed_u8(p.history + p.load) } }
 
 /// How many bytes fit into the load at hand. There's always room for some.
 @inline
@@ -145,17 +145,19 @@ pub fn Packer.add(mut p: Packer, n: u64) -> bool {
     p.load.end == p.full
 }
 
-/// Take the load at hand, and start another one.
-pub fn Packer.cut(mut p: Packer, last: bool) -> Load {
-    let l = p.spare.pop() ?? p.plan.new_load()
+/// Take the load at hand, and start to fill `l`.
+pub fn Packer.cut(mut p: Packer, move l: Load, last: bool) -> Load {
     let done = std.mem.replace(mut p.load, move l)
     done.index = p.next
     done.last = last
     let fresh = done.data[done.start..done.end]
     p.total += fresh.len()
-    if p.plan.coding is .Zstd { p.hash.update(fresh) }
+    done.total = p.total
+    if p.plan.coding is .Zstd {
+        p.hash.update(fresh)
+        if last { done.sum = p.hash.finish() }
+    }
     p.next += 1
-    p.away += 1
     let kept = std.num.min<u64>(done.end, p.plan.history)
     let _ = std.slice.copy_bytes(mut p.load.data[0..kept], done.data[done.end - kept..done.end])
     p.load.start = kept
@@ -165,43 +167,32 @@ pub fn Packer.cut(mut p: Packer, last: bool) -> Load {
     done
 }
 
-/// Whether to wait for a load before the next is sent off.
-pub fn Packer.crowded(p: Packer) -> bool { p.away >= p.most }
-pub fn Packer.idle(p: Packer) -> bool { p.away == 0 }
-
 /// Compress a load right here.
 pub fn Packer.help(mut p: Packer, mut l: Load) { p.press.run(p.plan, mut l) }
 
 /// What comes before the compressed load `l`.
-pub fn Packer.head(p: Packer, l: Load) -> Vec<u8> {
+pub fn Plan.head(p: Plan, l: Load) -> Vec<u8> {
     if l.index > 0 { return [] }
-    if p.plan.coding is .Gzip { return bgzip.gzip.header(.None, 0, p.plan.level) }
+    if p.coding is .Gzip { return bgzip.gzip.header(.None, 0, p.level) }
     let head = std.Vec.zeroed_u8(18)
     let n = l.end - l.start
-    let params = if l.last { p.plan.params.fit(n) } else { p.plan.params }
+    let params = if l.last { p.params.fit(n) } else { p.params }
     let size = bgzip.zstd.write_frame_header(mut head, params.window_log, if l.last { .Some(n) } else { .None }, true)
     head.truncate(size)
     head
 }
 
-/// What comes after it.
-pub fn Packer.tail(mut p: Packer, l: Load) -> Vec<u8> {
-    if p.plan.coding is .Gzip { p.crc = joined(p.crc, l.crc, l.end - l.start) }
+/// What comes after it. `crc` is the CRC-32 of all loads before, and then of this one too.
+pub fn Plan.tail(p: Plan, l: Load, mut crc: u32) -> Vec<u8> {
+    if p.coding is .Gzip { crc = joined(crc, l.crc, l.end - l.start) }
     if !l.last { return [] }
     let out: Vec<u8> = []
-    let sum = if p.plan.coding is .Gzip { p.crc.to_u64() } else { p.hash.finish() & 0xffff_ffff }
-    push_word(mut out, sum)
-    if p.plan.coding is .Gzip { push_word(mut out, p.total & 0xffff_ffff) }
+    push_word(mut out, if p.coding is .Gzip { crc.to_u64() } else { l.sum & 0xffff_ffff })
+    if p.coding is .Gzip { push_word(mut out, l.total & 0xffff_ffff) }
     out
 }
 
 priv fn push_word(mut out: Vec<u8>, n: u64) { for i in 0..4u64 { out.push((n >> (8 * i) & 0xff).to_u8()) } }
-
-/// Take a load back, now that it's written.
-pub fn Packer.reuse(mut p: Packer, move l: Load) {
-    p.away -= 1
-    p.spare.push(l)
-}
 
 /// The CRC-32 of bytes with the CRC `a` and then `n` bytes with the CRC `b`.
 fn joined(a: u32, b: u32, n: u64) -> u32 {

@@ -195,7 +195,7 @@ tar: Removing leading `../' from hard link targets
     ("records on a device", "command -v strace > /dev/null || exec printf '10240\\n3584\\n10240\\na\\n'; seq 99999 > a; for i in -c '-b7 -c' '-I cat -c'; do strace -f -e trace=write,writev,execve -o log tar $i -f /dev/zero a; grep -v 'exec\\|unfin' log | sed -n 's/.*write(1, .* = //p' | tail -n 9 | sort -u; done; tar -cvf - a 2> v > /dev/zero; cat v", "10240\n3584\n10240\na"),
     ("a large file that can't be read or written for a moment, or at all", "command -v strace > /dev/null || exec printf '0 same\\n0 same\\n0 same\\n2 other\\ntar: big: Cannot read: Input/output error\\ntar: big: File shrank; padding with zeros\\ntar: Exiting with failure status due to previous errors\\n1 other\\ntar: big: File shrank; padding with zeros\\n2 other\\ntar: b.tar: Cannot write: No space left on device\\ntar: Error is not recoverable: exiting now\\n'\n"
      "seq 1200000 > big; echo z > z; touch b.tar; tar -cf - big z | cat > a.tar\n"
-     "for i in pread64:error=EIO:when=3 pread64:retval=0:when=2 pwrite64:error=ENOSPC:when=2 pread64:error=EIO:when=3+ pread64:retval=0:when=2+ pwrite64,write:error=ENOSPC:when=3+; do\n"
+     "for i in pread64:error=EINTR:when=1 pread64:error=EINTR:when=2..4 pwrite64:error=ENOSPC:when=2 pread64:error=EIO:when=3+ pread64:retval=0:when=2+ pwrite64,write:error=ENOSPC:when=3+; do\n"
      "strace -f -qq -o log -P $PWD/big -P $PWD/b.tar -e trace=pread64,pwrite64,write -e inject=$i tar -cf b.tar big z 2> e; echo $? $(cmp -s a.tar b.tar && echo same || echo other); sed 's/ by [0-9]* bytes//' e; done", """
 0 same
 0 same

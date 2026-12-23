@@ -55,11 +55,14 @@ jobs:
             git worktree add -q "../other-$ref" "$ref"
             (cd "../other-$ref" && { blood pkg fetch || true; } && blood build -o "$GITHUB_WORKSPACE/build/btar-$ref")
           done
+      # They are built for the CPU at hand, and there are several.
+      - id: cpu
+        run: echo "features=$(grep -m1 -E '^(flags|Features)' /proc/cpuinfo | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
         id: rivals
         with:
           path: ~/rivals
-          key: rivals-${{ matrix.os }}-${{ hashFiles('bench/rivals.sh') }}
+          key: rivals-${{ matrix.os }}-${{ steps.cpu.outputs.features }}-${{ hashFiles('bench/rivals.sh') }}
       - run: |
           if [ -d ~/rivals ]; then sudo apt-get install -yq --no-install-recommends libarchive-tools busybox pigz zstd >/dev/null; else bench/rivals.sh ~/rivals; fi
           echo ~/rivals >> "$GITHUB_PATH"

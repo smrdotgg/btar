@@ -160,6 +160,14 @@ priv struct Nodes {
     loads: Vec<btar.pack.Load>
     pressed: Vec<btar.pack.Load>
     due: u64
+    /// Whether somebody is writing one.
+    writing: bool
+    /// Loads that were written, and how many haven't been yet.
+    back: Vec<btar.pack.Load>
+    away: u64
+    /// The writer waits until fewer than this many are away, if it isn't 0.
+    limit: u64
+    trouble: Option<std.os.Errno>
 }
 
 pub linear struct Board {
@@ -169,6 +177,8 @@ pub linear struct Board {
     /// About how many tasks nobody has taken yet.
     priv waiting: std.sync.Atomic<u64>
     priv workers: std.sync.Atomic<u64>
+    /// Where compressed loads go.
+    priv outlet: std.sync.Mutex<btar.outlet.Outlet>
     priv budget: u64
     /// When files with several names were last read before us, by device and number.
     priv times: std.sync.Mutex<Map<(u64, u64), std.os.Timespec>>
@@ -178,8 +188,6 @@ pub linear struct Board {
 pub enum Next {
     Pieces { pieces: Vec<Piece> }
     Task { task: Task, id: u32 }
-    /// A load that is to be written.
-    Load
     End
 }
 
@@ -190,8 +198,8 @@ pub enum Work {
 }
 
 /// A board for walkers who go on while less than `budget` bytes and fewer than `files` open files wait.
-pub fn Board.new(move first: Vec<Part>, budget: u64, files: u64) -> Board {
-    let s = Nodes { nodes: [], free: [], first: NONE, active: NONE, pending: 0, held: 0, toll: budget / files, sleepers: 0, writer_waits: false, closed: false, spare: [], loads: [], pressed: [], due: 0 }
+pub fn Board.new(move first: Vec<Part>, budget: u64, files: u64, move outlet: btar.outlet.Outlet) -> Board {
+    let s = Nodes { nodes: [], free: [], first: NONE, active: NONE, pending: 0, held: 0, toll: budget / files, sleepers: 0, writer_waits: false, closed: false, spare: [], loads: [], pressed: [], due: 0, writing: false, back: [], away: 0, limit: 0, trouble: .None }
     let last = NONE
     let top = NONE
     for part in move first {
@@ -211,6 +219,7 @@ pub fn Board.new(move first: Vec<Part>, budget: u64, files: u64) -> Board {
         ready: std.sync.Semaphore.new(0),
         waiting: std.sync.Atomic.new(waiting),
         workers: std.sync.Atomic.new(0u64),
+        outlet: std.sync.Mutex.new(move outlet),
         budget,
         times: std.sync.Mutex.new(Map.new()),
     }
@@ -230,7 +239,8 @@ pub fn Board.read_before(b: Board, st: std.sys.CStat) -> std.os.Timespec {
 }
 
 pub fn Board.release(move b: Board) {
-    let Board { all, work: _, ready: _, waiting: _, workers: _, budget: _, times } = move b
+    let Board { all, work: _, ready: _, waiting: _, workers: _, outlet, budget: _, times } = move b
+    let _ = outlet.into_inner()
     let _ = times.into_inner()
     let _ = all.into_inner()
 }
@@ -245,6 +255,9 @@ pub fn Board.hungry(b: Board) -> bool { b.waiting.load(.Relaxed) < b.workers.loa
 
 /// Say how many workers there are, now that they start.
 pub fn Board.staff(b: Board, workers: u64) { b.workers.store(workers, .Relaxed) }
+
+/// Whether there are any.
+pub fn Board.staffed(b: Board) -> bool { b.workers.load(.Relaxed) > 0 }
 
 /// Put `part` in a node that is in no list yet.
 priv fn Nodes.add(mut s: Nodes, move part: Part) -> u32 {
@@ -354,6 +367,7 @@ pub fn Board.submit(b: Board, move load: btar.pack.Load) {
     let given: Option<btar.pack.Load> = .Some(move load)
     let wake = b.all.with { mut s =>
         if given.take() is .Some(l) { s.loads.push(l) }
+        s.away += 1
         let wake = std.num.min<u64>(s.sleepers, 1)
         s.sleepers -= wake
         wake
@@ -361,46 +375,67 @@ pub fn Board.submit(b: Board, move load: btar.pack.Load) {
     if wake > 0 { b.work.release(wake) }
 }
 
-/// Give a load back that was compressed.
-pub fn Board.pressed(b: Board, move load: btar.pack.Load) {
+/// Give a load back that was compressed. If it's the next one to be written, that is done right here,
+/// and those after it that are ready follow.
+pub fn Board.pressed(b: Board, move load: btar.pack.Load) needs { btar.sys.Sys, std.os.Libc } {
     let given: Option<btar.pack.Load> = .Some(move load)
-    let ready = b.all.with { mut s =>
+    let next = b.all.with { mut s =>
         if given.take() is .Some(l) { s.pressed.push(l) }
-        let ready = s.writer_waits && s.finished() is .Some(_)
-        if ready { s.writer_waits = false }
-        ready
+        if s.writing { Option<btar.pack.Load>.None } else { s.turn() }
     }
-    if ready { b.ready.release(1) }
+    while next.take() is .Some(l) {
+        let trouble = b.outlet.with { mut o => o.write(l); o.trouble }
+        let given: Option<btar.pack.Load> = .Some(move l)
+        let (then, ready) = b.all.with { mut s =>
+            if given.take() is .Some(l) { s.back.push(l) }
+            s.away -= 1
+            s.trouble = trouble
+            let ready = s.limit > 0 && s.settled(s.limit)
+            if ready { s.limit = 0 }
+            (s.turn(), ready)
+        }
+        if ready { b.ready.release(1) }
+        next = then
+    }
 }
 
-/// Where among the compressed loads the next one to be written is.
-priv fn Nodes.finished(s: Nodes) -> Option<u64> {
-    for i in 0..s.pressed.len() { if s.pressed[i].index == s.due { return .Some(i) } }
+/// Take the load that is to be written next, if it's ready.
+priv fn Nodes.turn(mut s: Nodes) -> Option<btar.pack.Load> {
+    s.writing = false
+    for i in 0..s.pressed.len() {
+        if s.pressed[i].index == s.due {
+            s.writing = true
+            s.due += 1
+            return s.pressed.try_remove(i)
+        }
+    }
     .None
 }
 
-/// The next load to be written, if it's ready.
-pub fn Board.reap(b: Board) -> Option<btar.pack.Load> {
-    b.all.with { mut s =>
-        let .Some(i) = s.finished() else { return Option<btar.pack.Load>.None }
-        s.due += 1
-        s.pressed.try_remove(i)
-    }
-}
+/// Whether fewer than `most` loads are away, or none will ever come back.
+priv fn Nodes.settled(s: Nodes, most: u64) -> bool { s.away < most || s.trouble is .Some(_) }
 
-/// Wait until the next load to be written is ready. Instead, there may be another to be compressed.
-pub fn Board.lend(b: Board) -> Option<btar.pack.Load> {
+/// Wait until fewer than `most` loads are away. Returns why they can't be written, if that's so.
+pub fn Board.settle(b: Board, most: u64) -> Option<std.os.Errno> {
     loop {
-        let (load, done) = b.all.with { mut s =>
-            if s.finished() is .Some(_) { return (Option<btar.pack.Load>.None, true) }
-            if s.loads.len() > 0 { return (s.loads.try_remove(0), true) }
-            s.writer_waits = true
-            (Option<btar.pack.Load>.None, false)
+        let (done, trouble) = b.all.with { mut s =>
+            let done = s.settled(most)
+            if !done { s.limit = most }
+            (done, s.trouble)
         }
-        if done { return load }
+        if done { return trouble }
         b.ready.acquire(1)
     }
 }
+
+/// A load that nobody has begun to compress.
+pub fn Board.lend(b: Board) -> Option<btar.pack.Load> { b.all.with { mut s => s.loads.try_remove(0) } }
+
+/// A load to fill that was used before, if there is one.
+pub fn Board.old_load(b: Board) -> Option<btar.pack.Load> { b.all.with { mut s => s.back.try_remove(s.back.len().saturating_sub(1)) } }
+
+/// Where there's room in the file that compressed loads go to.
+pub fn Board.room(b: Board) -> btar.outlet.Room { b.outlet.with { o => o.room } }
 
 /// Wait for something at the front, and take as much as is there, up to about `most` bytes.
 pub fn Board.next(b: Board, most: u64) -> Next {
@@ -408,7 +443,6 @@ pub fn Board.next(b: Board, most: u64) -> Next {
         let (next, wake) = b.all.with { mut s =>
             let next = s.front(most)
             let wake: u64 = 0
-            if next is .None && s.finished() is .Some(_) { next = .Some(.Load) }
             if next is .None { s.writer_waits = true }
             if s.held < b.budget && s.sleepers > 0 {
                 wake = std.num.min<u64>(s.sleepers, s.pending)

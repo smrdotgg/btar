@@ -43,7 +43,14 @@ if delay:
     requests = os.fdopen(r, "rb")
     replies = Queue()
     done = threading.Event()
-    later(replies.get, lambda part: os.write(1, part) if part else done.set())
+
+    def answer(part):
+        try:
+            os.write(1, part) if part else done.set()
+        except BrokenPipeError:
+            # Nobody is there to hear it any more. This has to end all threads.
+            os._exit(0)
+    later(replies.get, answer)
     say = replies.put
 else:
     requests, done = os.fdopen(0, "rb"), None

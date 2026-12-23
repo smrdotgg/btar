@@ -21,9 +21,8 @@ pub struct Sink {
     priv packer: Vec<btar.pack.Packer> = []
     /// The program that compresses it, or 0.
     priv child: i32 = 0
-    /// How much there is in the file, and up to where room is set aside for more.
-    priv filled: u64 = 0
-    priv room: u64 = 0
+    /// What's set aside in the file for more.
+    priv room: btar.outlet.Room
     /// Contents on their way from a file to an archive that isn't compressed.
     priv copy: Vec<u8> = []
     /// Whether another thread may help to copy them.
@@ -36,9 +35,6 @@ pub struct Sink {
     pub tally: btar.checkpoint.Tally
 }
 
-/// From this size on, room for `AHEAD` more bytes is set aside.
-const RESERVE: u64 = 16 << 20
-const AHEAD: u64 = 64 << 20
 /// How much of a file is copied at once. More takes longer, as the CPU's caches don't hold it.
 const PART: u64 = 1 << 20
 /// From this size on, contents are worth another thread.
@@ -74,6 +70,7 @@ pub fn open(name: Vec<u8>, o: btar.options.Options, width: u64) -> Sink needs { 
     let s = on(fd, name, o, 0)
     s.nowhere = s.nowhere && coding is .None
     s.open = standard
+    if standard { s.room.wanted = false }
     if spread.len() > 0 { spread[0].start(fd, move far); s.spread = spread; s.nowhere = false; return s }
     s.far = move far
     if btar.coding.known(coding) && !(coding is .Zstd && btar.pack.zstd_level() > bgzip.zstd.MAX_LEVEL) {
@@ -88,7 +85,8 @@ pub fn on(fd: i32, name: Vec<u8>, o: btar.options.Options, from: u64) -> Sink ne
     let _ = std.os.Libc.fstat(fd, mut st) ?? 0
     let regular = std.sys.stat_mode(st) & 0o170000 == 0o100000
     Sink {
-        tally: btar.checkpoint.Tally.new(o), fd, name: name.clone(), record: o.blocking * 512, nowhere: is_null(fd), open: fd == 1, total: from, from, filled: from,
+        tally: btar.checkpoint.Tally.new(o), fd, name: name.clone(), record: o.blocking * 512, nowhere: is_null(fd), open: fd == 1, total: from, from,
+        room: btar.outlet.Room { wanted: regular && fd != 1, from, filled: from },
         identity: if regular { .Some((std.sys.stat_dev(st), std.sys.stat_ino(st))) } else { .None },
     }
 }
@@ -104,10 +102,14 @@ priv fn Sink.feed(mut s: Sink, commands: Vec<Vec<Vec<u8>>>) needs { Writing, bta
     btar.sys.close(from)
     if s.fd != 1 { btar.sys.close(s.fd) }
     s.fd = to
+    s.room.wanted = false
 }
 
 /// How the archive is compressed here, if it is.
 pub fn Sink.plan(s: Sink) -> Option<btar.pack.Plan> { if s.packer.len() > 0 { .Some(s.packer[0].plan) } else { .None } }
+
+/// Where compressed loads go.
+pub fn Sink.outlet(s: Sink) -> btar.outlet.Outlet { btar.outlet.Outlet.new(s.fd, s.room, s.plan()) }
 
 /// Whether `next` makes enough work to have other threads help with compression.
 pub fn Sink.heavy(s: Sink, next: btar.board.Next) -> bool {
@@ -122,29 +124,9 @@ pub fn Sink.heavy(s: Sink, next: btar.board.Next) -> bool {
     bytes >= btar.pack.LOAD
 }
 
-/// Get ready to write `n` bytes.
-priv fn Sink.expect(mut s: Sink, n: u64) needs { btar.sys.Sys } {
-    s.filled += n
-    if s.filled < RESERVE || s.filled + AHEAD / 2 < s.room || s.identity is .None || s.open || s.child != 0 { return }
-    // What was written before counts too, or some file systems would have `close` wait for the disk
-    // when the archive replaces another.
-    let from = std.num.max<u64>(s.room, s.from)
-    let to = std.num.max<u64>(s.room, s.filled) + AHEAD
-    btar.sys.reserve(s.fd, from, to - from)
-    s.room = to
-}
-
-/// Give back room that wasn't needed. The file keeps its size.
-priv fn Sink.release_room(s: Sink) needs { Writing } {
-    if s.room == 0 { return }
-    let st = std.sys.zero_stat()
-    let ok = (std.os.Libc.fstat(s.fd, mut st) ?? -1) == 0
-    if ok { let _ = btar.sys.Sys.ftruncate(s.fd, std.sys.stat_size(st)) ?? 0 }
-}
-
 /// Give up on the archive because it can't be written.
 priv fn Sink.stuck(mut s: Sink, e: std.os.Errno) -> btar.report.Stop needs { Writing, btar.child.Spawn } {
-    s.release_room()
+    s.room.release(s.fd)
     if s.far is .Some(_) && s.child == 0 {
         btar.sys.close(s.fd)
         if s.gone_wrong() { return btar.report.gone() }
@@ -194,7 +176,7 @@ pub fn Sink.write(mut s: Sink, b: btar.board.Board, bytes: [u8]) needs { Writing
     if s.nowhere { s.answer(s.total); return }
     if s.spread.len() > 0 { s.spread[0].write(bytes)?; s.answer(s.total); return }
     if s.packer.len() == 0 {
-        s.expect(bytes.len())
+        s.room.expect(s.fd, bytes.len())
         try { s.put(bytes, s.total - bytes.len())? } catch { e => fail s.stuck(e) }
         return
     }
@@ -236,7 +218,7 @@ pub fn Sink.write_pieces(mut s: Sink, b: btar.board.Board, pieces: Vec<btar.boar
     s.count(n)
     s.total += n
     if s.nowhere { s.answer(s.total); return }
-    s.expect(n)
+    s.room.expect(s.fd, n)
     if s.tally.asked() {
         let total = s.total - n
         for p in pieces { try { s.put(p.data.view_of(), total)? } catch { e => fail s.stuck(e) }; total += p.data.len }
@@ -250,12 +232,12 @@ pub fn Sink.write_pieces(mut s: Sink, b: btar.board.Board, pieces: Vec<btar.boar
 /// can't be done like this, and fewer than `len` if something went wrong: who goes on from there
 /// will see what.
 pub fn Sink.copy_together(mut s: Sink, fd: i32, at: u64, len: u64) -> u64 needs { Writing, std.tasks.Tasks } fails { btar.report.Stop } {
-    if len < MUCH || !s.helped || s.identity is .None || s.open || s.nowhere || s.child != 0 { return 0 }
+    if len < MUCH || !s.helped || !s.room.wanted || s.nowhere { return 0 }
     if s.packer.len() > 0 || s.spread.len() > 0 || s.tally.on() || s.tally.asked() { return 0 }
     let here = btar.sys.Sys.lseek(s.fd, 0, 1) ?? -1
     if here < 0 { return 0 }
     let start = here.to_u64()
-    s.expect(len)
+    s.room.expect(s.fd, len)
     let to = s.fd
     let next = std.sync.Atomic.new(0u64)
     let good = std.sync.Atomic.new(len)
@@ -279,7 +261,7 @@ pub fn Sink.copy_together(mut s: Sink, fd: i32, at: u64, len: u64) -> u64 needs 
         0
     }
     let n = good.load(.Relaxed)
-    s.filled -= len - n
+    s.room.filled -= len - n
     s.total += n
     try { let _ = btar.sys.Sys.lseek(s.fd, (start + n).to_i64(), 0)? } catch { e => fail s.stuck(e) }
     n
@@ -317,42 +299,28 @@ pub fn Sink.keep(mut s: Sink, b: btar.board.Board, n: u64) needs { Writing, btar
     if s.packer.len() > 0 {
         if s.packer[0].add(n) { s.send_off(b, false)?; s.answer(s.total) }
     } else if s.nowhere { s.answer(s.total) } else if s.spread.len() > 0 { s.spread[0].write(s.copy[0..n])?; s.answer(s.total) } else {
-        s.expect(n)
+        s.room.expect(s.fd, n)
         try { s.put(s.copy[0..n], s.total - n)? } catch { e => fail s.stuck(e) }
     }
 }
 
-/// Have the load at hand compressed, and write those that are ready.
+/// Have the load at hand compressed and written.
 priv fn Sink.send_off(mut s: Sink, b: btar.board.Board, last: bool) needs { Writing, btar.child.Spawn } fails { btar.report.Stop } {
-    b.submit(s.packer[0].cut(last))
-    s.catch_up(b)?
-    while s.packer[0].crowded() { s.wait(b)? }
+    b.submit(s.packer[0].cut(b.old_load() ?? s.packer[0].plan.new_load(), last))
+    s.wait(b, if last { 1 } else { s.packer[0].most })?
 }
 
-/// Write what was compressed, or compress something instead of waiting for it.
-priv fn Sink.wait(mut s: Sink, b: btar.board.Board) needs { Writing, btar.child.Spawn } fails { btar.report.Stop } {
-    if b.lend() is .Some(l) {
-        s.packer[0].help(mut l)
-        b.pressed(l)
+/// Wait until fewer than `most` loads are on their way.
+priv fn Sink.wait(mut s: Sink, b: btar.board.Board, most: u64) needs { Writing, btar.child.Spawn } fails { btar.report.Stop } {
+    if !b.staffed() {
+        while b.lend() is .Some(l) {
+            s.packer[0].help(mut l)
+            b.pressed(l)
+        }
     }
-    s.catch_up(b)?
-}
-
-/// Write all loads whose turn has come.
-pub fn Sink.catch_up(mut s: Sink, b: btar.board.Board) needs { Writing, btar.child.Spawn } fails { btar.report.Stop } {
-    while b.reap() is .Some(l) {
-        let head = s.packer[0].head(l)
-        let tail = s.packer[0].tail(l)
-        let why: Option<std.os.Errno> = .None
-        s.expect(head.len() + l.size + tail.len())
-        try {
-            btar.sys.write_all(s.fd, head)?
-            btar.sys.write_all(s.fd, l.out[0..l.size])?
-            btar.sys.write_all(s.fd, tail)?
-        } catch { e => why = .Some(e) }
-        if why is .Some(e) { fail s.stuck(e) }
-        s.packer[0].reuse(l)
-    }
+    let trouble = b.settle(most)
+    if trouble is .Some(_) || most == 1 { s.room = b.room() }
+    if trouble is .Some(e) { fail s.stuck(e) }
 }
 
 /// How many pieces the system takes at once.
@@ -394,11 +362,8 @@ pub fn Sink.finish(mut s: Sink, b: btar.board.Board) needs { Writing, btar.child
     let zeros = std.Vec.zeroed_u8(1024 + last)
     s.write(b, zeros)?
     if s.tally.on() { s.tally.wrote(s.written() / s.record) }
-    if s.packer.len() > 0 {
-        s.send_off(b, true)?
-        while !s.packer[0].idle() { s.wait(b)? }
-    }
-    s.release_room()
+    if s.packer.len() > 0 { s.send_off(b, true)? }
+    s.room.release(s.fd)
     if s.fd != 1 {
         try { let _ = btar.sys.Sys.close(s.fd)? } catch { e => { btar.report.cannot("close", s.name, e); fail btar.report.gone() } }
     }

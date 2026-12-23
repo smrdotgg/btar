@@ -1,0 +1,63 @@
+/// The end of the way: where a compressed archive goes, one load after the other.
+namespace btar.outlet
+
+/// Room in a file that is set aside before it's needed.
+@derive(Copy)
+pub struct Room {
+    /// Whether it's a file where that may help.
+    pub wanted: bool
+    /// Where writing began, how much there is in the file now, and up to where there's room.
+    pub from: u64
+    pub filled: u64
+    pub ahead: u64 = 0
+}
+
+/// From this size on, room for `AHEAD` more bytes is set aside.
+const RESERVE: u64 = 16 << 20
+const AHEAD: u64 = 64 << 20
+
+/// Get ready to write `n` more bytes to `fd`.
+pub fn Room.expect(mut r: Room, fd: i32, n: u64) needs { btar.sys.Sys } {
+    r.filled += n
+    if !r.wanted || r.filled < RESERVE || r.filled + AHEAD / 2 < r.ahead { return }
+    // What was written before counts too, or some file systems would have `close` wait for the disk
+    // when the archive replaces another.
+    let from = std.num.max<u64>(r.ahead, r.from)
+    r.ahead = std.num.max<u64>(r.ahead, r.filled) + AHEAD
+    btar.sys.reserve(fd, from, r.ahead - from)
+}
+
+/// Give back what wasn't needed. The file keeps its size.
+pub fn Room.release(r: Room, fd: i32) needs { btar.sys.Sys, std.os.Libc } {
+    if r.ahead == 0 { return }
+    let st = std.sys.zero_stat()
+    let ok = (std.os.Libc.fstat(fd, mut st) ?? -1) == 0
+    if ok { let _ = btar.sys.Sys.ftruncate(fd, std.sys.stat_size(st)) ?? 0 }
+}
+
+pub struct Outlet {
+    pub fd: i32
+    pub room: Room
+    /// How the archive is compressed, if it is.
+    pub plan: Option<btar.pack.Plan>
+    /// The CRC-32 of all that was written, before compression.
+    priv crc: u32 = 0
+    /// Why nothing more can be written.
+    pub trouble: Option<std.os.Errno> = .None
+}
+
+pub fn Outlet.new(fd: i32, room: Room, plan: Option<btar.pack.Plan>) -> Outlet { Outlet { fd, room, plan } }
+
+/// Write a compressed load, and what belongs before and after it.
+pub fn Outlet.write(mut o: Outlet, l: btar.pack.Load) needs { btar.sys.Sys, std.os.Libc } {
+    let .Some(plan) = o.plan else { return }
+    if o.trouble is .Some(_) { return }
+    let head = plan.head(l)
+    let tail = plan.tail(l, mut o.crc)
+    o.room.expect(o.fd, head.len() + l.size + tail.len())
+    try {
+        btar.sys.write_all(o.fd, head)?
+        btar.sys.write_all(o.fd, l.out[0..l.size])?
+        btar.sys.write_all(o.fd, tail)?
+    } catch { e => o.trouble = .Some(e) }
+}

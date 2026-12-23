@@ -98,7 +98,7 @@ pub fn make(move o: btar.options.Options, move sink: btar.output.Sink, move know
         parts.push(.Task { task: .Items { from: i, to } })
         i = to
     }
-    let b = btar.board.Board.new(parts, BUDGET, std.num.max<u64>(files / 4, 1))
+    let b = btar.board.Board.new(parts, BUDGET, std.num.max<u64>(files / 4, 1), s.sink.outlet())
     defer b.release()
     s = fill(job, b, move s, width)?
     s.flush_text()
@@ -207,7 +207,6 @@ priv fn labour(job: btar.walk.Job, b: btar.board.Board) needs { btar.walk.Files 
 priv fn Scribe.step(mut s: Scribe, job: btar.walk.Job, b: btar.board.Board, mut w: btar.walk.Walker, move next: btar.board.Next) -> bool needs { Making } fails { btar.report.Stop } {
     match next {
         .End => { s.sink.finish(b)?; return false }
-        .Load => s.sink.catch_up(b)?,
         .Task { task, id } => {
             let parts = w.run(job, b, task)
             b.finish(id, parts)
