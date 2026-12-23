@@ -3,6 +3,7 @@ namespace btar
 
 pub fn main() -> u8 {
     provide { btar.sys.System } {
+        btar.sys.occupy()
         if btar.far.ferry(std.os.args_bytes()) is .Some(code) { return code }
         let name = if std.os.argv0_bytes() is .Some(n) { n.view_of().to_vec() } else { std.bytes.of_str("tar") }
         let status = Shared.new_atomic<u8>(0)
@@ -10,6 +11,10 @@ pub fn main() -> u8 {
         let utf8 = btar.quote.locale_is_utf8()
         let code = try { run(name, utf8, status, voice)? } catch { btar.report.Stop { code } => code }
         if code == 0 { code = status.with { s => s.load(.Relaxed) } }
+        let lost = voice.with_mutex { v => v.lost }
+        if lost[0] { btar.sys.write_all(2, "${std.text.from_utf8_lossy(name)}: stdout: write error\n") ?? () }
+        // GNU tar ends like this, too.
+        if lost[0] || lost[1] { code = 2 }
         status.release_atomic()
         voice.release_mutex()
         code
@@ -36,7 +41,13 @@ priv fn run(name: Vec<u8>, utf8: bool, status: Shared<Atomic<u8>>, voice: Shared
         btar.args.parse(std.os.args_bytes(), if more is .Some(m) { .Some(m.view_of().to_vec()) } else { .None })?
     }
     match parsed {
-        .Text { text } => { btar.sys.write_all(1, text.view_of()) ?? (); 0 }
+        .Text { text, sure } => {
+            try { btar.sys.write_all(1, text.view_of())?; 0 } catch { e => {
+                if !sure { return 0 }
+                btar.sys.write_all(2, "${std.text.from_utf8_lossy(name)}: stdout: write error: ${btar.sys.message(e.code)}\n") ?? ()
+                2
+            } }
+        }
         .Work { options } => {
             options.quoting.utf8 = utf8
             btar.far.prepare(mut options)

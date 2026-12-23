@@ -239,6 +239,16 @@ pub fn cpath(path: [u8]) -> Vec<u8> {
     out
 }
 
+/// Open something in place of standard input, output or error if they are closed. Else a file would get
+/// their number, and what's meant for them. It fails if they are used, as if they were closed.
+pub fn occupy() needs { Sys } {
+    for fd in [0i32, 1, 2] {
+        try { let _ = Sys.lseek(fd, 0, std.os.SEEK_CUR)? } catch {
+            e => if e.code == std.os.EBADF { let _ = Sys.openat(AT_FDCWD, b"/dev/null\0", if fd == 0 { std.os.O_WRONLY } else { std.os.O_RDONLY }, 0) ?? 0 },
+        }
+    }
+}
+
 /// Write all of `bytes`, however many calls that takes.
 pub fn write_all(fd: i32, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
     let at: u64 = 0

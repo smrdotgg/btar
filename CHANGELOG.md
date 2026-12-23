@@ -26,6 +26,9 @@
   compared with each name.
 - Large archives are listed 1.5 to 3 times as fast, as several threads look for the headers. The same goes for
   extracting a few members, and for finding the end to add more. Small ones take less time than before, too.
+- A listing that can't be written, to a full disk for example, is an error, as is a message. Before, the exit
+  status didn't tell.
+- If standard output or error is closed (`2>&-`), messages can't end up in the archive.
 - Many small differences from GNU tar are gone, which random options and archives brought to light:
   - `--exclude-tag`, `--exclude-caches`, `--exclude-ignore`, `--exclude-vcs-ignores` and their variants are for
     the names that come after them. In incremental archives, all that says what to leave out is for all names.

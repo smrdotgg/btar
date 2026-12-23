@@ -159,26 +159,27 @@ pub fn columns() -> Option<u64> needs { Signals } {
     if size[1] > 0 { .Some(size[1].to_u64()) } else { .None }
 }
 
-/// Do what's to be done at `m`. What belongs in the listing goes to `fd`.
-pub fn act(p: Plan, m: Mark, program: [u8], fd: i32) needs { btar.sys.Sys, std.os.Libc, Signals, btar.child.Spawn, std.sys.Clock } {
-    if m.number == 0 { p.act_on(.Totals, m, program, fd); return }
-    for a in p.actions { p.act_on(a, m, program, fd) }
+/// Do what's to be done at `m`. What belongs in the listing goes to `fd`. `lost` is set if standard error
+/// doesn't take what's for it.
+pub fn act(p: Plan, m: Mark, program: [u8], fd: i32, mut lost: bool) needs { btar.sys.Sys, std.os.Libc, Signals, btar.child.Spawn, std.sys.Clock } {
+    if m.number == 0 { p.act_on(.Totals, m, program, fd, mut lost); return }
+    for a in p.actions { p.act_on(a, m, program, fd, mut lost) }
 }
 
-priv fn Plan.act_on(p: Plan, a: Action, m: Mark, program: [u8], fd: i32) needs { btar.sys.Sys, std.os.Libc, Signals, btar.child.Spawn, std.sys.Clock } {
+priv fn Plan.act_on(p: Plan, a: Action, m: Mark, program: [u8], fd: i32, mut lost: bool) needs { btar.sys.Sys, std.os.Libc, Signals, btar.child.Spawn, std.sys.Clock } {
     let program = std.text.from_utf8_lossy(program)
     match a {
         .Dot => btar.sys.write_all(fd, b".") ?? (),
         .Bell => to_terminal([7]),
         .Totals => {
             let bytes = if p.writes() { m.written } else { m.read }
-            btar.sys.write_all(2, btar.totals.text(if p.writes() { "written" } else { "read" }, bytes, p.elapsed())) ?? ()
+            btar.sys.write_all(2, btar.totals.text(if p.writes() { "written" } else { "read" }, bytes, p.elapsed())) ?? { lost = true }
         }
         .Echo { text } => {
             let line = std.bytes.of_str("$program: ")
             if text is .Some(t) { p.expand(t, m, mut line) } else { line.push_bytes("${if m.writing { "Write" } else { "Read" }} checkpoint ${m.number}") }
             line.push(10)
-            btar.sys.write_all(2, line) ?? ()
+            btar.sys.write_all(2, line) ?? { lost = true }
         }
         .Terminal { text } => { let all: Vec<u8> = []; p.expand(text, m, mut all); to_terminal(all) }
         .Run { command } => p.run(command, m),

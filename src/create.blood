@@ -4,8 +4,7 @@ namespace btar.create
 /// Turns pieces into an archive.
 priv struct Scribe {
     sink: btar.output.Sink
-    /// Where names are listed.
-    voice: i32
+    /// The names that are listed next.
     text: std.bytes.Bytes
     lister: btar.listing.Lister
     /// Files with several names, by device and number.
@@ -53,8 +52,7 @@ pub fn make(move o: btar.options.Options, move sink: btar.output.Sink, move know
     let width: u64 = if o.interactive { 1 } else { std.num.min<u64>(wide(), std.num.max<u64>(files / 16, 1)) }
     sink.helped = width > 1
     let lines = o.verbose > 1 || o.block_number
-    let voice = btar.archive.voice(o, if sink.open { 2 } else { 1 })?
-    btar.report.Report.redirect(voice)
+    btar.report.Report.redirect(btar.archive.voice(o, if sink.open { 2 } else { 1 })?)
     let job = btar.walk.Job {
         exclude: btar.glob.Patterns.new(o.exclude.clone()),
         header: btar.header.Writer { format: o.format, pax: o.pax.clone(), pid: btar.sys.Sys.getpid(), root: if o.numeric_owner { ([], []) } else { (btar.sys.name_of(0, false), btar.sys.name_of(0, true)) }, times: o.incremental },
@@ -84,7 +82,7 @@ pub fn make(move o: btar.options.Options, move sink: btar.output.Sink, move know
     let order: Vec<u64> = if dumping { arrange(mut job) } else { [] }
     let s = Scribe {
         lister: btar.listing.Lister.of(job.options, job.options.verbose > 1),
-        sink, voice, text: std.bytes.Bytes.new(),
+        sink, text: std.bytes.Bytes.new(),
         seen: Map.new(), names: [], left: [], said: [], files: [], directories: [], block: 0, first: .None,
     }
     // It would have gathered all names by now.
@@ -264,9 +262,10 @@ priv fn Scribe.once(mut s: Scribe, text: Vec<u8>) needs { btar.walk.Files } {
     btar.report.note(text)
 }
 
-priv fn Scribe.flush_text(mut s: Scribe) needs { std.os.Libc } {
+priv fn Scribe.flush_text(mut s: Scribe) needs { btar.report.Report } {
     if s.text.len() == 0 { return }
-    btar.sys.write_all(s.voice, s.text.view_of()) ?? ()
+    btar.report.Report.print(s.text.view_of())
+    btar.report.Report.flush()
     s.text.clear()
 }
 

@@ -143,6 +143,14 @@ $ cat i9; echo more >> t/d/b; touch -d 2020-01-01T00:00:00Z t/d/b
 $ cat i10
 """}
 
+# Standard input, output or error may be closed or full. Nothing that's meant for them gets into the archive.
+STEPS["losing"] = "$ mkdir a e; echo x > a/f; tar -cf y.tar a\n" + "\n".join(f"$ [ -e /dev/full ] || exit 0; exec 2>&1; (tar {c}); echo $?; tar -tf w.tar; true" for c in [
+    f"{c} {to}" for to in (">&-", ">/dev/full") for c in (
+        "-tf y.tar", "-tvf y.tar a gone", "-cvf w.tar a", "-rvf w.tar a", "-xvf y.tar -C e", "-xOvf y.tar", "-tf y.tar --index-file=i", "-cf - a", "-cvf - a", "-dvf y.tar", "-cvvf w.tar -g snap a",
+        "-vf w.tar --delete a/f", "-xf y.tar -C e --to-command=cat", "--show-defaults", "--show-snapshot-field-ranges", "--version", "--help", "--usage")] + [
+    "-cf w.tar /dev/null 2>&-", "-cf w.tar /dev/null 2>/dev/full", "-cvf w.tar gone a 2>&-", "-cf w.tar a --totals 2>&-", "-tf y.tar --checkpoint=1 2>/dev/full", "-tf y.tar --checkpoint=1 --checkpoint-action=totals 2>&-",
+    "-xOvf y.tar 2>&-", "-tvf y.tar <&- >&- 2>&-", "-cvf w.tar a <&- >&- 2>&-", "-tf - <&-", "-cf w.tar a <&-", "-xwf y.tar <&-", "-xvf y.tar -C e <&- 2>&-"])
+
 
 def header(name, kind=b"0", size=0, link=b"", more=()):
     h = bytearray(512)
@@ -160,13 +168,16 @@ SPARSE = header(b"s:p", b"S", 512, more=((386, b"%011o\0" % 1000), (398, b"%011o
 def plain(text, here):
     text = text.replace(here.encode(), b"HERE")
     text = re.sub(rb"is [\d.]+ s in the future", b"is SOME s in the future", text)
+    text = re.sub(rb"[\d.]+[KMG]?iB/s", b"SPEED", text)
     return re.sub(rb"tar: \d+: Child", b"tar: PID: Child", text)
 
 
 def go(tool, part):
     here = f"{work}/{part}.{'gnu' if tool == gnu else 'btar'}"
     os.mkdir(here)
-    env = {"PATH": os.environ["PATH"], "LC_ALL": "C.UTF-8", "TZ": "UTC", "HOME": "/"}
+    os.mkdir(f"{here}.bin")
+    os.symlink(tool, f"{here}.bin/tar")
+    env = {"PATH": f"{here}.bin:{os.environ['PATH']}", "LC_ALL": "C.UTF-8", "TZ": "UTC", "HOME": "/"}
     subprocess.run(["sh", "-ec", SETUP], cwd=here, env=env, check=True)
     for name, data in (("k.tar", ODD), ("sp.tar", SPARSE)):
         with open(f"{here}/{name}", "wb") as f:

@@ -247,7 +247,8 @@ priv struct Parser {
 /// What a command line comes to: work to do, or text to print.
 pub enum Parsed {
     Work { options: btar.options.Options }
-    Text { text: std.bytes.Bytes }
+    /// With `sure`, it matters whether the text can be written.
+    Text { text: std.bytes.Bytes, sure: bool }
 }
 
 /// What to run and to say when no option says otherwise.
@@ -287,7 +288,7 @@ pub fn parse(args: Vec<std.bytes.Bytes>, more: Option<Vec<u8>>) -> Parsed needs 
         dangling: [], names: 0, times: [], pax_given: false, listed: false, lists: [], now: btar.dates.Time { sec: wall / 1_000_000_000, nsec: wall % 1_000_000_000 },
         warnings_on: 0, warnings_off: 0, scope: btar.transform.Scope {}, existing: "", o_given: false, one_top_level: false, suffix_given: false, control: false,
     }
-    if p.words(words, .None)? is .Some(t) { return .Text(move t) }
+    if p.words(words, .None)? is .Some(t) { return .Text { text: move t.0, sure: t.1 } }
     p.finish()?
     .Work(p.o)
 }
@@ -366,7 +367,7 @@ priv fn by_name(name: [u8], all: [u8]) -> u64 needs { btar.report.Report } fails
 }
 
 /// Take in `words`. Those of a list come with its name and line. Text to print ends it early.
-priv fn Parser.words(mut p: Parser, words: Vec<Vec<u8>>, list: Option<(Vec<u8>, u64)>) -> Option<std.bytes.Bytes> needs { btar.report.Report, btar.sys.Sys, std.os.Libc, btar.transform.Regex } fails { btar.report.Stop } {
+priv fn Parser.words(mut p: Parser, words: Vec<Vec<u8>>, list: Option<(Vec<u8>, u64)>) -> Option<(std.bytes.Bytes, bool)> needs { btar.report.Report, btar.sys.Sys, std.os.Libc, btar.transform.Regex } fails { btar.report.Stop } {
     let i: u64 = 0
     let only_names = false
     while i < words.len() {
@@ -738,7 +739,7 @@ priv const VCS_FILES: [str; 23] = [
 ]
 
 /// Take in one option. The text it gives back, if any, is all there is to do.
-priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: str) -> Option<std.bytes.Bytes> needs { btar.report.Report, btar.sys.Sys, std.os.Libc, btar.transform.Regex } fails { btar.report.Stop } {
+priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: str) -> Option<(std.bytes.Bytes, bool)> needs { btar.report.Report, btar.sys.Sys, std.os.Libc, btar.transform.Regex } fails { btar.report.Stop } {
     let v: Vec<u8> = if given is .Some(x) { x.clone() } else { [] }
     match name {
         "create" => p.set_mode(.Create)?,
@@ -1030,11 +1031,11 @@ priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: s
         "quote-chars" => for c in v { p.o.quoting.also.push(c); p.o.quoting.never.retain { x => x != c } },
         "no-quote-chars" => for c in v { p.o.quoting.never.push(c); p.o.quoting.also.retain { x => x != c } },
         "restrict" => p.o.restricted = true,
-        "help" => return .Some(btar.help.help(btar.report.program())),
-        "usage" => return .Some(btar.help.usage(btar.report.program())),
-        "version" => return .Some(btar.help.version()),
-        "show-defaults" => { let t = std.bytes.Bytes.new(); t.push_str(DEFAULTS); t.push_byte('\n'); return .Some(move t) }
-        "show-snapshot-field-ranges" => return .Some(btar.help.ranges()),
+        "help" => return .Some((btar.help.help(btar.report.program()), false)),
+        "usage" => return .Some((btar.help.usage(btar.report.program()), false)),
+        "version" => return .Some((btar.help.version(), false)),
+        "show-defaults" => { let t = std.bytes.Bytes.new(); t.push_str(DEFAULTS); t.push_byte('\n'); return .Some((move t, true)) }
+        "show-snapshot-field-ranges" => return .Some((btar.help.ranges(), true)),
         _ => fail btar.report.fatal("$shown: not supported"),
     }
     .None

@@ -49,6 +49,13 @@ pub shareable service Report {
 pub struct Voice {
     pub fd: i32 = 1
     pub text: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Whether something for standard output or standard error couldn't be written.
+    pub lost: [bool; 2] = [false; 2]
+}
+
+/// Write `text` to `fd`, or remember that it's lost.
+priv fn Voice.write(mut v: Voice, fd: i32, text: [u8]) needs { std.os.Libc } {
+    btar.sys.write_all(fd, text) ?? { if fd == 1 || fd == 2 { v.lost[(fd - 1).to_u64()] = true } }
 }
 
 priv fn Voice.add(mut v: Voice, text: [u8]) needs { std.os.Libc } {
@@ -58,20 +65,21 @@ priv fn Voice.add(mut v: Voice, text: [u8]) needs { std.os.Libc } {
 
 priv fn Voice.flush(mut v: Voice) needs { std.os.Libc } {
     if v.text.len() == 0 { return }
-    btar.sys.write_all(v.fd, v.text.view_of()) ?? ()
-    v.text.clear()
+    let text = std.mem.replace(mut v.text, std.bytes.Bytes.new())
+    v.write(v.fd, text.view_of())
+    text.clear()
+    v.text = text
 }
 
 priv fn speak(program: Vec<u8>, status: Shared<Atomic<u8>>, voice: Shared<std.sync.Mutex<Voice>>, kind: Kind, text: [u8]) needs { std.os.Libc } {
     status.with { s => raise(s, kind) }
     if text.len() == 0 { return }
-    voice.with_mutex { mut v => v.flush() }
     let line = std.bytes.Bytes.with_capacity(program.len() + text.len() + 3)
     line.push_bytes(program)
     line.push_str(": ")
     line.push_bytes(text)
     line.push_byte('\n')
-    btar.sys.write_all(2, line.view_of()) ?? ()
+    voice.with_mutex { mut v => { v.flush(); v.write(2, line.view_of()) } }
 }
 
 /// Says things at once.
@@ -95,8 +103,7 @@ pub layer Report.Terminal(move program: Vec<u8>, move quoting: btar.quote.Quotin
     }
     fn program() -> str { std.text.from_utf8_lossy(program) }
     fn tell(text: str) {
-        voice.with_mutex { mut v => v.flush() }
-        btar.sys.write_all(2, text) ?? ()
+        voice.with_mutex { mut v => { v.flush(); v.write(2, std.bytes.of_str(text)) } }
     }
     fn print(text: [u8]) { voice.with_mutex { mut v => v.add(text) } }
     fn flush() { voice.with_mutex { mut v => v.flush() } }
@@ -105,7 +112,7 @@ pub layer Report.Terminal(move program: Vec<u8>, move quoting: btar.quote.Quotin
         voice.with_mutex { mut v => { v.flush(); btar.sys.write_all(v.fd, question) ?? (); answer(answers, v.fd) } }
     }
     fn mark(m: btar.checkpoint.Mark) {
-        voice.with_mutex { mut v => if m.number > 0 || btar.checkpoint.came(signal) { v.flush(); btar.checkpoint.act(plan, m, program, v.fd) } }
+        voice.with_mutex { mut v => if m.number > 0 || btar.checkpoint.came(signal) { v.flush(); btar.checkpoint.act(plan, m, program, v.fd, mut v.lost[1]) } }
     }
     fn change(q: btar.volumes.Question) -> btar.volumes.Answer { voice.with_mutex { mut v => { v.flush(); btar.volumes.ask(q, program) } } }
 }
