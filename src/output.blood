@@ -26,11 +26,15 @@ pub struct Sink {
     priv room: u64 = 0
     /// Contents on their way from a file to an archive that isn't compressed.
     priv copy: Vec<u8> = []
+    /// Counts records for those who want to know.
+    pub tally: btar.checkpoint.Tally
 }
 
 /// From this size on, room for `AHEAD` more bytes is set aside.
 const RESERVE: u64 = 16 << 20
 const AHEAD: u64 = 64 << 20
+/// What a pipe takes at once when it's ready.
+const STEP: u64 = if std.os.linux() { 4096 } else { 512 }
 
 /// Open the archive called `name` for writing.
 pub fn open(name: Vec<u8>, o: btar.options.Options, width: u64) -> Sink needs { Writing, btar.child.Spawn, std.sys.Env } fails { btar.report.Stop } {
@@ -59,7 +63,7 @@ pub fn on(fd: i32, name: Vec<u8>, o: btar.options.Options, from: u64) -> Sink ne
     let _ = std.os.Libc.fstat(fd, mut st) ?? 0
     let regular = std.sys.stat_mode(st) & 0o170000 == 0o100000
     Sink {
-        fd, name: name.clone(), record: o.blocking * 512, nowhere: is_null(fd), open: fd == 1, total: from, from, filled: from,
+        tally: btar.checkpoint.Tally.new(o), fd, name: name.clone(), record: o.blocking * 512, nowhere: is_null(fd), open: fd == 1, total: from, from, filled: from,
         identity: if regular { .Some((std.sys.stat_dev(st), std.sys.stat_ino(st))) } else { .None },
     }
 }
@@ -132,12 +136,18 @@ priv fn is_null(fd: i32) -> bool needs { std.os.Libc, btar.sys.Sys } {
     ok && std.sys.stat_mode(a) & 0o170000 == 0o020000 && std.sys.stat_rdev(a) == std.sys.stat_rdev(b)
 }
 
+/// Take note that `n` more bytes are about to be written.
+pub fn Sink.count(mut s: Sink, n: u64) needs { btar.report.Report } {
+    if s.tally.on() && n > 0 { s.tally.wrote((s.total + n - 1) / s.record - s.from / s.record) }
+}
+
 pub fn Sink.write(mut s: Sink, b: btar.board.Board, bytes: [u8]) needs { Writing, btar.child.Spawn } fails { btar.report.Stop } {
+    s.count(bytes.len())
     s.total += bytes.len()
-    if s.nowhere { return }
+    if s.nowhere { s.answer(s.total); return }
     if s.packer.len() == 0 {
         s.expect(bytes.len())
-        try { btar.sys.write_all(s.fd, bytes)? } catch { e => fail s.stuck(e) }
+        try { s.put(bytes, s.total - bytes.len())? } catch { e => fail s.stuck(e) }
         return
     }
     let at: u64 = 0
@@ -146,9 +156,26 @@ pub fn Sink.write(mut s: Sink, b: btar.board.Board, bytes: [u8]) needs { Writing
         let from = s.packer[0].load.end
         let _ = std.slice.copy_bytes(mut s.packer[0].load.data[from..from + n], bytes[at..at + n])
         at += n
-        if s.packer[0].add(n) { s.send_off(b, false)? }
+        if s.packer[0].add(n) { s.send_off(b, false)?; s.answer(s.total) }
     }
 }
+
+/// Write `bytes`, before which there were `total`.
+priv fn Sink.put(s: Sink, bytes: [u8], total: u64) needs { Writing } fails { std.os.Errno } {
+    if !s.tally.asked() { btar.sys.write_all(s.fd, bytes)?; return }
+    // Bit by bit, as others may take their time to read it.
+    let at: u64 = 0
+    while at < bytes.len() {
+        while !btar.sys.writable_soon(s.fd) { s.answer(total + at) }
+        let to = std.num.min<u64>(at + STEP, bytes.len())
+        btar.sys.write_all(s.fd, bytes[at..to])?
+        at = to
+    }
+    s.answer(total + at)
+}
+
+/// Give an answer if a signal asks for totals, when `total` bytes were written.
+priv fn Sink.answer(s: Sink, total: u64) needs { btar.report.Report } { if s.tally.asked() { s.tally.answer(0, total) } }
 
 /// Write the data of all `pieces`.
 pub fn Sink.write_pieces(mut s: Sink, b: btar.board.Board, pieces: Vec<btar.board.Piece>) needs { Writing, btar.child.Spawn } fails { btar.report.Stop } {
@@ -158,9 +185,15 @@ pub fn Sink.write_pieces(mut s: Sink, b: btar.board.Board, pieces: Vec<btar.boar
     }
     let n: u64 = 0
     for p in pieces { n += p.data.len }
+    s.count(n)
     s.total += n
-    if s.nowhere { return }
+    if s.nowhere { s.answer(s.total); return }
     s.expect(n)
+    if s.tally.asked() {
+        let total = s.total - n
+        for p in pieces { try { s.put(p.data.view_of(), total)? } catch { e => fail s.stuck(e) }; total += p.data.len }
+        return
+    }
     try { write_all(s.fd, pieces)? } catch { e => fail s.stuck(e) }
 }
 
@@ -178,12 +211,13 @@ pub fn Sink.read(mut s: Sink, fd: i32, at: u64, most: u64) -> u64 needs { std.os
 
 /// Put the `n` bytes that were just read into the archive.
 pub fn Sink.keep(mut s: Sink, b: btar.board.Board, n: u64) needs { Writing, btar.child.Spawn } fails { btar.report.Stop } {
+    s.count(n)
     s.total += n
     if s.packer.len() > 0 {
-        if s.packer[0].add(n) { s.send_off(b, false)? }
-    } else if !s.nowhere {
+        if s.packer[0].add(n) { s.send_off(b, false)?; s.answer(s.total) }
+    } else if s.nowhere { s.answer(s.total) } else {
         s.expect(n)
-        try { btar.sys.write_all(s.fd, s.copy[0..n])? } catch { e => fail s.stuck(e) }
+        try { s.put(s.copy[0..n], s.total - n)? } catch { e => fail s.stuck(e) }
     }
 }
 
@@ -253,6 +287,7 @@ pub fn Sink.finish(mut s: Sink, b: btar.board.Board) needs { Writing, btar.child
     let last = (s.record - end % s.record) % s.record
     let zeros = std.Vec.zeroed_u8(1024 + last)
     s.write(b, zeros)?
+    if s.tally.on() { s.tally.wrote(s.written() / s.record) }
     if s.packer.len() > 0 {
         s.send_off(b, true)?
         while !s.packer[0].idle() { s.wait(b)? }

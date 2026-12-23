@@ -39,6 +39,10 @@ pub struct Source {
     priv pumped: bool = false
     /// Whether what it found was damaged.
     priv failed: bool = false
+    /// Whether it was found out by looking that the archive is compressed.
+    pub guessed: bool = false
+    /// Counts records for those who want to know.
+    pub tally: btar.checkpoint.Tally = btar.checkpoint.Tally {}
 }
 
 pub const WINDOW: u64 = 1 << 20
@@ -89,6 +93,7 @@ pub fn on(fd: i32, name: Vec<u8>, o: btar.options.Options, unpack: bool) -> Sour
     if !unpack { fail btar.report.fatal(b"Cannot update compressed archives") }
     if !regular && !btar.coding.known(coding) { fail btar.report.fatal("Archive is compressed. Use ${btar.coding.option(coding)} option") }
     s.unpack(coding, [], regular)?
+    s.guessed = true
     s
 }
 
@@ -266,6 +271,7 @@ priv fn Source.read_at(mut s: Source, at: u64) -> u64 needs { btar.unpack.Unpack
             size = std.num.min<u64>(size, at + (to - to % PEEK - s.ahead))
             s.pace *= 4
         }
+        if s.tally.asked() && !s.seekable { while !btar.sys.readable_soon(s.fd) { s.tally.answer(s.ahead, 0) } }
         let started = if jumped { btar.sys.ticks() } else { 0 }
         let failed: Option<std.os.Errno> = .None
         let got: u64 = try {
@@ -303,6 +309,9 @@ pub fn Source.jump(mut s: Source, place: u64) {
     s.at = 0
     s.end = 0
 }
+
+/// Take note of how far we are.
+pub fn Source.count(mut s: Source) needs { btar.report.Report } { s.tally.read(s.place()) }
 
 /// Move `n` bytes on. False if the archive ends before that.
 pub fn Source.skip(mut s: Source, n: u64) -> bool needs { btar.unpack.Unpacking } fails { btar.report.Stop } {

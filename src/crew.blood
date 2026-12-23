@@ -5,6 +5,8 @@ namespace btar.crew
 @derive(Copy, Eq)
 pub enum What {
     File, Link, Symlink, Node, Compare, Say, Print
+    /// See to the mark `number`.
+    Mark
     /// Write some of a file that's open.
     Part
     /// Nothing more comes for that file. With `Close`, that's because the archive has ended.
@@ -56,6 +58,7 @@ pub struct Job {
     pub text: Vec<u8> = []
     pub tasks: Vec<Task> = []
     pub runs: Vec<btar.board.Run> = []
+    pub marks: Vec<btar.checkpoint.Mark> = []
     /// Jobs that have to be done before.
     pub needs: Vec<u64> = []
     /// Whether all earlier jobs have to be, and otherwise from which one on.
@@ -263,6 +266,7 @@ pub fn Worker.run(mut w: Worker, r: btar.place.Rules, job: Job) needs { btar.pla
         let base = t.base.to_u64()
         match t.what {
             .Print => btar.report.Report.print(path),
+            .Mark => btar.report.Report.mark(job.marks[t.number]),
             .Say => btar.report.Report.say(t.say, path),
             .File => w.file(r, job, t, path),
             .Part => w.part_of(r, job, t, path),

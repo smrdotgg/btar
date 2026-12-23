@@ -15,17 +15,31 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run(name: Vec<u8>, utf8: bool, status: Shared<Atomic<u8>>, voice: Shared<std.sync.Mutex<btar.report.Voice>>) -> u8 needs { std.sys.Env, std.sys.Clock, std.os.Libc, std.tasks.Tasks, btar.sys.Sys, btar.child.Spawn, btar.transform.Regex, btar.mill.Help } fails { btar.report.Stop } {
+/// What to do at checkpoints. Signals that matter wait until we look from here on.
+priv fn plan_of(o: btar.options.Options) -> btar.checkpoint.Plan needs { std.sys.Env, std.sys.Clock, btar.checkpoint.Signals } {
+    if o.totals_signal is .Some(s) { btar.checkpoint.hold(s) }
+    for a in o.checkpoints { if a is .Wait { signal } { btar.checkpoint.hold(signal) } }
+    if o.checkpoint == 0 && o.totals_signal is .None { return btar.checkpoint.Plan {} }
+    let columns: Option<u64> = if std.sys.Env.var_bytes("COLUMNS") is .Some(c) { btar.args.number(c.view_of()) } else { .None }
+    btar.checkpoint.Plan {
+        actions: if o.checkpoints.len() > 0 { o.checkpoints.clone() } else { [.Echo { text: .None }] },
+        archive: btar.archive.name(o), letter: btar.args.letter(o.mode), blocking: o.blocking, started: std.time.wall_ns(),
+        columns: btar.checkpoint.columns() ?? columns ?? 80, variables: btar.child.environment(),
+    }
+}
+
+priv fn run(name: Vec<u8>, utf8: bool, status: Shared<Atomic<u8>>, voice: Shared<std.sync.Mutex<btar.report.Voice>>) -> u8 needs { std.sys.Env, std.sys.Clock, std.os.Libc, std.tasks.Tasks, btar.sys.Sys, btar.child.Spawn, btar.transform.Regex, btar.mill.Help, btar.checkpoint.Signals } fails { btar.report.Stop } {
     let before = btar.quote.Quoting { utf8, also: [':'] }
     let more = std.sys.Env.var_bytes("TAR_OPTIONS")
-    let parsed = provide { btar.report.Report.Terminal(name.clone(), move before, status.share(), voice.share()) } {
+    let parsed = provide { btar.report.Report.Terminal(name.clone(), move before, status.share(), voice.share(), btar.checkpoint.Plan {}, 0) } {
         btar.args.parse(std.os.args_bytes(), if more is .Some(m) { .Some(m.view_of().to_vec()) } else { .None })?
     }
     match parsed {
         .Text { text } => { btar.sys.write_all(1, text.view_of()) ?? (); 0 }
         .Work { options } => {
             options.quoting.utf8 = utf8
-            provide { btar.report.Report.Terminal(name.clone(), options.quoting.clone(), status.share(), voice.share()) } {
+            let plan = plan_of(options)
+            provide { btar.report.Report.Terminal(name.clone(), options.quoting.clone(), status.share(), voice.share(), move plan, options.totals_signal ?? 0) } {
                 match options.mode {
                     .Create => btar.create.create(options)?,
                     .List | .Extract | .Compare | .TestLabel => btar.archive.open(options)?,

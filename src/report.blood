@@ -35,6 +35,8 @@ pub shareable service Report {
     fn flush();
     /// Print to `fd` instead.
     fn redirect(fd: i32);
+    /// Do what's to be done at this point.
+    fn mark(m: btar.checkpoint.Mark);
 }
 
 /// Text on its way out.
@@ -67,7 +69,7 @@ priv fn speak(program: Vec<u8>, status: Shared<Atomic<u8>>, voice: Shared<std.sy
 }
 
 /// Says things at once.
-pub layer Report.Terminal(move program: Vec<u8>, move quoting: btar.quote.Quoting, move status: Shared<Atomic<u8>>, move voice: Shared<std.sync.Mutex<Voice>>): Report needs { std.os.Libc, btar.sys.Sys } {
+pub layer Report.Terminal(move program: Vec<u8>, move quoting: btar.quote.Quoting, move status: Shared<Atomic<u8>>, move voice: Shared<std.sync.Mutex<Voice>>, move plan: btar.checkpoint.Plan, signal: i32): Report needs { std.os.Libc, btar.sys.Sys, btar.child.Spawn, btar.checkpoint.Signals, std.sys.Clock } {
     fn say(kind: Kind, text: [u8]) { speak(program, status, voice, kind, text) }
     fn once(number: u64, text: [u8]) { speak(program, status, voice, .Failure, text) }
     fn style() -> btar.quote.Style { quoting.style }
@@ -86,6 +88,9 @@ pub layer Report.Terminal(move program: Vec<u8>, move quoting: btar.quote.Quotin
     fn print(text: [u8]) { voice.with_mutex { mut v => v.add(text) } }
     fn flush() { voice.with_mutex { mut v => v.flush() } }
     fn redirect(fd: i32) { voice.with_mutex { mut v => { v.fd = fd } } }
+    fn mark(m: btar.checkpoint.Mark) {
+        voice.with_mutex { mut v => if m.number > 0 || btar.checkpoint.came(signal) { v.flush(); btar.checkpoint.act(plan, m, program, v.fd) } }
+    }
 }
 
 /// Something that was said while others were still to be heard.
@@ -94,6 +99,7 @@ pub enum Event {
     Once { number: u64, text: Vec<u8> }
     Tell { text: str }
     Print { text: Vec<u8> }
+    Mark { mark: btar.checkpoint.Mark }
 }
 
 /// Writes down what is said, to be said later.
@@ -109,6 +115,7 @@ pub layer Report.Recorder(move into: Shared<std.sync.Mutex<Vec<Event>>>): Report
     fn print(text: [u8]) { into.with_mutex { mut v => add_text(mut v, text) } }
     fn flush() {}
     fn redirect(fd: i32) { Report.redirect(fd) }
+    fn mark(m: btar.checkpoint.Mark) { if m.now { Report.mark(m) } else { into.with_mutex { mut v => v.push(.Mark { mark: m }) } } }
 }
 
 /// Add to the last text, if nothing was said since.
@@ -129,6 +136,7 @@ pub fn replay(events: Vec<Event>, mut last: u64) needs { Report } {
         .Once { number, text } => if number != last { last = number; Report.say(.Failure, text) },
         .Tell { text } => Report.tell(text),
         .Print { text } => Report.print(text),
+        .Mark { mark } => Report.mark(mark),
     } }
 }
 

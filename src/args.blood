@@ -423,7 +423,7 @@ priv fn quoted(before: str, name: [u8], after: str) -> std.bytes.Bytes needs { b
 }
 
 /// A number, and nothing else.
-priv fn number(s: [u8]) -> Option<u64> {
+pub fn number(s: [u8]) -> Option<u64> {
     if s.len() == 0 { return .None }
     let v: u64 = 0
     for c in s {
@@ -934,25 +934,34 @@ priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: s
         "block-number" => p.o.block_number = true,
         "totals" => {
             if given.is_some() {
-                p.o.totals_signal = .Some(match text(if std.bytes.starts_with(v, b"SIG") { v[3..v.len()] } else { v.view_of() }) {
-                    "HUP" => 1,
-                    "INT" => 2,
-                    "QUIT" => 3,
-                    "USR1" => if std.os.linux() { 10 } else { 30 },
-                    "USR2" => if std.os.linux() { 12 } else { 31 },
-                    _ => fail btar.report.fatal("Unknown signal name: ${text(v)}"),
-                })
+                p.o.totals_signal = .Some(signal(v)?)
             } else { p.o.totals = true }
         }
-        "checkpoint" => p.o.checkpoint = if given.is_some() { number(v) ?? { fail btar.report.fatal(b"--checkpoint value is not an integer") } } else { 10 },
+        "checkpoint" => {
+            p.o.checkpoint = 10
+            if given.is_some() {
+                let dot = v.len() > 0 && v[0] == '.'
+                let from: u64 = if dot { 1 } else { 0 }
+                if dot { p.o.checkpoints.push(.Dot) }
+                if !dot || v.len() > 1 { p.o.checkpoint = number(v[from..v.len()]) ?? { fail btar.report.fatal(b"--checkpoint value is not an integer") } }
+            }
+        }
         "checkpoint-action" => {
             let eq = std.bytes.find_byte(v, 0, v.len(), '=')
-            match text(v[0..eq]) {
-                "dot" | "." | "echo" | "ttyout" | "exec" | "bell" | "totals" | "wait" => (),
-                "sleep" => if number(v[std.num.min<u64>(eq + 1, v.len())..v.len()]).is_none() { fail btar.report.fatal("${text(v)}: not a valid timeout") },
+            let rest = v[std.num.min<u64>(eq + 1, v.len())..v.len()]
+            let what = if eq < v.len() { "${text(v[0..eq])}=" } else { text(v) }
+            p.o.checkpoints.push(match what {
+                "dot" | "." => .Dot,
+                "bell" => .Bell,
+                "totals" => .Totals,
+                "echo" => .Echo { text: .None },
+                "echo=" => .Echo { text: .Some(btar.quote.unquote(rest)) },
+                "ttyout=" => .Terminal { text: btar.quote.unquote(rest) },
+                "exec=" => .Run { command: rest.to_vec() },
+                "sleep=" => .Sleep { seconds: number(rest) ?? { fail btar.report.fatal("${text(v)}: not a valid timeout") } },
+                "wait=" => .Wait { signal: signal(rest)? },
                 _ => fail btar.report.fatal("${text(v)}: unknown checkpoint action"),
-            }
-            p.o.checkpoint_actions.push(v)
+            })
             if p.o.checkpoint == 0 { p.o.checkpoint = 10 }
         }
         "full-time" => p.o.full_time = true,
@@ -1082,6 +1091,18 @@ priv fn note_time(option: str, words: Vec<u8>, t: btar.dates.Time, utc: bool) ne
     btar.report.note(out.view_of())
 }
 
-priv fn letter(m: btar.options.Mode) -> str {
+/// The number of the signal called `v`.
+priv fn signal(v: [u8]) -> i32 needs { btar.report.Report } fails { btar.report.Stop } {
+    match text(if std.bytes.starts_with(v, b"SIG") { v[3..v.len()] } else { v }) {
+        "HUP" => 1,
+        "INT" => 2,
+        "QUIT" => 3,
+        "USR1" => if std.os.linux() { 10 } else { 30 },
+        "USR2" => if std.os.linux() { 12 } else { 31 },
+        _ => fail btar.report.fatal("Unknown signal name: ${text(v)}"),
+    }
+}
+
+pub fn letter(m: btar.options.Mode) -> str {
     match m { .Create => "-c", .Append => "-r", .Update => "-u", .Extract => "-x", .List => "-t", .Compare => "-d", .Concatenate => "-A", .Delete => "-D", .TestLabel => "--test-label", _ => "" }
 }

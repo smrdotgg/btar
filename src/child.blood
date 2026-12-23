@@ -42,8 +42,9 @@ pub fn start(words: Vec<Vec<u8>>, variables: Vec<Vec<u8>>, from: i32, to: i32) -
     let signals: [u64; 16] = [0; 16]
     signals[0] = 1 << (SIGPIPE - 1).to_u64()
     let _ = Spawn.attributes_default(mut attributes, signals)
-    // On both systems, 4 is what makes the signals count.
-    let _ = Spawn.attributes_flags(mut attributes, 4)
+    // On both systems, 4 is what makes these signals count. With 8, the program doesn't have to do
+    // without those that this one keeps waiting.
+    let _ = Spawn.attributes_flags(mut attributes, 12)
     let pid: [i32; 1] = [0]
     let code = Spawn.spawn(mut pid, words[0], actions, attributes, addresses(words), addresses(variables))
     let _ = Spawn.actions_destroy(mut actions)

@@ -121,8 +121,13 @@ pub fn readable(fd: i32) -> bool needs { Sys } {
 }
 
 /// The same, but it waits for up to a tenth of a second.
-pub fn readable_soon(fd: i32) -> bool needs { Sys } {
-    let all: [Watch; 1] = [Watch { fd, events: 1, revents: 0 }]
+pub fn readable_soon(fd: i32) -> bool needs { Sys } { soon(fd, 1) }
+
+/// Whether `fd` takes a few bytes without a wait. This also waits for up to a tenth of a second.
+pub fn writable_soon(fd: i32) -> bool needs { Sys } { soon(fd, 4) }
+
+priv fn soon(fd: i32, events: i16) -> bool needs { Sys } {
+    let all: [Watch; 1] = [Watch { fd, events, revents: 0 }]
     Sys.poll(mut all, 1, 100) != 0
 }
 
@@ -184,7 +189,7 @@ pub fn codeset() -> str needs { Sys } {
 }
 
 /// Everything the program may use.
-pub layer System = { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, btar.child.Spawn, std.tasks.PoolTasks, btar.transform.Regex, btar.mill.Help.Nobody }
+pub layer System = { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, btar.child.Spawn, std.tasks.PoolTasks, btar.transform.Regex, btar.checkpoint.Signals, btar.mill.Help.Nobody }
 
 /// `path` with a NUL after it.
 pub fn cpath(path: [u8]) -> Vec<u8> {

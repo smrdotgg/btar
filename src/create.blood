@@ -44,11 +44,14 @@ pub fn make(move o: btar.options.Options, move sink: btar.output.Sink, move know
     let width = wide()
     let lines = o.verbose > 1 || o.block_number
     let voice = voice_of(o, sink.open)?
+    btar.report.Report.redirect(voice)
     let job = btar.walk.Job {
         header: btar.header.Writer { format: o.format, pax: o.pax.clone(), pid: btar.sys.Sys.getpid(), root: if o.numeric_owner { ([], []) } else { (btar.sys.name_of(0, false), btar.sys.name_of(0, true)) } },
         base_of: [], bases: [[]],
         track: o.dereference || o.items.len() > 1 && (o.transforms.len() > 0 || btar.names.overlap(o.items)),
         nowhere: sink.nowhere,
+        // What's said on the way should stand between the names it belongs to.
+        apart: sink.tally.on() && o.verbose > 0,
         archive: sink.identity,
         plan: sink.plan(),
         settled: std.time.wall_ns() / 1_000_000_000 - 1,
@@ -183,6 +186,11 @@ priv fn Scribe.step(mut s: Scribe, job: btar.walk.Job, b: btar.board.Board, mut 
 
 /// Write `pieces`, and say what there is to say about them.
 priv fn Scribe.take(mut s: Scribe, job: btar.walk.Job, b: btar.board.Board, move pieces: Vec<btar.board.Piece>) needs { Making } fails { btar.report.Stop } {
+    if job.apart && pieces.len() > 1 {
+        for p in move pieces { s.take(job, b, [p])? }
+        return
+    }
+    if s.sink.tally.on() { s.sink.count(std.num.min<u64>(pieces[0].data.len, 1)) }
     let block = s.sink.total / 512
     let stop = false
     for i in 0..pieces.len() {
@@ -192,6 +200,7 @@ priv fn Scribe.take(mut s: Scribe, job: btar.walk.Job, b: btar.board.Board, move
         block += pieces[i].data.len / 512
     }
     if stop { s.flush_text(); fail btar.report.Stop { code: 2 } }
+    if s.sink.tally.on() { s.flush_text() }
     s.sink.write_pieces(b, pieces)?
     let last = pieces.len() - 1
     for p in pieces { s.sink.total += p.unread }

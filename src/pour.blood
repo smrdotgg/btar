@@ -78,7 +78,7 @@ priv fn describe(mut p: btar.plan.Planner, o: btar.options.Options, mut all: Vec
     all.push(btar.child.variable(b"TAR_ARCHIVE", btar.archive.name(o)))
     all.push(btar.child.variable(b"TAR_VOLUME", b"1"))
     all.push(btar.child.variable(b"TAR_BLOCKING_FACTOR", std.bytes.of_str("${o.blocking}")))
-    all.push(btar.child.variable(b"TAR_FORMAT", std.bytes.of_str(match m.format { .V7 => "v7", .Ustar => "ustar", .Pax => "posix", _ => "gnu" })))
+    all.push(btar.child.variable(b"TAR_FORMAT", std.bytes.of_str(btar.options.format_name(m.format))))
     all.push(btar.child.variable(b"TAR_FILETYPE", b"f"))
     all.push(btar.child.variable(b"TAR_FILENAME", p.name))
     all.push(btar.child.variable(b"TAR_REALNAME", p.name))

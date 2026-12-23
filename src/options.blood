@@ -7,6 +7,9 @@ pub enum Mode { None, Create, Extract, List, Append, Update, Concatenate, Delete
 @derive(Copy, Eq)
 pub enum Format { Default, V7, OldGnu, Ustar, Gnu, Pax }
 
+/// What programs are told about it.
+pub fn format_name(f: Format) -> str { match f { .V7 => "v7", .Ustar => "ustar", .Pax => "posix", _ => "gnu" } }
+
 /// What an archive is compressed with. `Other` is a program the user named.
 @derive(Copy, Eq)
 pub enum Coding { None, Gzip, Bzip2, Xz, Lzma, Lzip, Lzop, Zstd, Compress, Other }
@@ -166,7 +169,7 @@ pub struct Options {
     pub afterwards: Vec<Vec<u8>> = []
     pub totals_signal: Option<i32> = .None
     pub checkpoint: u64 = 0
-    pub checkpoint_actions: Vec<Vec<u8>> = []
+    pub checkpoints: Vec<btar.checkpoint.Action> = []
     pub full_time: bool = false
     pub utc: bool = false
     pub index_file: Option<Vec<u8>> = .None

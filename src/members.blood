@@ -81,7 +81,10 @@ pub struct Reader {
     pub last: btar.options.Format
 }
 
-pub fn Reader.new(move source: btar.source.Source, o: btar.options.Options) -> Reader {
+pub fn Reader.new(move source: btar.source.Source, o: btar.options.Options) -> Reader needs { btar.report.Report } {
+    source.tally = btar.checkpoint.Tally.new(o)
+    // GNU tar starts over when it finds that the archive is compressed.
+    if source.guessed { source.tally.missed(0) }
     Reader {
         source, ignore_zeros: o.ignore_zeros, blocks: o.block_number, numeric: o.numeric_owner, warnings: o.warnings, global: [], rules: o.pax.clone(),
         found: false, base64: false, zeros_at: 0, last: .Default,
@@ -208,6 +211,16 @@ pub fn sums_up(h: [u8]) -> bool {
 
 /// Read up to the next member, and past its headers.
 pub fn Reader.next(mut r: Reader, mut m: Member) -> Step needs { Reading } fails { btar.report.Stop } {
+    let step = r.find(mut m)?
+    if r.source.tally.on() {
+        if step is .Member { r.source.tally.format = m.format }
+        r.source.count()
+        if step is .Cut { r.source.tally.missed(r.source.place()) }
+    }
+    step
+}
+
+priv fn Reader.find(mut r: Reader, mut m: Member) -> Step needs { Reading } fails { btar.report.Stop } {
     m.name.clear()
     m.link.clear()
     m.user.clear()
@@ -583,6 +596,7 @@ pub fn Reader.piece(mut r: Reader, m: Member, mut f: Flow) -> Option<Piece> need
         if left == 0 { f.run += 1; f.done = 0; continue }
         if !r.source.need(BLOCK)? {
             btar.report.failure(b"Unexpected EOF in archive")
+            r.source.tally.missed(r.source.place())
             f.cut = true
             return .None
         }
@@ -590,6 +604,7 @@ pub fn Reader.piece(mut r: Reader, m: Member, mut f: Flow) -> Option<Piece> need
         let from = r.source.at
         let at = run.at + f.done
         r.source.at += n
+        if r.source.tally.on() { r.source.count() }
         n = std.num.min<u64>(n, left)
         f.done += n
         return .Some(Piece { at, from, to: from + n })
@@ -599,5 +614,6 @@ pub fn Reader.piece(mut r: Reader, m: Member, mut f: Flow) -> Option<Piece> need
 /// Go past the data of `m`, wherever in it we are.
 pub fn Reader.pass(mut r: Reader, m: Member) needs { Reading } fails { btar.report.Stop } {
     let end = m.data_at + (m.stored + BLOCK - 1) / BLOCK * BLOCK
+    if r.source.seekable && r.source.tally.on() { r.source.count(); r.source.tally.skip(m.data_at + m.stored) }
     if !r.source.skip(end - r.source.place())? { fail cut_off() }
 }

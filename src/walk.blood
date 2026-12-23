@@ -19,6 +19,8 @@ pub struct Job {
     pub archive: Option<(u64, u64)>
     /// Files that weren't touched since this second aren't being written to.
     pub settled: i64
+    /// Whether every member has a piece of its own.
+    pub apart: bool
     /// Whether lines of the listing depend on the ones before.
     pub lines: bool
     /// How the archive is compressed here, if it is.
@@ -273,6 +275,7 @@ priv fn Walker.item(mut w: Walker, job: Job, b: btar.board.Board, base: Vec<u8>,
         w.settle()
         w.events.push(.Once { text: btar.names.removal(w.told, "member names") })
     }
+    if job.apart { w.flush(b, .None) }
     let path: Vec<u8> = if name.len() == 0 { [0] } else { btar.sys.cpath(w.path) }
     w.other(job, b, btar.sys.AT_FDCWD, path, s)
 }
@@ -297,6 +300,7 @@ priv fn Walker.entries(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, e
         let name = entries.text[at..at + e.len.to_u64() + 1]
         if slash { w.path.push('/') }
         w.path.push_bytes(name[0..name.len() - 1])
+        if job.apart { w.flush(b, .None) }
         if !w.excluded(job, s) {
             match e.kind {
                 4 => w.directory(job, b, dir, name, s),

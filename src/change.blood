@@ -20,6 +20,9 @@ priv struct Target {
     at: u64
     /// What wasn't written yet.
     waiting: Vec<u8> = []
+    /// Where writing began.
+    from: u64 = 0
+    tally: btar.checkpoint.Tally
 }
 
 /// Give up on an archive that can't be written.
@@ -36,7 +39,9 @@ priv fn Target.write(mut t: Target, bytes: [u8]) needs { btar.output.Writing } f
 
 priv fn Target.put(mut t: Target, bytes: [u8]) needs { btar.output.Writing } fails { btar.report.Stop } {
     try { if t.fd == 1 { btar.sys.write_all(1, bytes)? } else { btar.sys.write_at(t.fd, bytes, t.at)? } } catch { e => fail stuck(t.name, e) }
+    if t.tally.on() && bytes.len() > 0 { t.tally.wrote((t.at + bytes.len() - 1) / t.record - t.from / t.record) }
     t.at += bytes.len()
+    if t.tally.asked() { t.tally.answer(t.at, t.at - t.from) }
 }
 
 priv fn Target.flush(mut t: Target) needs { btar.output.Writing } fails { btar.report.Stop } {
@@ -66,6 +71,7 @@ priv fn Target.finish(mut t: Target) needs { btar.output.Writing } fails { btar.
     let end = t.at + t.waiting.len() + 2 * BLOCK
     t.write(std.Vec.zeroed_u8(2 * BLOCK + (t.record - end % t.record) % t.record))?
     t.flush()?
+    if t.tally.on() { t.tally.wrote(t.at / t.record - t.from / t.record) }
 }
 
 priv fn name_of(o: btar.options.Options) -> Vec<u8> { if o.archives.len() > 0 { o.archives[0].clone() } else { std.bytes.of_str("-") } }
@@ -135,6 +141,7 @@ pub fn append(move o: btar.options.Options) needs { Changing } fails { btar.repo
     let fd = r.source.fd
     try { let _ = btar.sys.Sys.lseek(fd, end.to_i64(), 0)? } catch { e => { btar.report.cannot("seek", name, e); fail btar.report.gone() } }
     let sink = btar.output.on(fd, name, o, end)
+    sink.tally = r.source.tally
     btar.create.make(move o, move sink, move known)?
 }
 
@@ -173,7 +180,7 @@ pub fn delete(move o: btar.options.Options) needs { Changing } fails { btar.repo
     let picker = btar.select.Picker.new(o)
     let named = !picker.all()
     let m = btar.members.Member.new()
-    let t = Target { fd: 1, name: name.clone(), record: o.blocking * BLOCK, at: 0 }
+    let t = Target { fd: 1, name: name.clone(), record: o.blocking * BLOCK, at: 0, tally: btar.checkpoint.Tally.new(o) }
     let read: u64 = 0
     // How much of it stays as it is.
     let same: u64 = 0
@@ -201,6 +208,7 @@ pub fn delete(move o: btar.options.Options) needs { Changing } fails { btar.repo
             }
         }
         read = r.source.records()
+        t.tally = r.source.tally
         t.at = read
         same = 0
         if some {
@@ -234,7 +242,7 @@ pub fn concatenate(move o: btar.options.Options) needs { Changing } fails { btar
     o.ignore_zeros = all
     let none: Map<Vec<u8>, btar.dates.Time> = Map.new()
     let end = find_end(mut r, mut none, false)?
-    let t = Target { fd: r.source.fd, name, record: o.blocking * BLOCK, at: end }
+    let t = Target { fd: r.source.fd, name, record: o.blocking * BLOCK, at: end, from: end, tally: r.source.tally }
     let own = std.sys.zero_stat()
     let _ = std.os.Libc.fstat(t.fd, mut own) ?? 0
     let base: Vec<u8> = []

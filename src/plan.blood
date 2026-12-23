@@ -212,6 +212,7 @@ pub fn Planner.hear(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.E
     for e in all { match e {
         .Say { kind, text } => p.job.tasks.push(btar.crew.Task { what: .Say, say: kind, path: add(mut p.job.text, text) }),
         .Print { text } => p.job.tasks.push(btar.crew.Task { what: .Print, path: add(mut p.job.text, text) }),
+        .Mark { mark } => { p.job.tasks.push(btar.crew.Task { what: .Mark, number: p.job.marks.len() }); p.job.marks.push(mark) }
         .Once { .. } | .Tell { .. } => {}
     } }
 }
@@ -476,7 +477,7 @@ priv fn Planner.fetch(mut p: Planner) -> (bool, bool) needs { Planning } fails {
 }
 
 /// Put a task that needs the contents of the member at hand on the list.
-priv fn Planner.put(mut p: Planner, task: btar.crew.Task, far: bool) {
+priv fn Planner.put(mut p: Planner, task: btar.crew.Task, far: bool) needs { btar.report.Report } {
     let t = task
     t.len = p.m.stored
     t.far = far
@@ -489,6 +490,7 @@ priv fn Planner.put(mut p: Planner, task: btar.crew.Task, far: bool) {
         t.size = p.m.meta.size
     }
     p.job.tasks.push(t)
+    if p.reader.source.tally.on() { p.reader.source.tally.read(p.m.data_at + p.m.stored) }
     if far {
         // What's left of the window is in the middle of this file.
         p.reader.source.jump(p.m.data_at + (p.m.stored + BLOCK - 1) / BLOCK * BLOCK)
@@ -830,7 +832,13 @@ priv fn Planner.flow(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
     t.path = add(mut p.job.text, p.flowing[0].path)
     if t.len > 0 {
         p.job.tasks.push(t)
-        if t.far { p.cut() }
+        if t.far {
+            if p.reader.source.tally.on() {
+                p.reader.source.tally.read(p.flowing[0].at)
+                p.hear(log)
+            }
+            p.cut()
+        }
         return
     }
     t.what = if p.flowing[0].flow.cut { .Close } else { .Finish }

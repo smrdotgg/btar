@@ -1,0 +1,272 @@
+/// Saying how far the work is, every so many records or when a signal asks for it.
+namespace btar.checkpoint
+
+pub shareable extern service Signals {
+    fn sigemptyset(@ptr mut set: [u64]) -> i32 = "sigemptyset";
+    fn sigaddset(@ptr mut set: [u64], signal: i32) -> i32 = "sigaddset";
+    fn sigismember(@ptr set: [u64], signal: i32) -> i32 = "sigismember";
+    fn pthread_sigmask(how: i32, @ptr set: [u64], @ptr mut old: [u64]) -> i32 = "pthread_sigmask";
+    fn sigpending(@ptr mut set: [u64]) -> i32 = "sigpending";
+    fn sigwait(@ptr set: [u64], @ptr mut signal: [i32]) -> i32 = "sigwait";
+    fn strftime(@ptr mut into: [u8], most: u64, @ptr form: [u8], at: btar.sys.Tm) -> u64 = "strftime";
+    @target(os: "linux") fn ioctl(fd: i32, what: u64, @ptr mut into: [u16]) -> i32 = "ioctl";
+    fn sleep(seconds: u32) -> u32 = "sleep";
+}
+
+pub enum Action {
+    Dot
+    Bell
+    Totals
+    /// Without a text, the usual one.
+    Echo { text: Option<Vec<u8>> }
+    /// Write it to the terminal.
+    Terminal { text: Vec<u8> }
+    Run { command: Vec<u8> }
+    Sleep { seconds: u64 }
+    /// Wait for a signal.
+    Wait { signal: i32 }
+}
+
+/// What to do at checkpoints, and what there is to say then.
+pub struct Plan {
+    pub actions: Vec<Action> = []
+    pub archive: Vec<u8> = []
+    /// The operation, like `-c`.
+    pub letter: str = ""
+    pub blocking: u64 = 20
+    pub started: i64 = 0
+    pub columns: u64 = 80
+    /// The environment for programs.
+    pub variables: Vec<Vec<u8>> = []
+}
+
+/// A point in the work.
+@derive(Copy)
+pub struct Mark {
+    /// How many records there were so far. Zero if this is about totals that a signal asks for.
+    pub number: u64
+    pub writing: bool = false
+    pub read: u64 = 0
+    pub written: u64 = 0
+    pub deleted: u64 = 0
+    pub format: btar.options.Format = .Default
+    /// Whether this is about right now, whatever is still to be said about what came before.
+    pub now: bool = false
+}
+
+/// Counts the records of an archive the way GNU tar goes through them, one after the other, except
+/// that it jumps over what it doesn't need if the archive allows it.
+@derive(Copy)
+pub struct Tally {
+    every: u64 = 0
+    signal: i32 = 0
+    record: u64 = 10240
+    /// All records so far.
+    seen: u64 = 0
+    /// The record to read next.
+    next: u64 = 0
+    /// Records written.
+    put: u64 = 0
+    pub format: btar.options.Format = .Default
+}
+
+pub fn Tally.new(o: btar.options.Options) -> Tally { Tally { every: o.checkpoint, signal: o.totals_signal ?? 0, record: o.blocking * 512, format: o.format } }
+
+/// Whether anyone wants to know.
+@inline
+pub fn Tally.on(t: Tally) -> bool { t.every > 0 || t.signal > 0 }
+
+/// The archive was read up to `to`.
+pub fn Tally.read(mut t: Tally, to: u64) needs { btar.report.Report } {
+    let records = (to + t.record - 1) / t.record
+    while t.next < records {
+        t.seen += 1
+        if t.every > 0 && t.seen % t.every == 0 { btar.report.Report.mark(t.mark(false, t.next, t.put)) }
+        t.next += 1
+    }
+    if t.signal > 0 { btar.report.Report.mark(Mark { number: 0, ..t.mark(false, t.next, t.put) }) }
+}
+
+/// Nobody needs what's before `to`. GNU tar only jumps over whole records.
+pub fn Tally.skip(mut t: Tally, to: u64) {
+    let end = t.next * t.record
+    if to > end { t.next += (to - end) / t.record }
+}
+
+/// GNU tar tried to read a record at `at`, for nothing.
+pub fn Tally.missed(mut t: Tally, at: u64) needs { btar.report.Report } {
+    if !t.on() { return }
+    t.seen += 1
+    if t.every > 0 && t.seen % t.every == 0 { btar.report.Report.mark(t.mark(false, at / t.record, t.put)) }
+}
+
+/// `records` records are full by now, and there's more to come.
+pub fn Tally.wrote(mut t: Tally, records: u64) needs { btar.report.Report } {
+    while t.put < records {
+        t.seen += 1
+        if t.every > 0 && t.seen % t.every == 0 { btar.report.Report.mark(t.mark(true, t.next, t.put)) }
+        t.put += 1
+    }
+}
+
+/// Whether a signal may ask for totals.
+@inline
+pub fn Tally.asked(t: Tally) -> bool { t.signal > 0 }
+
+/// Give an answer if a signal asks for totals. So much was read and written up to now.
+pub fn Tally.answer(t: Tally, read: u64, put: u64) needs { btar.report.Report } {
+    btar.report.Report.mark(Mark { number: 0, now: true, ..t.mark(true, read / t.record, put / t.record) })
+}
+
+priv fn Tally.mark(t: Tally, writing: bool, read: u64, put: u64) -> Mark {
+    Mark { number: t.seen, writing, read: read * t.record, written: put * t.record, deleted: std.num.max<u64>(read, put) - put, format: t.format }
+}
+
+/// A set of signals that's as large as on any system.
+priv fn set_of(signal: i32) -> [u64; 16] needs { Signals } {
+    let set: [u64; 16] = [0; 16]
+    let _ = Signals.sigemptyset(mut set)
+    let _ = Signals.sigaddset(mut set, signal)
+    set
+}
+
+/// From here on, `signal` waits until somebody asks about it.
+pub fn hold(signal: i32) needs { Signals } {
+    let old: [u64; 16] = [0; 16]
+    let _ = Signals.pthread_sigmask(if std.os.linux() { 0 } else { 1 }, set_of(signal), mut old)
+}
+
+/// Whether `signal` came. It's taken note of only once.
+pub fn came(signal: i32) -> bool needs { Signals } {
+    let set: [u64; 16] = [0; 16]
+    if Signals.sigpending(mut set) != 0 || Signals.sigismember(set, signal) != 1 { return false }
+    wait_for(signal)
+    true
+}
+
+priv fn wait_for(signal: i32) needs { Signals } {
+    let which: [i32; 1] = [0]
+    let _ = Signals.sigwait(set_of(signal), mut which)
+}
+
+/// How wide the terminal is, if standard error is one.
+pub fn columns() -> Option<u64> needs { Signals } {
+    let size: [u16; 4] = [0; 4]
+    if std.os.linux() { let _ = Signals.ioctl(2, 0x5413, mut size) }
+    if size[1] > 0 { .Some(size[1].to_u64()) } else { .None }
+}
+
+/// Do what's to be done at `m`. What belongs in the listing goes to `fd`.
+pub fn act(p: Plan, m: Mark, program: [u8], fd: i32) needs { btar.sys.Sys, std.os.Libc, Signals, btar.child.Spawn, std.sys.Clock } {
+    if m.number == 0 { p.act_on(.Totals, m, program, fd); return }
+    for a in p.actions { p.act_on(a, m, program, fd) }
+}
+
+priv fn Plan.act_on(p: Plan, a: Action, m: Mark, program: [u8], fd: i32) needs { btar.sys.Sys, std.os.Libc, Signals, btar.child.Spawn, std.sys.Clock } {
+    let program = std.text.from_utf8_lossy(program)
+    match a {
+        .Dot => btar.sys.write_all(fd, b".") ?? (),
+        .Bell => to_terminal([7]),
+        .Totals => {
+            let bytes = if p.writes() { m.written } else { m.read }
+            btar.sys.write_all(2, btar.totals.text(if p.writes() { "written" } else { "read" }, bytes, p.elapsed())) ?? ()
+        }
+        .Echo { text } => {
+            let line = std.bytes.of_str("$program: ")
+            if text is .Some(t) { p.expand(t, m, mut line) } else { line.push_bytes("${if m.writing { "Write" } else { "Read" }} checkpoint ${m.number}") }
+            line.push(10)
+            btar.sys.write_all(2, line) ?? ()
+        }
+        .Terminal { text } => { let all: Vec<u8> = []; p.expand(text, m, mut all); to_terminal(all) }
+        .Run { command } => p.run(command, m),
+        .Sleep { seconds } => { let _ = Signals.sleep(std.num.min<u64>(seconds, 0xffff_ffff).to_u32()) }
+        .Wait { signal } => wait_for(signal),
+    }
+}
+
+/// Whether this is about writing more than about reading.
+priv fn Plan.writes(p: Plan) -> bool { p.letter == "-c" || p.letter == "-r" || p.letter == "-u" || p.letter == "-A" }
+
+/// Nanoseconds since the start.
+priv fn Plan.elapsed(p: Plan) -> i64 needs { std.sys.Clock } { std.time.wall_ns() - p.started }
+
+priv fn to_terminal(text: [u8]) needs { btar.sys.Sys, std.os.Libc } {
+    let fd = btar.sys.Sys.openat(btar.sys.AT_FDCWD, b"/dev/tty\0", std.os.O_WRONLY | std.os.O_CLOEXEC, 0) ?? -1
+    if fd < 0 { return }
+    btar.sys.write_all(fd, text) ?? ()
+    btar.sys.close(fd)
+}
+
+priv fn Plan.run(p: Plan, command: Vec<u8>, m: Mark) needs { btar.sys.Sys, btar.child.Spawn } {
+    let all = p.variables.clone()
+    all.push(btar.child.variable(b"TAR_VERSION", b"1.35"))
+    all.push(btar.child.variable(b"TAR_ARCHIVE", p.archive))
+    all.push(btar.child.variable(b"TAR_CHECKPOINT", std.bytes.of_str("${m.number}")))
+    all.push(btar.child.variable(b"TAR_BLOCKING_FACTOR", std.bytes.of_str("${p.blocking}")))
+    all.push(btar.child.variable(b"TAR_SUBCOMMAND", std.bytes.of_str(p.letter)))
+    all.push(btar.child.variable(b"TAR_FORMAT", std.bytes.of_str(btar.options.format_name(m.format))))
+    // How it ends is its own business.
+    try { let _ = btar.child.wait(btar.child.start([b"/bin/sh\0".to_vec(), b"-c\0".to_vec(), btar.sys.cpath(command)], all, 0, 1)?) } catch { std.os.Errno { .. } => () }
+}
+
+/// Append `form` to `out`, with what follows a percent sign filled in.
+priv fn Plan.expand(p: Plan, form: Vec<u8>, m: Mark, mut out: Vec<u8>) needs { btar.sys.Sys, Signals, std.sys.Clock } {
+    let i: u64 = 0
+    while i < form.len() {
+        let c = form[i]
+        i += 1
+        if c != '%' || i == form.len() { out.push(c); continue }
+        let argument: Option<[u8]> = .None
+        let at = i
+        if form[at] == '{' {
+            let end = std.bytes.find_byte(form, at, form.len(), '}')
+            if end + 1 >= form.len() { out.push('%'); continue }
+            argument = .Some(form[at + 1..end])
+            at = end + 1
+        }
+        i = at + 1
+        match form[at] {
+            'u' => out.push_bytes("${m.number}"),
+            's' => out.push_bytes(if m.writing { "write" } else { "read" }),
+            'd' => out.push_bytes("${p.elapsed() / 1_000_000_000}"),
+            'T' => p.totals(m, argument, mut out),
+            't' => push_time(argument ?? b"%c", std.time.wall_ns() / 1_000_000_000, mut out),
+            '*' => {
+                let to = if argument is .Some(a) { btar.args.number(a) ?? 0 } else { p.columns }
+                while out.len() < to { out.push(' ') }
+            }
+            other => { out.push('%'); out.push(other) }
+        }
+    }
+}
+
+/// How much was read, written or deleted. `labels` has what to call that, with commas in between.
+priv fn Plan.totals(p: Plan, m: Mark, labels: Option<[u8]>, mut out: Vec<u8>) needs { std.sys.Clock } {
+    let ns = p.elapsed()
+    let names: [[u8]; 3] = [b"R", b"W", b"D"]
+    if labels is .Some(l) {
+        let from: u64 = 0
+        for k in 0..3 {
+            let to = std.num.min<u64>(std.bytes.find_byte(l, from, l.len(), ','), l.len())
+            names[k] = l[from..to]
+            from = std.num.min<u64>(to + 1, l.len())
+        }
+    }
+    let some = false
+    for k in 0..3 {
+        if (k == 0 && p.writes()) || (k == 1 && !p.writes() && p.letter != "-D") || (k == 2 && p.letter != "-D") { continue }
+        if some { out.push(',') }
+        some = true
+        if names[k].len() > 0 { out.push_bytes(names[k]); out.push_bytes(": ") }
+        out.push_bytes(if k == 2 { "${m.deleted}" } else { btar.totals.amount(if k == 0 { m.read } else { m.written }, ns) })
+    }
+}
+
+/// Append the time `sec` as `strftime` writes it for `form`.
+priv fn push_time(form: [u8], sec: i64, mut out: Vec<u8>) needs { btar.sys.Sys, Signals } {
+    // Times are up to the locale.
+    let _ = btar.sys.Sys.setlocale(if std.os.linux() { 2 } else { 5 }, b"\0")
+    let into = std.Vec.zeroed_u8(1024)
+    let n = Signals.strftime(mut into, 1024, btar.sys.cpath(form.to_vec()), btar.dates.local(sec, false))
+    out.push_bytes(into[0..n])
+}
