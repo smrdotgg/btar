@@ -330,6 +330,7 @@ priv fn Scribe.copy_contents(mut s: Scribe, job: btar.walk.Job, b: btar.board.Bo
     if t.sec != c.changed.sec || t.nsec != c.changed.nsec {
         s.differs(c.shown, warnings & btar.warnings.FILE_CHANGED != 0, "file changed as we read it")
     }
+    if c.accessed is .Some(a) { btar.sys.touch_access(c.fd, a) }
 }
 
 /// Write `n` zeros.

@@ -1031,6 +1031,7 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys, s
     if m is .Create && p.o.label.is_some() && p.o.format is .V7 | .Ustar {
         fail usage(b"GNU features wanted on incompatible archive format")
     }
+    if p.o.sparse && p.o.format is .V7 | .Ustar { fail usage(b"GNU features wanted on incompatible archive format") }
     if p.o.multi_volume && p.o.tape_length > 0 && p.o.tape_length < p.o.blocking * 512 { fail usage(b"Volume length cannot be less than record size") }
     if p.one_top_level && !(m is .Compare | .Extract | .List) { fail usage("'--one-top-level' cannot be used with '${letter(m)}'") }
     if p.one_top_level && p.o.top_level.is_none() {

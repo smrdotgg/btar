@@ -4,9 +4,9 @@
 usage: create.py BTAR [GNU_TAR] [-k TEXT]
 
 What both say and how they exit is compared too."""
-import concurrent.futures, os, shutil, subprocess, sys, tempfile
+import concurrent.futures, os, re, shutil, subprocess, sys, tempfile
 
-from trees import TREES, write
+from trees import TREES, make_sparse, write
 
 args = sys.argv[1:]
 only = ""
@@ -66,6 +66,17 @@ TAGS = (["--exclude-caches"], ["--exclude-caches-under"], ["--exclude-caches-all
 CASES += [["-cvf", "A"] + t + ["tags"] for t in TAGS] + [["-cf", "A", "--exclude-tag=0", "many", "tags/plain"], ["-cvf", "A", "--exclude-caches-all", "tags/cache", "tags/plain"]]
 
 
+HOLES = ["-C", "../holes", "sparse"]
+for f in ("--format=gnu", "--format=oldgnu", "--format=pax", "--sparse-version=0.1", "--sparse-version=0.0", "--sparse-version=3.7"):
+    f = [f] if "format" in f else [f, "--format=pax"]
+    CASES += [["-cSf", "A", *f, *HOLES], ["-cSvvRf", "A", *f, *HOLES], ["-cf", "A", "--hole-detection=raw", "--exclude=vast", *f, *HOLES], ["-cSf", "A", *f, "--transform=s,s,S/,g", *HOLES]]
+CASES += [["-cSf", "A", "--format=" + f, "tags"] for f in ("ustar", "v7")] + [
+    ["-cSf", "A", "--atime-preserve", "-C", "../holes", "again"], ["-cf", "A", "--atime-preserve", "-C", "../holes", "again2/large", "again2/start"],
+    ["-cSf", "A", "--hard-dereference", *HOLES], ["-cSf", "A", "--format=pax", "--pax-option=delete=GNU.sparse.*", *HOLES],
+    ["-cSf", "A", "mixed"], ["-cSf", "-", "--sort=name", *HOLES], ["-cSvf", "/dev/null", *HOLES], ["-cSb1f", "A", "--format=pax", *HOLES],
+]
+
+
 OPTIONS = [
     "foo:=bar,comment:=hi,delete=atime", "foo=bar,comment=hi,globexthdr.mtime=5,globexthdr.name=%d/%f.%n.%%q", "mtime:=77,path:=zz,size:=9,delete=?time",
     "exthdr.name=%d/X%n/%f.%%,exthdr.mtime=99", "a:=b, c:=d,e=f , g = h,i := j,globexthdr.mtime=7", "a:={@5},b:={d/a},mtime:={@5}", "a:=b,delete=*", "x:", "=",
@@ -90,6 +101,17 @@ for i, text in enumerate((
     CASES.append(["-cvf", "A", "-T", f"../lines{i}"])
 
 
+def settled(data):
+    """An archive without what depends on the process that made it."""
+    out = bytearray(data)
+    for m in re.finditer(rb"GNUSparseFile\.(\d+)", data):
+        out[m.start(1):m.end(1)] = b"P" * len(m[1])
+        block = m.start() // 512 * 512
+        if data[block + 257:block + 262] == b"ustar":
+            out[block + 148:block + 156] = bytes(8)
+    return bytes(out)
+
+
 def run(tool, case, n, which):
     """Run one of them in the directory with the trees."""
     archive = f"{work}/{n}.{which}"
@@ -102,13 +124,16 @@ def run(tool, case, n, which):
             if extra != archive:
                 data += open(extra, "rb").read()
             os.unlink(extra)
+    if "--atime-preserve" in case and "../holes" in case:
+        top = f"{work}/holes/{case[-1].split('/')[0]}"
+        data += b"".join(b"%d\n" % os.stat(f"{top}/{name}").st_atime_ns for name in sorted(os.listdir(top)))
     if "-clf" in case:
         # GNU tar names these in no particular order.
         r.stderr = b"\n".join(sorted(r.stderr.split(b"\n")))
     if b"not recoverable" in r.stderr:
         # What became of the archive doesn't matter then.
         data = b""
-    return data, r.stdout, r.stderr.replace(archive.encode(), b"ARCHIVE"), r.returncode
+    return settled(data), settled(r.stdout), r.stderr.replace(archive.encode(), b"ARCHIVE"), r.returncode
 
 
 def difference(a, b):
@@ -139,6 +164,9 @@ try:
     os.chdir(f"{work}/w")
     for name, make in TREES.items():
         make(name)
+    os.mkdir(f"{work}/holes")
+    for name in ("sparse", "again", "again2"):
+        make_sparse(f"{work}/holes/{name}")
     os.utime(".", ns=(1_700_000_000_000_000_000,) * 2)
     write(f"{work}/list", b"tags/plain\nmixed/odd/tab\\there\n./mixed/links/a\n\nmixed/modes\n")
     write(f"{work}/list0", b"tags/plain\0mixed/odd/new\nline\0-C\0mixed\0")

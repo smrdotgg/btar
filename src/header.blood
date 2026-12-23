@@ -30,6 +30,8 @@ pub struct Names {
     pub link: [u8]
     pub user: [u8]
     pub group: [u8]
+    /// Whether another record has the member's real name, so that this one may be cut short.
+    pub passing: bool = false
 }
 
 pub struct Writer {
@@ -164,6 +166,85 @@ pub fn Writer.push(w: Writer, mut out: btar.buffer.Buffer, m: Meta, n: Names, re
     complaint
 }
 
+/// Append the headers of a file with holes: `runs` is where it has data, and `m.size` its size with
+/// the holes. `version` is the kind of records that describe them.
+pub fn Writer.push_sparse(w: Writer, mut out: btar.buffer.Buffer, m: Meta, n: Names, runs: [btar.board.Run], version: (u64, u64)) -> Vec<u8> needs { btar.report.Report } fails { Refused } {
+    let meta = m
+    let stored: u64 = 0
+    for r in runs { stored += r.len }
+    meta.size = stored
+    if !(w.format is .Pax) {
+        let from = out.len
+        errdefer { out.len = from }
+        meta.kind = 'S'
+        let complaint = w.push(mut out, meta, n, [])?
+        w.map(mut out, runs, m.size)?
+        return complaint
+    }
+    let records: Vec<(Vec<u8>, Vec<u8>)> = []
+    let map: Vec<u8> = []
+    let member = n.member.to_vec()
+    if version.0 > 0 {
+        records.push((b"GNU.sparse.major".to_vec(), std.bytes.of_str("${version.0}")))
+        records.push((b"GNU.sparse.minor".to_vec(), std.bytes.of_str("${version.1}")))
+        records.push((b"GNU.sparse.name".to_vec(), member))
+        records.push((b"GNU.sparse.realsize".to_vec(), std.bytes.of_str("${m.size}")))
+        map.push_bytes("${runs.len()}\n")
+        for r in runs { map.push_bytes("${r.at}\n${r.len}\n") }
+        meta.size += (map.len() + BLOCK - 1) / BLOCK * BLOCK
+    } else {
+        records.push((b"GNU.sparse.size".to_vec(), std.bytes.of_str("${m.size}")))
+        records.push((b"GNU.sparse.numblocks".to_vec(), std.bytes.of_str("${runs.len()}")))
+        if version.1 > 0 {
+            records.push((b"GNU.sparse.name".to_vec(), member))
+            let all: Vec<u8> = []
+            for r in runs { all.push_bytes(if all.len() > 0 { ",${r.at},${r.len}" } else { "${r.at},${r.len}" }) }
+            records.push((b"GNU.sparse.map".to_vec(), all))
+        } else {
+            for r in runs {
+                records.push((b"GNU.sparse.offset".to_vec(), std.bytes.of_str("${r.at}")))
+                records.push((b"GNU.sparse.numbytes".to_vec(), std.bytes.of_str("${r.len}")))
+            }
+        }
+    }
+    // Those who don't know about the records shouldn't take it for the file.
+    let name = if version.0 > 0 || version.1 > 0 { w.named(b"%d/GNUSparseFile.%p/%f", n.plain) } else { n.member.to_vec() }
+    let complaint = w.push(mut out, meta, Names { member: name, plain: n.plain, link: n.link, user: n.user, group: n.group, passing: version.0 > 0 }, records)?
+    if map.len() > 0 {
+        out.push_bytes(map)
+        out.pad()
+    }
+    complaint
+}
+
+/// Put where the data is in the header that `out` ends with, and in as many blocks after it as
+/// it takes.
+priv fn Writer.map(w: Writer, mut out: btar.buffer.Buffer, runs: [btar.board.Run], size: u64) fails { Refused } {
+    let h = out.data.slice_mut(out.len - BLOCK, out.len)
+    let i: u64 = 0
+    w.places(mut h, 386, runs, 0, 4)?
+    if runs.len() > 4 { h[482] = 1 }
+    w.number(mut h, 483, 12, size.to_i64(), "off_t")?
+    seal(mut h)
+    i = 4
+    while i < runs.len() {
+        let at = block(mut out)
+        let more = out.data.slice_mut(at, at + BLOCK)
+        w.places(mut more, 0, runs, i, 21)?
+        i += 21
+        if runs.len() > i { more[504] = 1 }
+    }
+}
+
+/// Put up to `most` of `runs` in a header, the first one at `at`.
+priv fn Writer.places(w: Writer, mut h: [u8], at: u64, runs: [btar.board.Run], first: u64, most: u64) fails { Refused } {
+    for k in first..std.num.min<u64>(first + most, runs.len()) {
+        let to = at + 24 * (k - first)
+        w.number(mut h, to, 12, runs[k].at.to_i64(), "off_t")?
+        w.number(mut h, to + 12, 12, runs[k].len.to_i64(), "off_t")?
+    }
+}
+
 /// Fill in all but the member's name.
 priv fn Writer.fill(w: Writer, mut h: [u8], m: Meta, n: Names) fails { Refused } {
     w.number(mut h, MODE, 8, m.mode.to_i64(), "mode_t")?
@@ -278,7 +359,7 @@ priv fn Writer.extended(w: Writer, mut out: btar.buffer.Buffer, m: Meta, n: Name
     let text: Vec<u8> = []
     for r in records { w.add(mut text, r.0, r.1) }
     if n.link.len() > 100 || !is_ascii(n.link) { w.add(mut text, b"linkpath", n.link) }
-    if n.member.len() > 100 || !is_ascii(n.member) { w.add(mut text, b"path", n.member) }
+    if (n.member.len() > 100 && !n.passing) || !is_ascii(n.member) { w.add(mut text, b"path", n.member) }
     if !fits(m.uid, 7) { w.add(mut text, b"uid", "${m.uid}") }
     if !fits(m.gid, 7) { w.add(mut text, b"gid", "${m.gid}") }
     if !fits(m.size, 11) { w.add(mut text, b"size", "${m.size}") }
@@ -327,12 +408,17 @@ pub fn Writer.start(w: Writer, mut out: btar.buffer.Buffer, label: Option<Vec<u8
 
 /// The name of the extended header of `member`.
 priv fn Writer.pax_name(w: Writer, member: [u8]) -> Vec<u8> {
+    let form: [u8] = if w.pax.name.len() > 0 { w.pax.name.view_of() } else { b"%d/PaxHeaders/%f" }
+    w.named(form, member)
+}
+
+/// `form`, filled in for `member`.
+priv fn Writer.named(w: Writer, form: [u8], member: [u8]) -> Vec<u8> {
     let end = member.len()
     while end > 1 && member[end - 1] == '/' { end -= 1 }
     let slash = std.bytes.rfind_byte(member[0..end], '/')
     let dir: [u8] = if slash is .Some(s) { if s == 0 { member[0..1] } else { member[0..s] } } else { b"." }
     let base = member[(if slash is .Some(s) { s + 1 } else { 0 })..member.len()]
-    let form: [u8] = if w.pax.name.len() > 0 { w.pax.name.view_of() } else { b"%d/PaxHeaders/%f" }
     let name = expand(form, dir, base, w.pid, 0)
     while name.len() > 1 && name[name.len() - 1] == '/' { name.truncate(name.len() - 1) }
     name

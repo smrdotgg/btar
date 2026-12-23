@@ -93,6 +93,8 @@ pub struct Contents {
     pub runs: Vec<Run>
     pub shown: Vec<u8>
     pub changed: btar.dates.Time
+    /// The access time to put back afterwards.
+    pub accessed: Option<std.os.Timespec>
 }
 
 /// Part of the archive.

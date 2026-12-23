@@ -1,0 +1,71 @@
+/// Where the data of a file with holes is.
+namespace btar.holes
+
+const BLOCK: u64 = 512
+/// How much is read at a time.
+const READ: u64 = 256 << 10
+/// Nothing but a hole from here on.
+const ENXIO: i32 = 6
+
+/// The parts of a file of `size` bytes that have data. Unless it ends in data, the last one is empty
+/// and at the end. Every part starts at a multiple of 512 bytes, and only the last one with data
+/// ends elsewhere.
+///
+/// The file system knows about its holes. With `reading`, all blocks of zeros are holes.
+pub fn runs(fd: i32, size: u64, reading: bool) -> Vec<btar.board.Run> needs { std.os.Libc, btar.sys.Sys } fails { std.os.Errno } {
+    if reading { return by_reading(fd, size)? }
+    try { by_asking(fd, size)? } catch { e => if e.code == std.os.EINVAL || e.code == std.os.ENOTSUP { by_reading(fd, size)? } else { fail e } }
+}
+
+priv fn by_asking(fd: i32, size: u64) -> Vec<btar.board.Run> needs { btar.sys.Sys } fails { std.os.Errno } {
+    let (data, hole): (i32, i32) = if std.os.linux() { (3, 4) } else { (4, 3) }
+    let out: Vec<btar.board.Run> = []
+    let at: u64 = 0
+    while at < size {
+        let start = try { btar.sys.Sys.lseek(fd, at.to_i64(), data)?.to_u64() } catch { e => if e.code == ENXIO { break } else { fail e } }
+        if start >= size { break }
+        let end = btar.sys.Sys.lseek(fd, start.to_i64(), hole)?.to_u64()
+        start = std.num.max<u64>(at, start / BLOCK * BLOCK)
+        end = std.num.min<u64>((end + BLOCK - 1) / BLOCK * BLOCK, size)
+        // It may be changing while we look.
+        if end <= start { break }
+        out.push(btar.board.Run { at: start, len: end - start })
+        at = end
+    }
+    out.push(btar.board.Run { at: size, len: 0 })
+    out
+}
+
+priv fn by_reading(fd: i32, size: u64) -> Vec<btar.board.Run> needs { std.os.Libc, btar.sys.Sys } fails { std.os.Errno } {
+    let _ = btar.sys.Sys.lseek(fd, 0, 0)?
+    let out: Vec<btar.board.Run> = []
+    let into = std.Vec.zeroed_u8(READ)
+    let zeros = std.Vec.zeroed_u8(BLOCK)
+    // Where the current part starts, if we are in one.
+    let from: Option<u64> = .None
+    let done: u64 = 0
+    while done < size {
+        let most = std.num.min<u64>(size - done, READ)
+        let have: u64 = 0
+        while have < most {
+            let got = try { std.os.Libc.read(fd, mut into[have..most])?.to_u64() } catch { e => if e.code == std.os.EINTR { continue } else { fail e } }
+            if got == 0 { break }
+            have += got
+        }
+        if have == 0 { break }
+        let i: u64 = 0
+        while i < have {
+            let end = std.num.min<u64>(i + BLOCK, have)
+            if std.bytes.eq(into[i..end], zeros[0..end - i]) {
+                if from is .Some(f) { out.push(btar.board.Run { at: f, len: done + i - f }); from = .None }
+            } else if from is .None { from = .Some(done + i) }
+            i = end
+        }
+        done += have
+        if have < most { break }
+    }
+    // What isn't there any more counts as a hole.
+    if from is .Some(f) { out.push(btar.board.Run { at: f, len: done - f }) }
+    if from is .None || done < size { out.push(btar.board.Run { at: size, len: 0 }) }
+    out
+}

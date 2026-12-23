@@ -56,6 +56,11 @@ pub shareable extern service Sys {
 @repr(C)
 pub struct Moment { pub sec: i64, pub nsec: i64 }
 
+/// Set only the access time of `fd`.
+pub fn touch_access(fd: i32, at: std.os.Timespec) needs { Sys } {
+    let _ = Sys.futimens(fd, std.os.FileTimes { access: at, modified: std.os.Timespec { sec: 0, nsec: std.os.UTIME_OMIT } }) ?? 0
+}
+
 /// Nanoseconds since some moment in the past, which don't jump when somebody sets the clock.
 pub fn ticks() -> u64 needs { Sys } {
     let at = Moment { sec: 0, nsec: 0 }

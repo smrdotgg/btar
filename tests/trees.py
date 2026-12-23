@@ -91,4 +91,34 @@ def make_times(t):
         os.utime(f"{t}/{i}", ns=(time.time_ns(), ns))
 
 
+def make_sparse(t):
+    """Files with holes. They are in no other tree because some are too big to be stored in full."""
+    def make(name, size, *parts):
+        os.makedirs(os.path.dirname(f"{t}/{name}"), exist_ok=True)
+        with open(f"{t}/{name}", "wb") as f:
+            for at, length in parts:
+                f.seek(at)
+                f.write(random.randbytes(length))
+            f.truncate(size)
+    make("all", 1 << 20)
+    make("start", 1 << 20, (0, 100))
+    make("end", 300_000, (262_144, 37_856))
+    make("mid", 1 << 20, (0, 5000), (600_000, 3000))
+    make("tiny", 5000, (4500, 3))
+    make("four", 1 << 20, *((i << 16, 4096) for i in range(4)))
+    make("five", 1 << 20, *((i << 16, 4096) for i in range(4)), ((1 << 20) - 10, 10))
+    make("many", 8 << 20, *((i << 16, 1000) for i in range(100)))
+    make("large", 30 << 20, (0, 300_000), (10 << 20, 3 << 20), (20 << 20, 1_000_001))
+    make("vast", 20 << 30, (12345, 1), (9 << 30, 5000))
+    make("full", 100_000, (0, 100_000))
+    make("empty", 0)
+    make("caf\u00e9", 100_000, (50_000, 10))
+    make("/".join(("n" * 60, "m" * 60, "f")), 100_000, (50_000, 10))
+    for name in ("mid", "large"):
+        os.link(f"{t}/{name}", f"{t}/{name}2")
+    write(f"{t}/zeros", bytes(100_000))
+    write(f"{t}/runs", b"a" * 700 + bytes(5000) + b"b" * 9000 + bytes(1024) + b"c")
+    settle(t)
+
+
 TREES = {"mixed": make_mixed, "many": make_many, "tags": make_tags, "times": make_times}
