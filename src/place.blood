@@ -215,7 +215,7 @@ pub fn finish(r: Rules, fd: i32, path: [u8], base: u64, w: Wanted, more: [btar.a
     let mode = r.mode(w.mode)
     if more.len() > 0 { btar.attributes.give(more, fd, path, false, mode, w.brief(name), .Early, r.warnings) }
     if r.same_owner { try { let _ = btar.sys.Sys.fchown(fd, w.uid, w.gid)? } catch { e => no_owner(name, w, e) } }
-    if mode & 0o7000 != 0 || w.first || r.existing is .Overwrite || r.same_owner && (w.uid != r.uid || w.gid != r.gid) {
+    if mode & 0o7000 != 0 || w.first || r.existing is .Overwrite || r.same_owner {
         try { let _ = btar.sys.Sys.fchmod(fd, mode)? } catch { e => no_mode(name, mode, e) }
     }
     if !r.touch {

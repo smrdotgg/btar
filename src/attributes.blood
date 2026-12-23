@@ -41,6 +41,14 @@ pub fn knows(key: [u8]) -> bool { std.bytes.starts_with(key, NAMED) || std.bytes
 /// Whether any of this is asked for.
 pub fn wanted(o: btar.options.Options) -> bool { (o.xattrs ?? false) || (o.acls ?? false) || (o.selinux ?? false) }
 
+/// Say which of them this system's files don't have, as far as btar knows.
+pub fn regret(o: btar.options.Options) needs { btar.report.Report } {
+    if std.os.linux() || !(o.mode is .Create | .Append | .Update | .Extract) { return }
+    if o.selinux ?? false { btar.report.note(b"SELinux support is not available") }
+    if o.acls ?? false { btar.report.note(b"POSIX ACL support is not available") }
+    if o.xattrs ?? false { btar.report.note(b"XATTR support is not available") }
+}
+
 /// Whether the attribute `name` is meant. If the user doesn't say which, it's those for users, or
 /// really all of them.
 priv fn picks(o: btar.options.Options, name: [u8], all: bool) -> bool {

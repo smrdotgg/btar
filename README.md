@@ -50,7 +50,8 @@ That takes effect where `~/.local/bin` comes before `/usr/bin` in your `PATH`. T
   with the same care as there.
 
 Not there yet, and refused with a message: incremental archives (`-g`, `-G`), several volumes (`-M`)
-and archives on other machines (`host:file`).
+and archives on other machines (`host:file`). On macOS btar doesn't keep extended attributes and access
+control lists, and says so if you ask for them.
 
 Some things are better on purpose:
 

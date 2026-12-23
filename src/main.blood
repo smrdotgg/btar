@@ -40,6 +40,7 @@ priv fn run(name: Vec<u8>, utf8: bool, status: Shared<Atomic<u8>>, voice: Shared
             options.quoting.utf8 = utf8
             let plan = plan_of(options)
             provide { btar.report.Report.Terminal(name.clone(), options.quoting.clone(), status.share(), voice.share(), move plan, options.totals_signal ?? 0) } {
+                btar.attributes.regret(options)
                 match options.mode {
                     .Create => btar.create.create(options)?,
                     .List | .Extract | .Compare | .TestLabel => btar.archive.open(options)?,
