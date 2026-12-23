@@ -1,0 +1,289 @@
+/// Changing archives that are there already.
+namespace btar.change
+
+pub bundle Changing = { btar.create.Making, btar.unpack.Unpacking, std.sys.Env, std.sys.Clock, std.tasks.Tasks }
+
+const BLOCK: u64 = 512
+/// As much as is moved in one go.
+const PART: u64 = 1 << 20
+
+/// Bytes `from..to` of an archive.
+@derive(Copy)
+priv struct Range { from: u64, to: u64 }
+
+/// An archive that is being written to from some place on.
+priv struct Target {
+    fd: i32
+    name: Vec<u8>
+    record: u64
+    /// Where the next bytes go.
+    at: u64
+    /// What wasn't written yet.
+    waiting: Vec<u8> = []
+}
+
+/// Give up on an archive that can't be written.
+priv fn stuck(name: Vec<u8>, e: std.os.Errno) -> btar.report.Stop needs { btar.output.Writing } {
+    btar.report.cannot("write", name, e)
+    btar.report.gone()
+}
+
+priv fn Target.write(mut t: Target, bytes: [u8]) needs { btar.output.Writing } fails { btar.report.Stop } {
+    if t.waiting.len() + bytes.len() > PART { t.flush()? }
+    if bytes.len() < PART { t.waiting.push_bytes(bytes); return }
+    t.put(bytes)?
+}
+
+priv fn Target.put(mut t: Target, bytes: [u8]) needs { btar.output.Writing } fails { btar.report.Stop } {
+    try { if t.fd == 1 { btar.sys.write_all(1, bytes)? } else { btar.sys.write_at(t.fd, bytes, t.at)? } } catch { e => fail stuck(t.name, e) }
+    t.at += bytes.len()
+}
+
+priv fn Target.flush(mut t: Target) needs { btar.output.Writing } fails { btar.report.Stop } {
+    let all = std.mem.take(mut t.waiting)
+    if all.len() > 0 { t.put(all)? }
+    all.clear()
+    t.waiting = all
+}
+
+/// Copy part of a file. It may be the same file if that part is further ahead.
+priv fn Target.bring(mut t: Target, from: i32, name: Vec<u8>, r: Range, mut part: Vec<u8>) needs { btar.output.Writing } fails { btar.report.Stop } {
+    t.flush()?
+    if part.len() < PART { part = std.Vec.zeroed_u8(PART) }
+    let at = r.from
+    while at < r.to {
+        let got = try { std.os.Libc.pread(from, mut part[0..std.num.min<u64>(PART, r.to - at)], at.to_i64())?.to_u64() } catch {
+            e => { if e.code == std.os.EINTR { continue }; btar.report.cannot("read", name, e); fail btar.report.gone() }
+        }
+        if got == 0 { fail btar.report.fatal(b"Unexpected EOF in archive") }
+        t.put(part[0..got])?
+        at += got
+    }
+}
+
+/// Mark the end, and fill up the last record.
+priv fn Target.finish(mut t: Target) needs { btar.output.Writing } fails { btar.report.Stop } {
+    let end = t.at + t.waiting.len() + 2 * BLOCK
+    t.write(std.Vec.zeroed_u8(2 * BLOCK + (t.record - end % t.record) % t.record))?
+    t.flush()?
+}
+
+priv fn name_of(o: btar.options.Options) -> Vec<u8> { if o.archives.len() > 0 { o.archives[0].clone() } else { std.bytes.of_str("-") } }
+
+/// Open the archive to read it first, and then to write to it.
+priv fn open(name: Vec<u8>, o: btar.options.Options, make: bool) -> btar.members.Reader needs { Changing } fails { btar.report.Stop } {
+    let flags = std.os.O_RDWR | std.os.O_CLOEXEC | (if make { std.os.O_CREAT } else { 0 })
+    let fd = try { btar.sys.Sys.openat(btar.sys.AT_FDCWD, btar.sys.cpath(name), flags, 0o666)? } catch { e => { btar.report.cannot("open", name, e); fail btar.report.gone() } }
+    let r = btar.members.Reader.new(btar.source.on(fd, name, o, false)?, o)
+    r.check_label(o)?
+    r
+}
+
+/// Go to where another member can be added, past those that are there. Their times go into `known`.
+priv fn find_end(mut r: btar.members.Reader, mut known: Map<Vec<u8>, btar.dates.Time>, update: bool) -> u64 needs { Changing } fails { btar.report.Stop } {
+    if !r.source.need(1)? { return 0 }
+    let m = btar.members.Member.new()
+    let some = false
+    loop {
+        let next = r.next(mut m)?
+        if next is .End { return r.zeros_at }
+        if next is .Cut {
+            // Better not to write to something that isn't an archive.
+            if !some { fail btar.report.gone() }
+            return r.source.place()
+        }
+        some = true
+        if update {
+            let name = m.name[0..btar.names.trimmed(m.name)].to_vec()
+            // Without fractions, it can't be told which one is newer within the same second.
+            let t = btar.dates.Time { sec: m.meta.mtime.sec, nsec: if m.format is .Pax { m.meta.mtime.nsec } else { 999_999_999 } }
+            let i = known.index_of_opt(name) ?? std.u64.MAX
+            if i == std.u64.MAX { known.insert(name, t) } else if known.values_view()[i].before(t) { let _ = known.put(name, t) }
+        }
+        r.pass(m)?
+    }
+}
+
+/// Leave out names that were given before. What's in the archive is only looked at to begin with, so
+/// their files would be added twice.
+priv fn once(mut items: Vec<btar.options.Item>) {
+    let seen: Set<Vec<u8>> = Set.new()
+    let kept: Vec<btar.options.Item> = []
+    for item in move std.mem.take(mut items) {
+        match item {
+            .Name { text, .. } => if !seen.insert(text.clone()) { continue },
+            .Directory { .. } => seen = Set.new(),
+        }
+        kept.push(move item)
+    }
+    items = kept
+}
+
+/// Add files to the end of an archive. When it's updated, only those that it has no copy of that's
+/// as new.
+pub fn append(move o: btar.options.Options) needs { Changing } fails { btar.report.Stop } {
+    let name = name_of(o)
+    // The first mark for the end counts, whatever it looks like.
+    o.ignore_zeros = false
+    o.warnings &= ~btar.warnings.ALONE_ZERO_BLOCK
+    let r = open(name, o, true)?
+    let known: Map<Vec<u8>, btar.dates.Time> = Map.new()
+    let end = find_end(mut r, mut known, o.mode is .Update)?
+    // An archive stays what it is.
+    if !(r.last is .Default) { o.format = r.last }
+    if o.mode is .Update { once(mut o.items) }
+    let fd = r.source.fd
+    try { let _ = btar.sys.Sys.lseek(fd, end.to_i64(), 0)? } catch { e => { btar.report.cannot("seek", name, e); fail btar.report.gone() } }
+    let sink = btar.output.on(fd, name, o, end)
+    btar.create.make(move o, move sink, move known)?
+}
+
+/// What there is of a member in the archive.
+priv fn extent(m: btar.members.Member) -> Range { Range { from: m.starts_at, to: m.data_at + (m.stored + BLOCK - 1) / BLOCK * BLOCK } }
+
+/// Append a range, or make the last one longer.
+priv fn join(mut all: Vec<Range>, r: Range) {
+    if all.len() > 0 && all[all.len() - 1].to == r.from { all[all.len() - 1].to = r.to } else if r.from < r.to { all.push(r) }
+}
+
+/// Copy the member at hand from a reader that kept its headers.
+priv fn Target.carry(mut t: Target, mut r: btar.members.Reader, m: btar.members.Member, wanted: bool) needs { Changing } fails { btar.report.Stop } {
+    let (from, head) = r.source.let_go()
+    for g in m.globals { t.write(head[g.0 - from..g.1 - from])? }
+    if !wanted { r.pass(m)?; return }
+    let e = extent(m)
+    t.write(head[e.from - from..head.len()])?
+    let left = e.to - m.data_at
+    while left > 0 {
+        if !r.source.need(BLOCK)? { fail btar.report.fatal(b"Unexpected EOF in archive") }
+        let n = std.num.min<u64>(r.source.held() / BLOCK * BLOCK, left)
+        t.write(r.source.data[r.source.at..r.source.at + n])?
+        r.source.at += n
+        left -= n
+    }
+}
+
+/// Take members out of an archive.
+pub fn delete(move o: btar.options.Options) needs { Changing } fails { btar.report.Stop } {
+    let started = std.time.wall_ns()
+    // GNU tar has no eye for these here.
+    o.exclude = []
+    o.warnings &= ~btar.warnings.ALONE_ZERO_BLOCK
+    let name = name_of(o)
+    let picker = btar.select.Picker.new(o)
+    let named = !picker.all()
+    let m = btar.members.Member.new()
+    let t = Target { fd: 1, name: name.clone(), record: o.blocking * BLOCK, at: 0 }
+    let read: u64 = 0
+    // How much of it stays as it is.
+    let same: u64 = 0
+    if std.bytes.eq(name, b"-") {
+        if btar.sys.Sys.isatty(1) == 1 { fail btar.report.fatal(b"Refusing to write archive contents to terminal (missing -f option?)") }
+        let r = btar.members.Reader.new(btar.source.on(0, name, o, false)?, o)
+        r.check_label(o)?
+        while r.source.need(1)? {
+            r.source.hold()
+            if !(r.next(mut m)? is .Member) { break }
+            let gone = named && picker.pick(m).is_some()
+            t.carry(mut r, m, !gone)?
+        }
+        t.finish()?
+        read = r.source.records()
+    } else {
+        let r = open(name, o, false)?
+        let kept: Vec<Range> = []
+        let some = false
+        if r.source.need(1)? {
+            while r.next(mut m)? is .Member {
+                for g in m.globals { join(mut kept, Range { from: g.0, to: g.1 }) }
+                if named && picker.pick(m).is_some() { some = true } else { join(mut kept, extent(m)) }
+                r.pass(m)?
+            }
+        }
+        read = r.source.records()
+        t.at = read
+        same = 0
+        if some {
+            // Nothing is written before it's known that all can be read.
+            t.fd = r.source.fd
+            t.at = 0
+            let part: Vec<u8> = []
+            for k in kept { if t.at == k.from { t.at = k.to; same = t.at } else { t.bring(t.fd, name, k, mut part)? } }
+            t.finish()?
+            same = same / t.record * t.record
+            try { let _ = btar.sys.Sys.ftruncate(t.fd, t.at.to_i64())? } catch { e => { btar.report.cannot("truncate", name, e); fail btar.report.gone() } }
+        }
+    }
+    picker.report()
+    if o.totals {
+        let ns = std.time.wall_ns() - started
+        btar.totals.say("read", read, ns)
+        btar.totals.say("written", t.at - same, ns)
+        btar.report.Report.tell("Total bytes deleted: ${read - std.num.min<u64>(read, t.at)}\n")
+    }
+}
+
+/// Add the members of other archives to the end of one.
+pub fn concatenate(move o: btar.options.Options) needs { Changing } fails { btar.report.Stop } {
+    let started = std.time.wall_ns()
+    let name = name_of(o)
+    let all = o.ignore_zeros
+    o.ignore_zeros = false
+    o.warnings &= ~btar.warnings.ALONE_ZERO_BLOCK
+    let r = open(name, o, true)?
+    o.ignore_zeros = all
+    let none: Map<Vec<u8>, btar.dates.Time> = Map.new()
+    let end = find_end(mut r, mut none, false)?
+    let t = Target { fd: r.source.fd, name, record: o.blocking * BLOCK, at: end }
+    let own = std.sys.zero_stat()
+    let _ = std.os.Libc.fstat(t.fd, mut own) ?? 0
+    let base: Vec<u8> = []
+    // Whatever goes wrong, the archive has to have an end.
+    let failed = try {
+        for item in o.items { match item {
+            .Directory { path } => {
+                if path.len() > 0 && path[0] == '/' { base.clear() }
+                base.push_bytes(path)
+                if path.len() > 0 && path[path.len() - 1] != '/' { base.push('/') }
+            }
+            .Name { text, .. } => {
+                let path = if text.len() > 0 && text[0] == '/' { [] } else { base.clone() }
+                path.push_bytes(text)
+                let fd = try { btar.sys.Sys.openat(btar.sys.AT_FDCWD, btar.sys.cpath(path), std.os.O_RDONLY | std.os.O_CLOEXEC, 0)? } catch { e => { btar.report.cannot("open", text, e); continue } }
+                let st = std.sys.zero_stat()
+                let _ = std.os.Libc.fstat(fd, mut st) ?? 0
+                let same = std.sys.stat_dev(st) == std.sys.stat_dev(own) && std.sys.stat_ino(st) == std.sys.stat_ino(own)
+                t.take_in(fd, text, o, if same { end } else { std.u64.MAX })?
+                btar.sys.close(fd)
+            }
+        } }
+        Option<btar.report.Stop>.None
+    } catch { btar.report.Stop { code } => .Some(btar.report.Stop { code }) }
+    if t.at > end || t.waiting.len() > 0 || end == 0 { t.finish()? }
+    if failed is .Some(f) { fail f }
+    if o.totals { btar.totals.say("written", t.at - end / t.record * t.record, std.time.wall_ns() - started) }
+}
+
+/// Append all members of the archive `fd`, of which there are none from place `limit` on.
+priv fn Target.take_in(mut t: Target, fd: i32, name: Vec<u8>, o: btar.options.Options, limit: u64) needs { Changing } fails { btar.report.Stop } {
+    let r = btar.members.Reader.new(btar.source.on(fd, name, o, true)?, o)
+    if !r.source.need(1)? { return }
+    let m = btar.members.Member.new()
+    if r.source.seekable {
+        let all: Vec<Range> = []
+        while r.source.place() < limit && r.next(mut m)? is .Member {
+            for g in m.globals { join(mut all, Range { from: g.0, to: g.1 }) }
+            join(mut all, extent(m))
+            r.pass(m)?
+        }
+        let part: Vec<u8> = []
+        for a in all { t.bring(fd, name, a, mut part)? }
+    } else {
+        loop {
+            r.source.hold()
+            if !(r.next(mut m)? is .Member) { break }
+            t.carry(mut r, m, true)?
+        }
+        r.source.finish(false)?
+    }
+}

@@ -31,7 +31,10 @@ priv fn run(name: Vec<u8>, utf8: bool, status: Shared<Atomic<u8>>, voice: Shared
                     .List => btar.list.list(options)?,
                     .Extract | .Compare => btar.extract.extract(options)?,
                     .TestLabel => btar.list.test_label(options)?,
-                    _ => fail btar.report.fatal(b"This isn't implemented yet"),
+                    .Append | .Update => btar.change.append(options)?,
+                    .Concatenate => btar.change.concatenate(options)?,
+                    .Delete => btar.change.delete(options)?,
+                    .None => {}
                 }
                 btar.report.Report.flush()
             }

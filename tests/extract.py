@@ -37,12 +37,17 @@ def h(name, target):
     return hdr(name, kind=b"1", link=target)
 
 
+def called(new, old):
+    """No two of these may only differ in case, as macOS takes them for one."""
+    return {"L": "s"}.get(new, new) + {"D": "n"}.get(old, old)
+
+
 def over():
     """Every kind of member, where every kind of file is already."""
     parts = [f(b"src")]
     for new in "fdlLhp":
         for old in "fedDlkp":
-            n = f"{new}{old}".encode()
+            n = called(new, old).encode()
             parts.append({"f": f(n, b"new\n"), "d": d(n + b"/", 0o750), "l": l(n, b"new"), "L": l(n, b"../new"), "h": h(n, b"src"), "p": hdr(n, kind=b"6")}[new])
     return b"".join(parts) + END
 
@@ -51,7 +56,7 @@ def occupied(top):
     """What is there before that."""
     for new in "fdlLhp":
         for old in "fedDlkp":
-            n = f"{top}/{new}{old}"
+            n = f"{top}/{called(new, old)}"
             if old in "fe":
                 with open(n, "w") as out:
                     out.write("old\n" if old == "f" else "")

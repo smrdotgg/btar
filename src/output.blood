@@ -10,8 +10,9 @@ pub struct Sink {
     pub record: u64
     /// Whether bytes go nowhere, so that they needn't be written.
     pub nowhere: bool
-    /// Bytes so far, before compression.
+    /// Where the next byte belongs in the archive, before compression, and where the first did.
     pub total: u64 = 0
+    pub from: u64 = 0
     /// Whether the archive goes to standard output.
     pub open: bool
     /// The archive's device and number, if it's a file.
@@ -35,20 +36,29 @@ pub fn open(name: Vec<u8>, o: btar.options.Options, width: u64) -> Sink needs { 
             e => { btar.report.cannot("open", name, e); fail btar.report.gone() }
         }
     }
-    let st = std.sys.zero_stat()
-    let _ = std.os.Libc.fstat(fd, mut st) ?? 0
-    let regular = std.sys.stat_mode(st) & 0o170000 == 0o100000
     let coding: btar.options.Coding = if o.auto_compress { btar.coding.by_name(name, .Gzip) } else { .None }
     if coding is .None { coding = o.coding }
-    let s = Sink {
-        fd, name: name.clone(), record: o.blocking * 512, nowhere: coding is .None && is_null(fd), open: fd == 1,
-        identity: if regular { .Some((std.sys.stat_dev(st), std.sys.stat_ino(st))) } else { .None },
-    }
+    let s = on(fd, name, o, 0)
+    s.nowhere = s.nowhere && coding is .None
     if btar.coding.known(coding) && !(coding is .Zstd && btar.pack.zstd_level() > bgzip.zstd.MAX_LEVEL) {
         s.packer.push(btar.pack.Packer.new(btar.pack.Plan.of(coding), width))
     } else if !(coding is .None) { s.feed(btar.coding.encoders(coding, o.program))? }
     s
 }
+
+/// Go on writing to an archive at `from`, which is where `fd` stands.
+pub fn on(fd: i32, name: Vec<u8>, o: btar.options.Options, from: u64) -> Sink needs { Writing } {
+    let st = std.sys.zero_stat()
+    let _ = std.os.Libc.fstat(fd, mut st) ?? 0
+    let regular = std.sys.stat_mode(st) & 0o170000 == 0o100000
+    Sink {
+        fd, name: name.clone(), record: o.blocking * 512, nowhere: is_null(fd), open: fd == 1, total: from, from,
+        identity: if regular { .Some((std.sys.stat_dev(st), std.sys.stat_ino(st))) } else { .None },
+    }
+}
+
+/// How much was written, in whole records.
+pub fn Sink.written(s: Sink) -> u64 { (s.total + s.record - 1) / s.record * s.record - s.from / s.record * s.record }
 
 /// Have a program compress the archive.
 priv fn Sink.feed(mut s: Sink, commands: Vec<Vec<Vec<u8>>>) needs { Writing, btar.child.Spawn, std.sys.Env } fails { btar.report.Stop } {

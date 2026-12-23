@@ -178,6 +178,9 @@ pub fn write_at(fd: i32, bytes: [u8], offset: u64) needs { Sys } fails { std.os.
 /// Where paths are looked up from when no directory is given.
 pub const AT_FDCWD: i32 = std.os.AT_FDCWD
 
+/// Open a file without leaving a trace of that. Linux only.
+pub const O_NOATIME: i32 = 0o1000000
+
 pub fn mtime(st: std.sys.CStat) -> btar.dates.Time {
     let t = std.sys.stat_mtime(st)
     btar.dates.Time { sec: t.sec, nsec: t.nsec }

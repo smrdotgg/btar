@@ -37,6 +37,8 @@ pub struct Writer {
     pub pax: btar.pax.Rules
     /// For `%p` in the names of extended headers.
     pub pid: u32
+    /// The names of user 0 and group 0, who headers of long names belong to.
+    pub root: (Vec<u8>, Vec<u8>)
 }
 
 /// Why a member can't be in this kind of archive.
@@ -212,10 +214,9 @@ priv fn Writer.long(w: Writer, mut out: btar.buffer.Buffer, kind: u8, name: [u8]
     octal(mut h, MTIME, 12, 0)
     h[KIND] = kind
     put(mut h, MAGIC, 8, b"ustar  \0")
-    put(mut h, USER, 32, b"root")
-    put(mut h, GROUP, 32, b"root")
+    put(mut h, USER, 32, w.root.0)
+    put(mut h, GROUP, 32, w.root.1)
     seal(mut h)
-    let _ = w
     out.push_bytes(name)
     out.push_zeros(1)
     out.pad()

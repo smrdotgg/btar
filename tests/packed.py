@@ -119,7 +119,8 @@ def read_cases(names):
             yield ["<", n, option, "-tf", "-"]
             yield ["<", n, option, "-xf", "-"]
             yield ["|", n, option, "-t"]
-            if not DAMAGED.search(n) and "garbage" not in n and "zeros" not in n:
+            # How GNU tar takes it when a decoder is stopped depends on which one it is.
+            if not DAMAGED.search(n) and "garbage" not in n and "zeros" not in n and (sys.platform != "darwin" or n != "full.zst19"):
                 yield ["-t", option, "-f", n, "--occurrence", "t/one"]
         elif "." not in n or n.endswith(".tar"):
             yield ["-tzf", n]

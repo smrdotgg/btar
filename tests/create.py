@@ -33,7 +33,7 @@ for f in FORMATS:
         ["-cf", "A", f, "--numeric-owner", "tags"], ["-cf", "A", f, "--mode=u=rwX,go-w", "mixed/modes"],
         ["-cf", "A", f, "--mtime=@1234567890.5", "tags"], ["-cf", "A", f, "--mtime=@1600500000", "--clamp-mtime", "tags"],
         ["-cf", "A", f, "--hard-dereference", "mixed/links"], ["-cvf", "A", f, "--transform=s,mixed,changed/very" + "/long" * 30 + ",", "mixed/links"],
-        ["-cvvf", "A", f, "../w/mixed/links", "/etc/hostname"], ["-cf", "A", f, "-b1", "tags"], ["-cf", "A", f, "-b33", "tags"],
+        ["-cvvf", "A", f, "../w/mixed/links", "/etc/hosts"], ["-cf", "A", f, "-b1", "tags"], ["-cf", "A", f, "-b33", "tags"],
     ]
 CASES += [
     ["-cf", "A", "--sort=inode", "many"], ["-cf", "A", "--no-recursion", "mixed", "many"], ["-cvf", "A", "mixed/links", "mixed/links/a", "mixed"],
@@ -46,7 +46,7 @@ CASES += [
     ["-cvf", "A", "--newer=@1600005000", "mixed"], ["-cvf", "A", "--newer-mtime=@1600005000", "mixed", "tags"],
     ["-clf", "A", "mixed/links/a", "mixed/links/b", "mixed/links/big1"], ["-cf", "A", "--quoting-style=c", "-v", "mixed/odd"],
     ["-cf", "A", "--quoting-style=shell", "-v", "mixed/odd"], ["-cf", "A", "--quoting-style=literal", "-v", "mixed/odd"],
-    ["-cf", "A", "--quoting-style=locale", "-vv", "mixed/odd"], ["-cPvf", "A", "../w/mixed/links", "/etc/hostname"],
+    ["-cf", "A", "--quoting-style=locale", "-vv", "mixed/odd"], ["-cPvf", "A", "../w/mixed/links", "/etc/hosts"],
     ["-cvf", "A", "--transform=s/links/L/", "--show-transformed-names", "mixed/links"], ["-cvvf", "A", "--transform=s/a/A/g", "mixed/links"],
     ["-cvvf", "A", "--transform=s/a/A/gR", "mixed/links"], ["-cvvf", "A", "--transform=s/a/A/gH", "mixed/links"], ["-cvvf", "A", "--transform=s/a/A/gS", "mixed/links"],
     ["-cf", "A", "--transform=s,/$,X,", "tags"], ["-cf", "A", "--transform=s,$,X,", "tags"], ["-cf", "A", "--transform=s,^,/top/,", "tags", "mixed/links"],
@@ -66,6 +66,9 @@ OPTIONS = [
     ":=", "delete", "exthdr.mtime=x", "a=b,,c=d,globexthdr.mtime=1", "delete:=x", "GNU.dumpdir:=x", "delete=S*", "atime:=5,atime:=6",
 ]
 CASES += [["-cf", "A", "--format=pax", "--pax-option=" + o, "tags", "mixed/links"] for o in OPTIONS]
+if sys.platform == "darwin":
+    # There, GNU tar has the kind of file in the mode of this format, and the system has no O_NOATIME.
+    CASES = [c for c in CASES if "--format=oldgnu" not in c and "--atime-preserve=system" not in c]
 CASES += [
     ["-cf", "A", "-V", "label", "--format=v7", "tags"], ["-cf", "A", "-V", "label", "--format=pax", "--pax-option=globexthdr.mtime=5", "tags"],
     ["-cf", "A", "--pax-option=a:=b", "tags"], ["-cf", "A", "--format=gnu", "--pax-option=a:=b", "tags"],

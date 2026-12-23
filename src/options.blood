@@ -163,6 +163,8 @@ pub struct Options {
     pub verbose: u64 = 0
     pub block_number: bool = false
     pub totals: bool = false
+    /// Complaints about options that are made when all else is done.
+    pub afterwards: Vec<Vec<u8>> = []
     pub totals_signal: Option<i32> = .None
     pub checkpoint: u64 = 0
     pub checkpoint_actions: Vec<Vec<u8>> = []

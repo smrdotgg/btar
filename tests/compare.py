@@ -110,6 +110,9 @@ for tree in "many", "many-changed":
     for way in "", "<", "|":
         CASES += [(f"{way}{tree}-gnu", ["-d"]), (f"{way}{tree}-gnu", ["-dvv"])]
 CASES += [("mixed-pax.gz", ["-d"]), ("changed-pax.gz", ["-d"]), ("<changed-pax.gz", ["-dz"])]
+if sys.platform == "darwin":
+    # The version there compares with what's outside of that directory.
+    CASES = [c for c in CASES if not any(a.startswith("--one-top-level") for a in c[1])]
 
 
 def change(top):
@@ -171,7 +174,8 @@ def run(tool, case):
             r = subprocess.run(["tar"] + argv + ["-f", "-"], executable=tool, cwd=cwd, env=env, stdin=f, capture_output=True, timeout=30)
     else:
         r = subprocess.run(["tar"] + argv[:1] + ["-f", path] + argv[1:], executable=tool, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
-    return r.stdout, re.sub(rb", [0-9.]+[KMGT]?i?B/s", b", SPEED", r.stderr), r.returncode
+    # Newer versions don't quote these.
+    return r.stdout.replace(b"\\:", b":"), re.sub(rb", [0-9.]+[KMGT]?i?B/s", b", SPEED", r.stderr).replace(b"\\:", b":"), r.returncode
 
 
 def difference(a, b):

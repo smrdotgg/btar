@@ -850,7 +850,10 @@ priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: s
         "no-check-device" => p.o.check_device = false,
         "ignore-failed-read" => p.o.ignore_failed_read = true,
         "remove-files" => p.o.remove_files = true,
-        "atime-preserve" => p.o.access_time = if given.is_some() && choice("--atime-preserve", v, ["replace", "system"])? == 1 { .System } else { .Replace },
+        "atime-preserve" => {
+            p.o.access_time = if given.is_some() && choice("--atime-preserve", v, ["replace", "system"])? == 1 { .System } else { .Replace }
+            if p.o.access_time is .System && !std.os.linux() { fail btar.report.fatal(b"--atime-preserve='system' is not supported on this platform") }
+        }
         "sort" => p.o.sort = match choice("--sort", v, ["none", "name", "inode"])? { 0 => .None, 1 => .Name, _ => .Inode },
         "check-links" => p.o.check_links = true,
 
@@ -1020,6 +1023,7 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys, s
         if m is .Concatenate { fail usage(b"Cannot concatenate compressed archives") }
     }
     if p.pax_given && !(p.o.format is .Pax | .Default) && writes { fail usage(b"--pax-option can be used only on POSIX archives") }
+    if p.o.pax.global.len() > 0 && m is .Append | .Update { fail usage(b"can't update global extended header record") }
     if p.o.format is .Default {
         let more = p.pax_given || (p.o.acls ?? false) || (p.o.selinux ?? false) || (p.o.xattrs ?? false)
         if more { p.o.format = .Pax }
@@ -1041,7 +1045,7 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys, s
     if m is .Create && p.names == 0 && !p.listed && p.o.snapshot.is_none() {
         fail usage(b"Cowardly refusing to create an empty archive")
     }
-    if !(m is .Create | .Append | .Update) {
+    if !(m is .Create) {
         // There, patterns apply wherever they are given.
         for item in move std.mem.take(mut p.o.items) {
             p.o.items.push(match item { .Name { text, flags, .. } => .Name { text, flags, patterns: p.o.exclude.len() }, .Directory { path } => .Directory { path } })
@@ -1050,9 +1054,13 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys, s
     if m is .Append | .Update | .Concatenate {
         for a in p.o.archives { if a.len() == 1 && a[0] == '-' { fail usage(b"Options '-Aru' are incompatible with '-f -'") } }
     }
-    if p.dangling.len() > 0 && p.names > 0 && m is .Create | .Append | .Update {
-        btar.report.failure(b"The following options were used after non-option arguments.  These options are positional and affect only arguments that follow them.  Please, rearrange them properly.")
-        for d in p.dangling { btar.report.failure(d) }
+    if p.dangling.len() > 0 && p.names > 0 && m is .Create | .Update {
+        p.o.afterwards.push(b"The following options were used after non-option arguments.  These options are positional and affect only arguments that follow them.  Please, rearrange them properly.".to_vec())
+        for d in p.dangling { p.o.afterwards.push(d.clone()) }
+    }
+    if m is .Append | .Update {
+        // Nobody goes to a directory that no name counts from.
+        while p.o.items.len() > 0 && p.o.items[p.o.items.len() - 1] is .Directory { .. } { p.o.items.truncate(p.o.items.len() - 1) }
     }
     if p.o.verbose > 0 || p.o.mode is .List {
         let i = p.times.len()
