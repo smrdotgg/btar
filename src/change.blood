@@ -108,6 +108,8 @@ priv fn name_of(o: btar.options.Options) -> Vec<u8> { if o.archives.len() > 0 { 
 priv fn open(name: Vec<u8>, o: btar.options.Options, make: bool) -> btar.members.Reader needs { Changing } fails { btar.report.Stop } {
     let flags = std.os.O_RDWR | std.os.O_CLOEXEC | (if make { std.os.O_CREAT } else { 0 })
     let (fd, far) = try { btar.far.open(name, flags, o.far)? } catch { e => { btar.report.cannot("open", name, e); fail btar.report.gone() } }
+    // That would take going back by records.
+    if btar.output.is_device(fd) { fail btar.report.fatal(btar.report.about(name, ": Archives on tapes can't be changed").view_of()) }
     let r = btar.members.Reader.new(btar.source.on(fd, move far, name, o, false)?, o)
     r.check_label(o)?
     r

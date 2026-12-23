@@ -56,10 +56,17 @@ pub fn open(name: Vec<u8>, o: btar.options.Options, width: u64) -> Sink needs { 
             e => { btar.report.cannot("open", name, e); fail btar.report.gone() }
         }
     }
+    let standard = fd == 1
+    if spread.len() == 0 && is_device(fd) {
+        let way = try { btar.far.to_device(fd, o.far)? } catch { e => { btar.report.cannot("write", name, e); fail btar.report.gone() } }
+        fd = way.fd
+        far = .Some(move way)
+    }
     let coding: btar.options.Coding = if o.auto_compress { btar.coding.by_name(name, .Gzip) } else { .None }
     if coding is .None { coding = o.coding }
     let s = on(fd, name, o, 0)
     s.nowhere = s.nowhere && coding is .None
+    s.open = standard
     if spread.len() > 0 { spread[0].start(fd, move far); s.spread = spread; s.nowhere = false; return s }
     s.far = move far
     if btar.coding.known(coding) && !(coding is .Zstd && btar.pack.zstd_level() > bgzip.zstd.MAX_LEVEL) {
@@ -147,6 +154,12 @@ priv fn Sink.gone_wrong(mut s: Sink) -> bool needs { Writing } {
     let .Some(e) = p.trouble() else { return false }
     btar.report.cannot("write", s.name, e)
     true
+}
+
+/// Whether `fd` is a device that may care about how much is written at once.
+pub fn is_device(fd: i32) -> bool needs { std.os.Libc, btar.sys.Sys } {
+    let st = std.sys.zero_stat()
+    (std.os.Libc.fstat(fd, mut st) ?? -1) == 0 && std.sys.stat_mode(st) & 0o170000 == 0o020000 && !is_null(fd)
 }
 
 /// Whether `fd` is `/dev/null`.

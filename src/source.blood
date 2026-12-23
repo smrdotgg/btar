@@ -203,7 +203,7 @@ priv fn Source.fill(mut s: Source, n: u64) -> bool needs { btar.unpack.Unpacking
     if s.pumped { return s.pull(n)? }
     let size = std.num.max<u64>(WINDOW, n + n / 2)
     let room = s.data.len() - s.end
-    if room >= WINDOW / 8 && room >= n - have {
+    if room >= WINDOW / 8 && room >= n - have && (s.regular || room >= s.record) {
         // What came last was short, so go on with this window.
     } else if s.keep || s.data.len() < size { s.move_on(size) } else {
         if s.at > 0 { std.slice.copy_within(mut s.data, 0, s.at, have) }

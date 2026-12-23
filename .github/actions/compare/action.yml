@@ -13,7 +13,7 @@ runs:
     # The runner's own may lack fixes that Ubuntu made since.
     - if: runner.os == 'Linux'
       shell: bash
-      run: sudo apt-get update -q && sudo apt-get install -yq tar pigz zstd && tar --version | head -1 && dpkg -s tar | grep ^Version
+      run: sudo apt-get update -q && sudo apt-get install -yq tar pigz zstd strace && tar --version | head -1 && dpkg -s tar | grep ^Version
     - shell: bash
       env:
         BTAR: ${{ inputs.btar }}

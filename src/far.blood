@@ -64,6 +64,19 @@ pub fn open(name: [u8], flags: i32, f: Far) -> (i32, Option<Passage>) needs { Re
     (p.fd, .Some(p))
 }
 
+/// A way to the tape or other device `fd`, which gets one whole record at a time, the last one with
+/// zeros at its end. On a tape, records are how they were written.
+pub fn to_device(fd: i32, f: Far) -> Passage needs { Reaching } fails { std.os.Errno } {
+    let (from, to) = btar.child.pipe()?
+    btar.child.widen(from)
+    btar.child.survive_closed_pipes()
+    let words: Vec<Vec<u8>> = [btar.child.executable(), b"--ferry\0".to_vec(), b"device\0".to_vec(), b"0\0".to_vec(), std.bytes.of_str("${f.record}\0")]
+    for _ in 0..3 { words.push(b"0\0".to_vec()) }
+    let pid = btar.child.start(words, f.variables, from, fd)?
+    btar.sys.close(from)
+    Passage { fd: to, path: [], far: f.clone(), answers: -1, requests: -1, ferry: pid }
+}
+
 /// Open an archive on another machine to read or write from `at` on.
 pub fn open_at(name: [u8], flags: i32, at: u64, writing: bool, f: Far) -> Passage needs { Reaching } fails { std.os.Errno } {
     let p = connect(name, f)?
@@ -227,8 +240,7 @@ priv fn line(fd: i32) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno 
 
 /// Let go of the connection.
 pub fn Passage.leave(p: Passage) needs { btar.sys.Sys } {
-    btar.sys.close(p.answers)
-    btar.sys.close(p.requests)
+    for fd in [p.answers, p.requests] { if fd >= 0 { btar.sys.close(fd) } }
     p.hush()
 }
 
@@ -260,7 +272,7 @@ pub fn ferry(words: Vec<std.bytes.Bytes>) -> Option<u8> needs { btar.sys.Sys, st
     if part == 0 { return .None }
     btar.child.survive_closed_pipes()
     let code = try {
-        if std.bytes.eq(words[1].view_of(), b"write") { bring(side, part)? } else {
+        if std.bytes.eq(words[1].view_of(), b"write") { bring(side, part)? } else if std.bytes.eq(words[1].view_of(), b"device") { record_by_record(part)? } else {
             btar.child.wait_never(1, true)
             let c = Courier { requests: side, orders: numbers[3].to_i32(), replies: numbers[4].to_i32(), part, most: numbers[2], again: std.bytes.eq(words[1].view_of(), b"read-first"), data: std.Vec.zeroed_u8(256 << 10) }
             c.fetch()?
@@ -275,6 +287,31 @@ priv fn read(fd: i32, mut into: [u8]) -> u64 needs { std.os.Libc } fails { std.o
     loop {
         let failed = try { return std.os.Libc.read(fd, mut into)?.to_u64() } catch { e => e }
         if failed.code != std.os.EINTR { fail failed }
+    }
+}
+
+/// Write what comes on standard input in whole records.
+priv fn record_by_record(record: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let data = std.Vec.zeroed_u8(std.num.max<u64>(record, (1 << 20) / record * record))
+    let have: u64 = 0
+    loop {
+        let size = data.len()
+        let got = read(0, mut data[have..size])?
+        have += got
+        if got == 0 { while have % record > 0 { data[have] = 0; have += 1 } }
+        let at: u64 = 0
+        while have - at >= record {
+            let failed = try {
+                let n = std.os.Libc.write(1, data[at..at + record])?.to_u64()
+                if n < record { fail std.os.Errno { code: std.os.ENOSPC } }
+                at += n
+                continue
+            } catch { e => e }
+            if failed.code != std.os.EINTR { fail failed }
+        }
+        if got == 0 { return }
+        have -= at
+        std.slice.copy_within(mut data, 0, at, have)
     }
 }
 

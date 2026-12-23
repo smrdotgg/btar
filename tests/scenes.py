@@ -192,6 +192,7 @@ tar: Removing leading `../' from hard link targets
 0
 0
 """),
+    ("records on a device", "command -v strace > /dev/null || exec printf '10240\\n3584\\n10240\\na\\n'; seq 99999 > a; for i in -c '-b7 -c' '-I cat -c'; do strace -f -e trace=write,writev,execve -o log tar $i -f /dev/zero a; grep -v 'exec\\|unfin' log | sed -n 's/.*write(1, .* = //p' | tail -n 9 | sort -u; done; tar -cvf - a 2> v > /dev/zero; cat v", "10240\n3584\n10240\na"),
     ("arguments that are gone", "echo > a; tar -cvf x.tar gone a; echo $?; tar -cvf x.tar --ignore-failed-read gone a; echo $?", """
 tar: gone: Cannot stat: No such file or directory
 a

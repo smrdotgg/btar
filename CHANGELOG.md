@@ -4,6 +4,7 @@
 
 - Archives of several volumes: `-M`, `-L`, `-F`, `--volno-file` and more than one `-f`.
 - Archives on other machines: `-f [user@]host:file`, `--rsh-command` and `--rmt-command`.
+- Tapes and other devices get one whole record at a time.
 - Security: members are no longer extracted through a link that was there before and leads out of the
   directory, unless `-h` or `-P` is given. Sizes in the headers of links and directories are ignored,
   so that nobody can hide members behind them.
