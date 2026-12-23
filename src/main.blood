@@ -1,0 +1,8 @@
+namespace btar
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        std.sys.Stdio.eprintln("hello ${std.os.args().len()}")
+        0
+    }
+}
