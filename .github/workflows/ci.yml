@@ -22,18 +22,5 @@ jobs:
       - run: blood check src
       - run: blood test
       - run: blood build -o build/btar
-      - if: runner.os == 'macOS'
-        run: brew install --quiet gnu-tar
-      # The runner's own may lack fixes that Ubuntu made since.
-      - if: runner.os == 'Linux'
-        run: sudo apt-get install -yq tar pigz zstd && tar --version | head -1 && dpkg -s tar | grep ^Version
-      - name: Compare with GNU tar
-        run: |
-          gnu=$(command -v gtar || echo /usr/bin/tar)
-          failed=0
-          for t in usage create read extract packed compare change checkpoint messages; do
-            python3 tests/$t.py build/btar "$gnu" > $t.out 2>&1 || failed=1
-            echo "$t: $(tail -1 $t.out)"
-          done
-          if [ $failed = 1 ]; then for t in *.out; do echo "::group::$t"; head -c 60000 $t; echo "::endgroup::"; done; fi
-          exit $failed
+      - uses: ./.github/actions/compare
+        with: { btar: build/btar }

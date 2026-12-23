@@ -4,6 +4,7 @@ Package {
     version: "0.1.0"
     src: "src"
     entry: "btar.main"
-    ffi: Ffi { symbols: ["*"] }
+    // C libraries before glibc 2.34 keep threads and `dlsym` in files of their own.
+    ffi: Ffi { symbols: ["*"], linux: Link { libs: ["pthread", "dl"] } }
     deps: [Dep { name: "bgzip", source: .Git { url: "https://github.com/smrdotgg/bgzip.git", rev: "ccad579643e5fc6ebcc6b8252c687ea992a3f8b2" }, allow_ffi: true }]
 }
