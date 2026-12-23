@@ -1,7 +1,7 @@
 /// `btar`: GNU `tar`, rewritten in Blood.
 Package {
     name: "btar"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "src"
     entry: "btar.main"
     // C libraries before glibc 2.34 keep threads and `dlsym` in files of their own.
