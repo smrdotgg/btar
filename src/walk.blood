@@ -25,6 +25,8 @@ pub struct Job {
     pub lines: bool
     /// How the archive is compressed here, if it is.
     pub plan: Option<btar.pack.Plan>
+    /// How many directories, and how many files for the writer, a walker keeps open.
+    pub open: u64
     /// What the archive has already, and from when.
     pub known: Map<Vec<u8>, btar.dates.Time>
 }
@@ -53,6 +55,9 @@ pub struct Walker {
     /// Bytes in `parts`.
     priv gathered: u64
     priv files: u64
+    /// How many files the task leaves open for the writer, and how many it may.
+    priv handed: u64
+    priv most: u64
     priv unread: u64
     /// The name of the current file, as it's opened from the directory we are in.
     priv path: Vec<u8>
@@ -91,7 +96,7 @@ pub fn Walker.new() -> Walker {
         out: btar.buffer.Buffer { data: [], len: 0 },
         head: btar.buffer.Buffer.new(4096),
         log: std.bytes.Bytes.new(), events: [], links: [], parts: [],
-        gathered: 0, files: 0, unread: 0, path: [], depth: 0, told: [],
+        gathered: 0, files: 0, handed: 0, most: 0, unread: 0, path: [], depth: 0, told: [],
         users: btar.owners.Owners.new(false), groups: btar.owners.Owners.new(true),
         chunk: std.bytes.Bytes.new(), ignored: [], asked: false, attributes: [], lists: Map.new(), room: [],
     }
@@ -101,6 +106,8 @@ pub fn Walker.new() -> Walker {
 pub fn Walker.run(mut w: Walker, job: Job, b: btar.board.Board, move task: btar.board.Task) -> Vec<btar.board.Part> needs { Files } {
     w.gathered = 0
     w.files = 0
+    w.handed = 0
+    w.most = job.open
     w.depth = 0
     w.told.clear()
     w.asked = false
@@ -115,7 +122,9 @@ pub fn Walker.run(mut w: Walker, job: Job, b: btar.board.Board, move task: btar.
         .Entries { place, entries } => {
             let s = w.move_to(job, place)
             let name = btar.sys.cpath(w.path)
+            s.top = place.top
             let fd = try { open_directory(btar.sys.AT_FDCWD, name, true, 0)? } catch { e => { w.unusable(job, "open", e, s); return w.finish(b) } }
+            s.top = false
             w.depth = 1
             w.entries(job, b, fd, entries, s)
             btar.sys.close(fd)
@@ -175,8 +184,9 @@ pub fn Survey.name(s: Survey, i: u64) -> [u8] from { s } {
 }
 
 /// Look at the directory at `p`. What's in it counts as changed from `since` on, if that matters.
-pub fn Walker.survey(mut w: Walker, job: Job, p: btar.board.Place, recursive: bool, since: Option<btar.dates.Time>) -> Survey needs { Files } {
+pub fn Walker.survey(mut w: Walker, job: Job, p: btar.board.Place, top: bool, recursive: bool, since: Option<btar.dates.Time>) -> Survey needs { Files } {
     let s = w.move_to(job, p)
+    s.top = top
     let out = Survey {}
     let o = job.options
     let fd = try { open_directory(btar.sys.AT_FDCWD, btar.sys.cpath(w.path), o.dereference, quiet(job))? } catch {
@@ -251,14 +261,14 @@ priv fn Walker.lists_of(mut w: Walker, job: Job, b: btar.board.Board, all: Vec<b
         }
         let l = all[i]
         w.path = l.path.clone()
-        let s = Spot { base: l.base, cut: l.cut, dev: 0, patterns: 0 }
+        let s = Spot { base: l.base, cut: l.cut, dev: 0, patterns: 0, top: l.top }
         if !w.agreed(job, s) { continue }
         w.cut_off(s)
         if job.apart { w.flush(b, .None) }
         let st = std.sys.zero_stat()
         try {
             let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, btar.sys.cpath(w.path), mut st, if job.options.dereference { 0 } else { std.os.AT_SYMLINK_NOFOLLOW })?
-        } catch { e => { w.unusable(job, "stat", e, s); continue } }
+        } catch { e => { w.unusable(job, "open", e, s); continue } }
         w.files += 1
         w.look_closer(job, -1, st)
         if pax { w.attributes.push((b"GNU.dumpdir".to_vec(), l.list.clone())) }
@@ -338,7 +348,7 @@ priv fn Walker.finish(mut w: Walker, b: btar.board.Board) -> Vec<btar.board.Part
 pub fn Walker.worked(w: Walker) -> bool { w.full() }
 
 /// Whether it's time to leave the rest to others.
-priv fn Walker.full(w: Walker) -> bool { w.gathered + w.out.len >= FULL || w.files >= MANY || w.asked }
+priv fn Walker.full(w: Walker) -> bool { w.gathered + w.out.len >= FULL || w.files >= MANY || w.asked || w.handed > 0 && w.handed >= w.most }
 
 /// Whether the user wants the current file in the archive, if that's up to them. What was agreed to
 /// before should be written by the next question.
@@ -362,6 +372,7 @@ priv fn Walker.flush(mut w: Walker, b: btar.board.Board, move contents: Option<b
     w.out.len = 0
     let unread = w.unread
     w.unread = 0
+    if contents is .Some(_) { w.handed += 1 }
     w.parts.push(.Piece { piece: btar.board.Piece { data, links: std.mem.take(mut w.links), events: std.mem.take(mut w.events), contents, unread } })
 }
 
@@ -627,7 +638,7 @@ priv fn btar.board.Entries.sort(mut all: btar.board.Entries, by: btar.options.Or
 
 /// A directory, and what is in it.
 priv fn Walker.directory(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, name: [u8], given: Spot) needs { Files } {
-    if w.depth > 0 && (w.depth >= 32 || b.hungry() || w.full()) {
+    if w.depth > 0 && (w.depth >= job.open || b.hungry() || w.full()) {
         w.flush(b, .None)
         w.parts.push(.Task { task: .Directory { place: w.place(given) } })
         return
@@ -1000,15 +1011,21 @@ priv fn Walker.link(mut w: Walker, job: Job, s: Spot, st: std.sys.CStat, kind: u
     let member = w.stored(job, s)
     // What links to it will say, unless it's a link itself.
     let name = w.shown(s).to_vec()
-    if o.transforms.len() > 0 { name = btar.transform.apply(o.transforms, name) { r => r.hardlinks } }
-    let cut = if o.absolute_names { 0 } else { btar.names.unsafe_prefix(name) }
-    let note: Vec<u8> = if cut > 0 { btar.names.removal(name[0..cut], "hard link targets") } else { [] }
-    let rest = name[cut..name.len()].to_vec()
+    let note: Vec<u8> = []
+    let rest = cut_link(o, name, mut note)
+    if o.transforms.len() > 0 { rest = cut_link(o, btar.transform.apply(o.transforms, rest) { r => r.hardlinks }, mut note) }
     if rest.len() == 0 { note = std.bytes.of_str("Substituting `.' for empty hard link target"); rest = [46] }
     w.links.push(btar.board.Link {
         from, to: w.out.len, dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st), count: std.sys.stat_nlink(st), meta, event, after,
         user: if o.format is .V7 { [] } else { w.users.known[u].name.clone() }, group: if o.format is .V7 { [] } else { w.groups.known[g].name.clone() }, plain: same, member, target: rest, note,
     })
+}
+
+/// The name `target` of a hard link without what could lead elsewhere. `note` tells what that was.
+priv fn cut_link(o: btar.options.Options, target: Vec<u8>, mut note: Vec<u8>) -> Vec<u8> needs { btar.report.Report } {
+    let cut = if o.absolute_names { 0 } else { btar.names.unsafe_prefix(target) }
+    if cut > 0 { note = btar.names.removal(target[0..cut], "hard link targets") }
+    target[cut..target.len()].to_vec()
 }
 
 /// Log the current member.

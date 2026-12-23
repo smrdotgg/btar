@@ -12,6 +12,7 @@ pub shareable extern service Sys {
     fn mknodat(dir: i32, @ptr path: [u8], mode: u32, dev: u64) -> i32 fails { std.os.Errno } = "mknodat";
     fn unlinkat(dir: i32, @ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "unlinkat";
     fn faccessat(dir: i32, @ptr path: [u8], mode: i32, flags: i32) -> i32 fails { std.os.Errno } = "faccessat";
+    fn realpath(@ptr path: [u8], @ptr mut into: [u8]) -> u64 = "realpath";
     fn pathconf(@ptr path: [u8], name: i32) -> i64 = "pathconf";
     fn renameat(from: i32, @ptr old: [u8], to: i32, @ptr new: [u8]) -> i32 fails { std.os.Errno } = "renameat";
     fn fchmodat(dir: i32, @ptr path: [u8], mode: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchmodat";
@@ -76,6 +77,26 @@ pub fn ticks() -> u64 needs { Sys } {
     let at = Moment { sec: 0, nsec: 0 }
     let _ = Sys.clock_gettime(if std.os.macos() { 6 } else { 1 }, mut at)
     at.sec.to_u64() * 1_000_000_000 + at.nsec.to_u64()
+}
+
+/// Where `path` leads in the end, or nothing if it leads nowhere. It ends with a NUL.
+pub fn real(path: [u8]) -> Option<Vec<u8>> needs { Sys } {
+    let into = std.Vec.zeroed_u8(8192)
+    if Sys.realpath(path, mut into) == 0 { return .None }
+    into.truncate(std.bytes.find_byte(into, 0, into.len(), 0))
+    .Some(into)
+}
+
+/// Wait until files that change get a time after `ns`. The system may be some milliseconds behind when
+/// it gives them one.
+pub fn pass(ns: i64) needs { Sys } {
+    if !std.os.linux() { return }
+    loop {
+        let at = Moment { sec: 0, nsec: 0 }
+        if Sys.clock_gettime(5, mut at) != 0 || at.sec * 1_000_000_000 + at.nsec >= ns { return }
+        let none: [Watch; 1] = [Watch { fd: -1, events: 0, revents: 0 }]
+        let _ = Sys.poll(mut none, 1, 1)
+    }
 }
 
 /// C's broken-down time.

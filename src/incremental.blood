@@ -317,6 +317,8 @@ priv struct Dir {
     moved: bool
     /// Whether its parent and itself are settled.
     settled: bool
+    /// Whether it's from the command line.
+    named: bool
 }
 
 /// The name of the directory for the user.
@@ -355,7 +357,7 @@ pub fn plan(job: btar.walk.Job, order: Vec<u64>, mut s: Snapshot, width: u64) ->
             role = w.role(job, p, s.since)
             if role is .Directory {
                 roots.push(Root { item: i, dir: scan.dirs.len().to_u32(), order: order[i] })
-                scan.dirs.push(Dir { place: p, parent: NONE, recursive: flags.recursive, found: btar.walk.Survey {}, kids: [], old: NONE, moved: false, settled: false })
+                scan.dirs.push(Dir { place: p, parent: NONE, recursive: flags.recursive, found: btar.walk.Survey {}, kids: [], old: NONE, moved: false, settled: false, named: true })
             }
         }
         roles.push(role)
@@ -414,7 +416,8 @@ priv fn Scan.look(mut c: Scan, job: btar.walk.Job, mut w: btar.walk.Walker, mut 
             let name = p.path[0..p.base].to_vec()
             name.push_bytes(key(p.path[p.base..p.path.len()]))
             if several {
-                if (seen.index_of_slice(name) ?? NOWHERE) != NOWHERE { continue }
+                let met = seen.index_of_slice(name) ?? NOWHERE
+                if met != NOWHERE { c.dirs[seen.values_view()[met].to_u64()].named = true; continue }
                 let inside = false
                 for n in names { if std.bytes.eq(n, name) || within(name, n) { inside = true; break } }
                 if inside { later.push(r); continue }
@@ -460,7 +463,7 @@ priv fn Scan.descend(mut c: Scan, d: u32, mut next: Vec<u32>) {
         let kid = c.dirs.len().to_u32()
         kids.push(kid)
         next.push(kid)
-        c.dirs.push(Dir { place, parent: d, recursive: true, found: btar.walk.Survey {}, kids: [], old: NONE, moved: false, settled: false })
+        c.dirs.push(Dir { place, parent: d, recursive: true, found: btar.walk.Survey {}, kids: [], old: NONE, moved: false, settled: false, named: false })
     }
     c.dirs[at].kids = kids
 }
@@ -469,7 +472,7 @@ priv fn Scan.descend(mut c: Scan, d: u32, mut next: Vec<u32>) {
 priv fn survey(job: btar.walk.Job, dirs: Vec<Dir>, level: Vec<u32>, mut w: btar.walk.Walker, since: Option<btar.dates.Time>, width: u64) -> Vec<Option<btar.walk.Survey>> needs { Looking } {
     let all: Vec<Option<btar.walk.Survey>> = Vec.with_capacity(level.len())
     if width < 2 || level.len() < 8 {
-        for d in level { all.push(.Some(w.survey(job, dirs[d.to_u64()].place, dirs[d.to_u64()].recursive, since))) }
+        for d in level { all.push(.Some(w.survey(job, dirs[d.to_u64()].place, dirs[d.to_u64()].named, dirs[d.to_u64()].recursive, since))) }
         return all
     }
     for _ in level { all.push(.None) }
@@ -482,7 +485,7 @@ priv fn survey(job: btar.walk.Job, dirs: Vec<Dir>, level: Vec<u32>, mut w: btar.
             if from >= level.len() { break }
             for i in from..std.num.min<u64>(from + 4, level.len()) {
                 let d = dirs[level[i].to_u64()]
-                mine.push((i, w.survey(job, d.place, d.recursive, since)))
+                mine.push((i, w.survey(job, d.place, d.named, d.recursive, since)))
             }
         }
         mine
@@ -718,11 +721,12 @@ priv fn Scan.store(mut c: Scan, mut s: Snapshot, all: Vec<u32>, mut parts: Vec<b
         if c.renames.len() > 0 && s.by_name(key(c.dirs[i].shown())) != NONE { list.push_bytes(c.renames); c.renames.clear() }
         list.push(0)
         let p = c.dirs[i].place.clone()
-        lists.push(btar.board.Listed { path: p.path.clone(), base: p.base, cut: p.cut, list })
+        lists.push(btar.board.Listed { path: p.path.clone(), base: p.base, cut: p.cut, list, top: c.dirs[i].named })
         if lists.len() == 64 { parts.push(.Task { task: .Lists { all: std.mem.take(mut lists) } }) }
         if files.len() > 0 {
             p.patterns = 0
             p.ignore = []
+            p.top = c.dirs[i].named
             contents.push(.Task { task: .Entries { place: p, entries: btar.board.Entries { text: std.mem.take(mut c.dirs[i].found.entries.text), list: files } } })
         }
     }

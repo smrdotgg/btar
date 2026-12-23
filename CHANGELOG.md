@@ -3,6 +3,15 @@
 ## Unreleased
 
 - Archives of several volumes: `-M`, `-L`, `-F`, `--volno-file` and more than one `-f`.
+- Security: members are no longer extracted through a link that was there before and leads out of the
+  directory, unless `-h` or `-P` is given. Sizes in the headers of links and directories are ignored,
+  so that nobody can hide members behind them.
+- It works with as few as 10 open files (`ulimit -n`).
+- `-h` when extracting follows links that are there. `--show-transformed` shows the names below
+  `--one-top-level`. Targets of hard links are transformed and cut as names are. Owner maps may have
+  quotes, backslashes and comments, and mistakes in them are reported.
+- `-u --wildcards` updates the members that a pattern matches.
+- Directories from the command line that are gone when btar gets to them are an error.
 - Labels that are too long for the format are refused, and unknown keywords in global extended headers
   no longer lead to a warning for each member.
 

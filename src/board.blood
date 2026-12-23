@@ -19,6 +19,8 @@ pub struct Place {
     pub ignore: Vec<btar.ignore.Found>
     /// How many of the patterns to exclude apply here.
     pub patterns: u64
+    /// Whether it's from the command line.
+    pub top: bool = false
 }
 
 @derive(Copy)
@@ -53,6 +55,8 @@ pub struct Listed {
     pub base: u64
     pub cut: u64
     pub list: Vec<u8>
+    /// Whether it's from the command line.
+    pub top: bool
 }
 
 /// Something to be said, or done, when its turn comes.
@@ -145,8 +149,9 @@ priv struct Nodes {
     /// The first node that isn't done.
     active: u32
     pending: u64
-    /// Bytes in finished pieces.
+    /// Bytes in finished pieces, where a file that waits to be read counts as `toll`.
     held: u64
+    toll: u64
     sleepers: u64
     writer_waits: bool
     closed: bool
@@ -184,8 +189,9 @@ pub enum Work {
     Load { load: btar.pack.Load }
 }
 
-pub fn Board.new(move first: Vec<Part>, budget: u64) -> Board {
-    let s = Nodes { nodes: [], free: [], first: NONE, active: NONE, pending: 0, held: 0, sleepers: 0, writer_waits: false, closed: false, spare: [], loads: [], pressed: [], due: 0 }
+/// A board for walkers who go on while less than `budget` bytes and fewer than `files` open files wait.
+pub fn Board.new(move first: Vec<Part>, budget: u64, files: u64) -> Board {
+    let s = Nodes { nodes: [], free: [], first: NONE, active: NONE, pending: 0, held: 0, toll: budget / files, sleepers: 0, writer_waits: false, closed: false, spare: [], loads: [], pressed: [], due: 0 }
     let last = NONE
     let top = NONE
     for part in move first {
@@ -243,7 +249,7 @@ pub fn Board.staff(b: Board, workers: u64) { b.workers.store(workers, .Relaxed) 
 /// Put `part` in a node that is in no list yet.
 priv fn Nodes.add(mut s: Nodes, move part: Part) -> u32 {
     let state: State = match part {
-        .Piece { piece } => { s.held += piece.data.len; .Done }
+        .Piece { piece } => { s.held += s.weight(piece); .Done }
         .Task { .. } => { s.pending += 1; .Pending }
     }
     let node = Node { state, part: .Some(part), next: NONE, before: NONE, after: NONE }
@@ -318,7 +324,7 @@ priv fn Nodes.replace(mut s: Nodes, id: u32, move parts: Vec<Part>) {
         if last == NONE {
             // The first part takes over the node itself.
             let state: State = match part {
-                .Piece { piece } => { s.held += piece.data.len; .Done }
+                .Piece { piece } => { s.held += s.weight(piece); .Done }
                 .Task { .. } => { s.pending += 1; .Pending }
             }
             s.nodes[at].state = state
@@ -416,6 +422,8 @@ pub fn Board.next(b: Board, most: u64) -> Next {
     }
 }
 
+priv fn Nodes.weight(s: Nodes, p: Piece) -> u64 { p.data.len + (if p.contents is .Some(_) { s.toll } else { 0 }) }
+
 priv fn Nodes.front(mut s: Nodes, most: u64) -> Option<Next> {
     let pieces: Vec<Piece> = []
     let bytes: u64 = 0
@@ -431,7 +439,7 @@ priv fn Nodes.front(mut s: Nodes, most: u64) -> Option<Next> {
                 s.free.push(i)
                 if part is .Some(.Piece { piece }) {
                     bytes += piece.data.len
-                    s.held -= piece.data.len
+                    s.held -= s.weight(piece)
                     let last = piece.contents is .Some(_)
                     pieces.push(piece)
                     if last { break }

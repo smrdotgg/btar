@@ -118,14 +118,16 @@ priv fn Track.header(mut t: Track, h: [u8]) {
     t.gid = number(h[116..124])
     t.total = if kind == 'M' { size + number(h[369..381]) } else if kind == 'S' { number(h[483..495]) } else { size }
     let real: Option<u64> = .None
+    if kind is '1' | '2' | '3' | '4' | '5' | '6' { size = 0 }
+    let titled = false
     let records = std.mem.take(mut t.records)
     let at: u64 = 0
     while record(records, mut at) is .Some((key, value)) {
-        if std.bytes.eq(key, b"path") || std.bytes.eq(key, b"GNU.sparse.name") { name = value } else if std.bytes.eq(key, b"size") { size = decimal(value); t.total = size } else if std.bytes.eq(key, b"GNU.sparse.realsize") || std.bytes.eq(key, b"GNU.sparse.size") { real = .Some(decimal(value)) } else if std.bytes.eq(key, b"uid") { t.uid = decimal(value) } else if std.bytes.eq(key, b"gid") { t.gid = decimal(value) } else if std.bytes.eq(key, b"uname") { t.user = value } else if std.bytes.eq(key, b"gname") { t.group = value }
+        if std.bytes.eq(key, b"GNU.sparse.name") { name = value; titled = true } else if std.bytes.eq(key, b"path") { if !titled { name = value } } else if std.bytes.eq(key, b"size") { size = decimal(value); t.total = size } else if std.bytes.eq(key, b"GNU.sparse.realsize") || std.bytes.eq(key, b"GNU.sparse.size") { real = .Some(decimal(value)) } else if std.bytes.eq(key, b"uid") { t.uid = decimal(value) } else if std.bytes.eq(key, b"gid") { t.gid = decimal(value) } else if std.bytes.eq(key, b"uname") { t.user = value } else if std.bytes.eq(key, b"gname") { t.group = value }
     }
     if real is .Some(n) { t.total = n }
     t.name = name
-    t.left = if kind is '1' | '2' | '3' | '4' | '5' | '6' | 'V' { 0 } else { size }
+    t.left = if kind == 'V' { 0 } else { size }
     if kind == 'S' && h[482] != 0 { t.next = .Map } else { t.begin() }
 }
 
@@ -654,7 +656,16 @@ priv fn Reader.fits(r: Reader, part: Option<(Vec<u8>, u64, u64)>) -> bool needs 
     let t = r.track
     let same = false
     // Names may be cut short.
-    if part is .Some(p) { same = std.bytes.eq(p.0, t.name) || p.0.len() == 100 && std.bytes.starts_with(t.name, p.0) }
+    if part is .Some(p) {
+        same = std.bytes.eq(p.0, t.name)
+        if !same && p.0.len() == 100 && std.bytes.starts_with(t.name, p.0) {
+            same = true
+            let note = std.bytes.Bytes.new()
+            btar.report.Report.push_quoted(mut note, t.name)
+            note.push_str(" is possibly continued on this volume: header contains truncated name")
+            btar.report.note(note.view_of())
+        }
+    }
     let out = std.bytes.Bytes.new()
     if !same {
         btar.report.Report.push_quoted(mut out, t.name)

@@ -41,7 +41,7 @@ SPARSE = """python3 -c "
 f = open('sp', 'wb'); f.seek(100000); f.write(b'x' * 7000); f.seek(300000); f.write(b'y' * 9000); f.truncate(400000)
 f = open('sp2', 'wb')
 for i in range(6): f.seek(i * 20000); f.write(b'z' * 700)
-f.truncate(150000)" && touch -d @1700000000 sp sp2"""
+f.truncate(150000)" && touch -t 202311142213.20 sp sp2"""
 
 SCENARIOS = {
     "plain": [f"tar -cvM -L10 {W} {T}", f"tar -tM {W}", f"tar -tvM {W}", f"tar -dvM {W}", f"tar -xvM {W} -C o", f"tar -xvM {W} -C o t/c", f"tar -xOM {W} t/c", "tar -tvf w/b", "tar -tf w/a"],
@@ -54,8 +54,8 @@ SCENARIOS = {
     "lengths": [f"tar -cM -L {n} {W} {T}" for n in ("1", "9", "10", "11", "15", "20", "21", "30", "100", "20b", "0", "10k", "1M")] + [f"tar -cM -L {n} {W} {T}" for n in ("-1", "x", "1.5", "''")],
     "small records": [l for n in ("2k", "9", "10", "11", "21", "30", "20b") for l in (f"tar -cM -b 2 -L {n} {W} {T}", f"tar -tM {W}")],
     "large records": [f"tar -cM -b 40 -L 20 {W} {T}", f"tar -tvM {W}", f"tar -tvM -b 1 {W}", f"tar -xM {W} -C o"],
-    "exact": [l for n in (9728, 9216, 8704, 8192, 10240) for l in (f"head -c {n} /dev/zero > t/e; touch -d @1700000000 t/e", f"tar -cM -L10 {W} t/e", f"tar -tvM {W}", f"tar -xM {W} -C o")],
-    "long names": [f"head -c 3000 /dev/zero > t/{LONG}; touch -d @1700000000 t/{LONG}", f"tar -cvM -L10 {W} t/{LONG} t/a t/b t/{LONG}", f"tar -tvM {W}", f"tar -xM {W} -C o", f"tar -cvM -L10 {PAX} {W} t/{LONG} t/a t/b t/{LONG}", f"tar -tvM {W}", f"tar -xM {W} -C o"],
+    "exact": [l for n in (9728, 9216, 8704, 8192, 10240) for l in (f"head -c {n} /dev/zero > t/e; touch -t 202311142213.20 t/e", f"tar -cM -L10 {W} t/e", f"tar -tvM {W}", f"tar -xM {W} -C o")],
+    "long names": [f"head -c 3000 /dev/zero > t/{LONG}; touch -t 202311142213.20 t/{LONG}", f"tar -cvM -L10 {W} t/{LONG} t/a t/b t/{LONG}", f"tar -tvM {W}", f"tar -xM {W} -C o", f"tar -cvM -L10 {PAX} {W} t/{LONG} t/a t/b t/{LONG}", f"tar -tvM {W}", f"tar -xM {W} -C o"],
     "sparse": [SPARSE] + [l for f in ("gnu", "oldgnu") for l in (f"tar -cSvM -L10 -H {f} {W} sp sp2 t/a", f"tar -tvM {W}", f"tar -xM {W} -C o")],
     "sparse pax": [SPARSE] + [l for v in ("0.0", "0.1", "1.0") for l in (f"new -cSvM -L10 {PAX} --sparse-version={v} {W} sp sp2 t/a", f"tar -tvM {W}", f"new -xM {W} -C o")],
     "types": ["ln -s a t/s; ln t/b t/h; mkfifo t/p; mkdir t/d; touch -h -d @1700000000 t/*", f"tar -cvM -L10 {W} --sort=name t", f"tar -tvM {W}", f"tar -xvM {W} -C o"],
@@ -73,7 +73,7 @@ SCENARIOS = {
     "full": [f"tar -cMf /dev/full {T}<<<n w/b\\n", f"tar -cvMf /dev/full -f w/b {T}", f"tar -cM -f w/a -f /dev/full -L10 {T}<<<n w/x\\nn w/y\\nn w/z\\n"] if sys.platform == "linux" else [],
     "number": ["echo 7 > w/v", f"tar -cM -L10 --volno-file=w/v -f w/a -f w/b -f w/c {T}", f"tar -cM -L10 --volno-file=w/v -V lab {W} {T}", f"tar -tM --volno-file=w/v {W}", f"tar -xM --volno-file=w/v {W} -C o", f"tar -dM --volno-file=w/v {W}"] + [l for v in ("x", "-3", "3 4", "", "0", "99999999999999999999", " 12x", "2147483648") for l in (f"printf -- '{v}' > w/v", f"tar -cM -L10 --volno-file=w/v {W} {T}")]
               + ["rm w/v", f"tar -cM -L10 --volno-file=w/v {W} {T}", f"tar -cM -L10 --volno-file=w/no/v {W} {T}", f"tar -cM --volno-file=w {W} {T}", "echo 5 > w/v", f"tar -cf w/p --volno-file=w/v {T}", "tar -tf w/p --volno-file=w/v", "tar -rf w/p --volno-file=w/v t/a", f"tar -cf w/p --volno-file=w/none {T}", "printf x > w/v", "tar -tf w/p --volno-file=w/v"],
-    "append": [f"tar -cM -L10 {W} t/a", f"tar -rM -L10 {W} t/b", f"tar -tvM {W}", MADE, f"tar -rvM -L10 {W} t/c t/a", f"tar -tvM {W}", f"tar -xM {W} -C o", MADE, f"tar -uvM -L10 {W} t/c", "touch -d @1800000000 t/c", f"tar -uvM -L10 {W} {T}", f"tar -tvM {W}", LABELLED, f"tar -rvM -L10 -V lab {W} t/a t/b", f"tar -tvM {W}", PAXED, f"tar -rvM -L10 {W} t/a", f"tar -tvM {W}", f"new -rM -L10 -f w/x {T}<<<n w/y\\nn w/z\\nn w/zz\\n"],
+    "append": [f"tar -cM -L10 {W} t/a", f"tar -rM -L10 {W} t/b", f"tar -tvM {W}", MADE, f"tar -rvM -L10 {W} t/c t/a", f"tar -tvM {W}", f"tar -xM {W} -C o", MADE, f"tar -uvM -L10 {W} t/c", "touch -t 202701150800.00 t/c", f"tar -uvM -L10 {W} {T}", f"tar -tvM {W}", LABELLED, f"tar -rvM -L10 -V lab {W} t/a t/b", f"tar -tvM {W}", PAXED, f"tar -rvM -L10 {W} t/a", f"tar -tvM {W}", f"new -rM -L10 -f w/x {T}<<<n w/y\\nn w/z\\nn w/zz\\n"],
     "totals": [f"tar -cM -L10 --totals {W} {T}", f"new -tM --totals {W}", f"new -cM -L10 --checkpoint=1 {W} {T}", f"new -tvMR {W}", f"new -cvMR -L10 {W} {T}"],
     "refused": [f"new --delete -M {W} t/a", f"new -AM {W} w/z"],
     "interactive": [f"tar -cwM -L10 -f w/a {T}<<<y\\ny\\nn w/b\\nn w/c\\ny\\nn w/d\\n"],
@@ -121,7 +121,7 @@ def show(d):
 class Run:
     def __init__(self, tool, lines, top):
         self.top, self.tool, self.log = top, tool, []
-        subprocess.run(["bash", "-c", "mkdir t w; for x in a:3000 b:25000 c:100; do head -c ${x#*:} /dev/zero | tr '\\0' ${x%:*} > t/${x%:*}; done; touch -d @1700000000 t/* t; chmod 644 t/*; chmod 755 t"], cwd=top, check=True)
+        subprocess.run(["bash", "-c", "mkdir t w; for x in a:3000 b:25000 c:100; do head -c ${x#*:} /dev/zero | tr '\\0' ${x%:*} > t/${x%:*}; done; touch -t 202311142213.20 t/* t; chmod 644 t/*; chmod 755 t"], cwd=top, check=True)
         for line in lines:
             self.log.append((line, self.step(line)))
 
@@ -254,7 +254,7 @@ def restore(seed):
                     else:
                         f.write(r.randbytes(r.choice([0, 1, 511, 512, 513, 1024, r.randint(0, 40000)])))
         want = tree_of(top + "/t")
-        for made in btar, gnu:
+        for made in gnu, btar:
             volumes = []
             for i in range(400):
                 volumes += ["-f", f"{'bg'[made == gnu]}{i}"]
@@ -267,9 +267,11 @@ def restore(seed):
                 os.mkdir(out)
                 b = subprocess.run([used, "-xM", *volumes, "-C", "out"], cwd=top, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
                 right[made, used] = not b.returncode and tree_of(out + "/t") == want
-                # In this format, GNU tar can't put sparse files together, or volumes with nothing but a
-                # label before the header of a member. That goes for its own archives as well.
-                if not right[made, used] and not (made == gnu and (used == gnu or not right[gnu, gnu])) and not (used == gnu and (sparse or label) and form == "pax"):
+                # GNU tar can't put some of its own archives together: sparse files whose map a volume
+                # ends with, and in the pax format any sparse file, and volumes with nothing but a label
+                # before the header of a member.
+                known = used == gnu and (sparse and not right[gnu, gnu] or (sparse or label) and form == "pax")
+                if not right[made, used] and not known and not (made == gnu and (used == gnu or not right[gnu, gnu])):
                     problems.append(f"made by {made}, restored by {used}: status {b.returncode} {b.stderr.decode()[-500:]}")
                 shutil.rmtree(out)
     finally:

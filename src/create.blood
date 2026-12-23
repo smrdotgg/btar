@@ -42,13 +42,15 @@ priv fn wide() -> u64 needs { std.tasks.Tasks } { std.num.min<u64>(std.tasks.Tas
 /// Write all that `o` asks for to `sink`, except for files that are `known` to be there.
 pub fn make(move o: btar.options.Options, move sink: btar.output.Sink, move known: Map<Vec<u8>, btar.dates.Time>) needs { Making, btar.verify.Verifying } fails { btar.report.Stop } {
     let started = std.time.wall_ns()
+    if o.incremental { btar.sys.pass(started) }
     let dumping = o.incremental && o.mode is .Create
     if dumping {
         // The snapshot tells what's new, or everything is.
         o.newer = .None
     }
     // Questions are asked one after the other.
-    let width: u64 = if o.interactive { 1 } else { wide() }
+    let files = std.os.nofile_soft_limit()
+    let width: u64 = if o.interactive { 1 } else { std.num.min<u64>(wide(), std.num.max<u64>(files / 16, 1)) }
     let lines = o.verbose > 1 || o.block_number
     let voice = btar.archive.voice(o, if sink.open { 2 } else { 1 })?
     btar.report.Report.redirect(voice)
@@ -63,6 +65,7 @@ pub fn make(move o: btar.options.Options, move sink: btar.output.Sink, move know
         plan: sink.plan(),
         settled: std.time.wall_ns() / 1_000_000_000 - 1,
         lines, known,
+        open: std.num.min<u64>(32, std.num.max<u64>((files / width).saturating_sub(6) / 4, 1)),
         options: move o,
     }
     find_bases(mut job)
@@ -93,15 +96,13 @@ pub fn make(move o: btar.options.Options, move sink: btar.output.Sink, move know
         parts.push(.Task { task: .Items { from: i, to } })
         i = to
     }
-    let b = btar.board.Board.new(parts, BUDGET)
+    let b = btar.board.Board.new(parts, BUDGET, std.num.max<u64>(files / 4, 1))
     defer b.release()
     s = fill(job, b, move s, width)?
     s.flush_text()
     if job.options.check_links { s.report_missing() }
     if s.verified(job)? { s.remove_all() }
-    // Times of files may be that much behind.
-    let start = started - 10_000_000
-    snapshot.save(btar.dates.Time { sec: start / 1_000_000_000, nsec: start % 1_000_000_000 })
+    snapshot.save(btar.dates.Time { sec: started / 1_000_000_000, nsec: started % 1_000_000_000 })
     if !early { for line in job.options.afterwards { btar.report.failure(line) } }
     if job.options.totals { btar.totals.say("written", s.sink.written(), std.time.wall_ns() - started) }
 }
@@ -407,7 +408,6 @@ priv fn Scribe.report_missing(s: Scribe) needs { btar.walk.Files } {
     }
 }
 
-/// Delete what is in the archive now.
 /// Verify the archive if that's asked for. False if files should better be kept.
 priv fn Scribe.verified(s: Scribe, job: btar.walk.Job) -> bool needs { btar.verify.Verifying } fails { btar.report.Stop } {
     if !job.options.verify || s.sink.nowhere { return true }
@@ -417,6 +417,7 @@ priv fn Scribe.verified(s: Scribe, job: btar.walk.Job) -> bool needs { btar.veri
     false
 }
 
+/// Delete what is in the archive now.
 priv fn Scribe.remove_all(s: Scribe) needs { btar.walk.Files } {
     for f in s.files {
         try { let _ = btar.sys.Sys.unlinkat(btar.sys.AT_FDCWD, btar.sys.cpath(f), 0)? } catch { e => btar.report.cannot("unlink", f, e) }
@@ -425,6 +426,8 @@ priv fn Scribe.remove_all(s: Scribe) needs { btar.walk.Files } {
     while i > 0 {
         i -= 1
         let d = s.directories[i].view_of()
+        // The system won't have a dot there.
+        while d.len() > 2 && d[d.len() - 1] == '.' && d[d.len() - 2] == '/' { d = d[0..btar.names.trimmed(d[0..d.len() - 1])] }
         try { let _ = btar.sys.Sys.unlinkat(btar.sys.AT_FDCWD, btar.sys.cpath(d), std.os.AT_REMOVEDIR)? } catch { e => btar.report.cannot("rmdir", d, e) }
     }
 }

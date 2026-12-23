@@ -125,6 +125,41 @@ priv fn once(mut items: Vec<btar.options.Item>) {
     items = kept
 }
 
+/// Have names with wildcards stand for the members they match, as long as there are such files. That's
+/// only so when the archive is updated.
+priv fn expand(mut o: btar.options.Options, known: Map<Vec<u8>, btar.dates.Time>) needs { btar.sys.Sys, btar.report.Report } {
+    let base: Vec<u8> = []
+    let items: Vec<btar.options.Item> = []
+    for item in move std.mem.take(mut o.items) {
+        if item is .Name { text, flags, patterns } && flags.wildcards && btar.glob.has_wildcards(text) {
+            let found = false
+            let last: Vec<u8> = []
+            let names = if o.mode is .Update { known.keys_view() } else { [] }
+            for name in names {
+                if name.len() == 0 || !btar.glob.answers(text, flags, name) { continue }
+                found = true
+                // It comes with the directory it's in.
+                if last.len() > 0 && std.bytes.starts_with(name, last) { continue }
+                let path = if name[0] == '/' { [] } else { base.clone() }
+                path.push_bytes(name)
+                let st = std.sys.zero_stat()
+                if (btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, btar.sys.cpath(path), mut st, std.os.AT_SYMLINK_NOFOLLOW) ?? -1) != 0 { continue }
+                last = if flags.recursive && std.sys.stat_mode(st) & 0o170000 == 0o040000 { let d = name.clone(); d.push('/'); d } else { [] }
+                items.push(.Name { text: name.clone(), flags: btar.glob.Flags { wildcards: false, ..flags }, patterns })
+            }
+            if !found { btar.report.failure(btar.report.about(text, ": Not found in archive").view_of()) }
+            continue
+        }
+        if item is .Directory { path } {
+            if path.len() > 0 && path[0] == '/' { base.clear() }
+            base.push_bytes(path)
+            if path.len() > 0 && path[path.len() - 1] != '/' { base.push('/') }
+        }
+        items.push(move item)
+    }
+    o.items = items
+}
+
 /// Add files to the end of an archive. When it's updated, only those that it has no copy of that's
 /// as new.
 pub fn append(move o: btar.options.Options) needs { Changing } fails { btar.report.Stop } {
@@ -137,6 +172,7 @@ pub fn append(move o: btar.options.Options) needs { Changing } fails { btar.repo
     let end = find_end(mut r, mut known, o.mode is .Update)?
     // An archive stays what it is.
     if !(r.last is .Default) { o.format = r.last }
+    expand(mut o, known)
     if o.mode is .Update { once(mut o.items) }
     let fd = r.source.fd
     if r.source.volumes.try_remove(0) is .Some(v) {
@@ -253,6 +289,7 @@ pub fn concatenate(move o: btar.options.Options) needs { Changing } fails { btar
     o.ignore_zeros = all
     let none: Map<Vec<u8>, btar.dates.Time> = Map.new()
     let end = find_end(mut r, mut none, false)?
+    expand(mut o, none)
     let t = Target { fd: r.source.fd, name, record: o.blocking * BLOCK, at: end, from: end, tally: r.source.tally }
     let own = std.sys.zero_stat()
     let _ = std.os.Libc.fstat(t.fd, mut own) ?? 0

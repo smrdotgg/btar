@@ -46,8 +46,9 @@ That takes effect where `~/.local/bin` comes before `/usr/bin` in your `PATH`. T
 - gzip and Zstandard are built in, for both directions. For other formats btar runs the program that
   GNU tar would. Compressed archives have other bytes than those from `gzip` and `zstd`, and
   slightly other sizes.
-- Names with `..`, links that lead out of the directory, and archives that are damaged are handled
-  with the same care as there.
+- Names with `..`, links that lead out of the directory, and damaged archives are handled with the same
+  care as there. Nothing is extracted through a link that was there before and leads out of the
+  directory (CVE-2025-45582), which many GNU tars in use still do. `-h` or `-P` allow it.
 
 Not there yet, and refused with a message: archives on other machines (`host:file`). On macOS btar
 doesn't keep extended attributes and access control lists, and says so if you ask for them.
@@ -63,6 +64,7 @@ Some things are better on purpose:
 - Incremental archives (`-g`) restore the tree also after directories were moved into each other or
   swapped, with btar as well as with GNU tar. Those that GNU tar makes then often don't. Files that
   were left out of one archive, by `--exclude` for example, are in the next that wants them.
+- `-u --wildcards` updates the members that a pattern matches, each of them once.
 
 ## Benchmarks
 
@@ -172,7 +174,8 @@ access and every sum is checked, unless the compiler can prove that it won't fai
 ## Tests
 
 `tests/` has thousands of command lines, trees and archives, many of them odd or damaged. Each goes to
-GNU tar and to btar, and what they print, return, write and extract has to be the same.
+GNU tar and to btar, and what they print, return, write and extract has to be the same. Where versions of
+GNU tar differ, or btar does better, `tests/scenes.py` has what btar has to do.
 [CI](https://github.com/smrdotgg/btar/actions/workflows/ci.yml) runs them on Linux x86-64, Linux ARM64 and
 macOS. `blood test` runs the unit tests.
 

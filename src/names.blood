@@ -124,3 +124,16 @@ test "unsafe prefixes" {
     assert trimmed(b"a//") == 1
     assert trimmed(b"//") == 1
 }
+
+/// `name` in directory `top`, unless it's there already.
+pub fn below(top: Vec<u8>, name: Vec<u8>) -> Vec<u8> {
+    let n = trimmed(top)
+    if name.len() >= n && std.bytes.starts_with(name, top[0..n]) && (name.len() == n || name[n] == '/') { return name.clone() }
+    let out = top[0..n].to_vec()
+    out.push('/')
+    out.push_bytes(name)
+    out
+}
+
+/// The same if there is a `top`.
+pub fn placed(top: Option<Vec<u8>>, name: Vec<u8>) -> Vec<u8> { if top is .Some(t) { below(t, name) } else { name.clone() } }

@@ -235,9 +235,12 @@ pub fn prepare(r: Rules, path: [u8], base: u64, w: Wanted) -> bool needs { Placi
     true
 }
 
+/// What to open things with, so that links only lead somewhere if that's wanted.
+priv fn Rules.closely(r: Rules) -> i32 { if r.follow { 0 } else { std.os.o_nofollow() } }
+
 /// Create a file to write to.
 pub fn create(r: Rules, path: [u8], base: u64, w: Wanted) -> Option<i32> needs { Placing } {
-    let how = if r.existing is .Overwrite && !w.first { std.os.O_TRUNC | std.os.o_nofollow() | std.os.O_NONBLOCK } else { std.os.O_EXCL }
+    let how = if r.existing is .Overwrite && !w.first { std.os.O_TRUNC | r.closely() | std.os.O_NONBLOCK } else { std.os.O_EXCL }
     let mode = r.mode(w.mode) & 0o777
     // Until it has the right owner, nobody else has any business with it.
     if r.same_owner && (w.uid != r.uid || w.gid != r.gid) { mode &= 0o700 }
@@ -451,9 +454,10 @@ pub fn directory(r: Rules, path: [u8], base: u64, w: Wanted) -> Made needs { Pla
                 btar.report.failure(btar.report.about(shown_trimmed(path, base), ": Unexpected inconsistency when making directory").view_of())
                 return .Nothing
             }
-            if kind == 0o120000 && r.keep_directory_symlink {
+            let leads = r.follow && !r.recursive_unlink && !(r.existing is .KeepNewer | .UnlinkFirst)
+            if kind == 0o120000 && (r.keep_directory_symlink || leads) {
                 let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, path, mut st, 0) ?? 0
-                if std.sys.stat_mode(st) & 0o170000 == 0o040000 { return .Nothing }
+                if std.sys.stat_mode(st) & 0o170000 == 0o040000 { return if r.keep_directory_symlink || r.existing is .NoOverwriteDir { .Nothing } else { .Old } }
             }
         }
         match recover(r, trimmed_path(path), base, mut failed, mut tries) {
@@ -482,7 +486,7 @@ pub fn settle_directory(r: Rules, path: [u8], base: u64, w: Wanted, made: Made, 
         return
     }
     // By its name, this could end up at a link that took its place.
-    let fd = try { btar.sys.Sys.openat(btar.sys.AT_FDCWD, trimmed_path(path), std.os.O_RDONLY | std.os.o_directory() | std.os.o_nofollow() | std.os.O_CLOEXEC, 0)? } catch {
+    let fd = try { btar.sys.Sys.openat(btar.sys.AT_FDCWD, trimmed_path(path), std.os.O_RDONLY | std.os.o_directory() | r.closely() | std.os.O_CLOEXEC, 0)? } catch {
         e => { if e.code == std.os.ENOTDIR || e.code == std.os.ELOOP { return }; -1 }
     }
     if fd < 0 {

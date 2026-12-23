@@ -24,6 +24,8 @@ runs:
           python3 tests/$t.py "$BTAR" "$gnu" > $t.out 2>&1 || failed=1
           echo "$t: $(tail -1 $t.out)"
         done
+        python3 tests/scenes.py "$BTAR" > scenes.out 2>&1 || failed=1
+        echo "scenes: $(tail -1 scenes.out)"
         if [ "$RUNNER_OS" = Linux ]; then
           python3 tests/attributes.py "$BTAR" "$gnu" > attributes.out 2>&1 || failed=1
           # What only root may set.

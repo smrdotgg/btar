@@ -21,6 +21,8 @@ pub struct Member {
     pub stored: u64 = 0
     /// For a sparse file, where its data goes.
     pub sparse: bool = false
+    /// Whether its name came with what's said about its holes.
+    pub titled: bool = false
     pub runs: Vec<btar.board.Run> = []
     /// Records of its extended header that say more than all this.
     pub records: Vec<(Vec<u8>, Vec<u8>)> = []
@@ -310,7 +312,8 @@ priv fn Reader.find(mut r: Reader, mut m: Member) -> Step needs { Reading } fail
             }
             _ => {}
         }
-        r.decode(h, size, mut m, long_name, long_link)
+        // Some old programs gave sizes to what has no contents.
+        r.decode(h, if kind is '1' | '2' | '3' | '4' | '5' | '6' { 0 } else { size }, mut m, long_name, long_link)
         r.apply(mut m, extended)
         if m.meta.kind is '0' | '7' && m.name.len() > 0 && m.name[m.name.len() - 1] == '/' { m.meta.kind = '5' }
         r.sparse_map(h, mut m)?
@@ -388,6 +391,7 @@ priv fn Reader.decode(mut r: Reader, h: [u8], size: i64, mut m: Member, long_nam
         meta.minor = (r.field(h[337..345], "minor_t", -0x8000_0000, 0x7fff_ffff) & 0xffff_ffff).to_u64()
     }
     m.stored = meta.size
+    m.titled = false
     m.meta = meta
 }
 
@@ -441,7 +445,9 @@ priv fn Reader.apply(mut r: Reader, mut m: Member, extended: Vec<(Vec<u8>, Vec<u
 priv fn set(mut m: Member, key: Vec<u8>, value: Vec<u8>, warnings: u64, numeric: bool, mut maps: Vec<u64>) needs { btar.report.Report, btar.sys.Sys } {
     let k = std.text.from_utf8_lossy(key)
     match k {
-        "path" | "GNU.sparse.name" => m.name = until_nul(value),
+        // The other name of a sparse file is for programs that don't know better.
+        "path" => if !m.titled { m.name = until_nul(value) },
+        "GNU.sparse.name" => { m.name = until_nul(value); m.titled = true }
         "linkpath" => m.link = until_nul(value),
         "uname" => {
             let name = until_nul(value)

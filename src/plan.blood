@@ -5,7 +5,13 @@ namespace btar.plan
 pub bundle Planning = { btar.sys.Sys, std.os.Libc, btar.report.Report, btar.mill.Help, btar.transform.Regex }
 
 @derive(Copy, Eq)
-priv enum Is { Directory, File, Held }
+priv enum Is {
+    Directory
+    File
+    Held
+    /// A link that was there before and leads out of where members belong.
+    Outside
+}
 
 /// What became of a name in this run.
 @derive(Copy)
@@ -79,6 +85,7 @@ priv enum Lead {
     Fine
     After { job: u64 }
     Refused
+    Outside
     /// It has to be made, but that could change what jobs find that aren't done yet.
     Wait
 }
@@ -328,7 +335,7 @@ priv fn Planner.choose(mut p: Planner) -> bool needs { Planning } fails { btar.r
         let out = std.bytes.Bytes.new()
         if p.o.verify { out.push_str("Verify ") }
         p.lister.push(mut out, btar.listing.Line {
-            meta: p.m.meta, user: p.m.user.clone(), group: p.m.group.clone(), name: if p.o.show_transformed { p.name.clone() } else { p.m.name.clone() },
+            meta: p.m.meta, user: p.m.user.clone(), group: p.m.group.clone(), name: if p.o.show_transformed { if kind == 'V' { p.name.clone() } else { btar.names.placed(p.o.top_level, p.name) } } else { p.m.name.clone() },
             link: p.link.clone(), block: p.m.header_at / BLOCK + (if p.o.verify { 0 } else { 1 }), offset: p.m.offset, mark: btar.attributes.mark(p.o, p.m.records),
         })
         if p.o.verbose > 2 { btar.attributes.describe(p.o, p.m.records, mut out) }
@@ -347,9 +354,9 @@ priv fn Planner.choose(mut p: Planner) -> bool needs { Planning } fails { btar.r
     if p.o.top_level is .Some(top) {
         let compare = p.o.mode is .Compare
         let before = p.name.len()
-        p.name = if compare { within(top, p.name) } else { below(top, p.name) }
+        p.name = if compare { within(top, p.name) } else { btar.names.below(top, p.name) }
         p.added = p.name.len().saturating_sub(before)
-        if kind == '1' { p.link = if compare { within(top, p.link) } else { below(top, p.link) } }
+        if kind == '1' { p.link = if compare { within(top, p.link) } else { btar.names.below(top, p.link) } }
     }
     true
 }
@@ -360,15 +367,6 @@ priv fn after_slashes(name: Vec<u8>) -> Vec<u8> {
     name[i..name.len()].to_vec()
 }
 
-/// `name` in directory `top`, unless it's there already.
-priv fn below(top: Vec<u8>, name: Vec<u8>) -> Vec<u8> {
-    let n = btar.names.trimmed(top)
-    if name.len() >= n && std.bytes.starts_with(name, top[0..n]) && (name.len() == n || name[n] == '/') { return name.clone() }
-    let out = top[0..n].to_vec()
-    out.push('/')
-    out.push_bytes(name)
-    out
-}
 
 /// What `name` is called in directory `top`, where all is that isn't said to be there.
 priv fn within(top: Vec<u8>, name: Vec<u8>) -> Vec<u8> {
@@ -447,7 +445,7 @@ priv fn Planner.deal(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
     path.push_bytes(p.name)
     if kind == '5' || kind == 'D' { path.truncate(btar.names.trimmed(path)) }
     // What's to be made anew isn't looked into.
-    if p.o.incremental && p.m.is_listed() && !(p.rules.existing is .UnlinkFirst) {
+    if p.o.incremental && p.m.is_listed() && !(p.rules.existing is .UnlinkFirst) && !(p.lead_to(path, key_of(path, p.folds).parent, false) is .Outside) {
         if !p.quiet() { return false }
         let list = p.reader.list_of(p.m)?
         p.turn()
@@ -477,7 +475,7 @@ priv fn Planner.deal(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
     } }
     let wanted = p.wanted()
     if kind == '1' { return p.hard_link(path, base, k.own, lead, before, wanted) }
-    if lead is .Refused { p.refuse(path, base.to_u64(), std.os.ENOTDIR); return true }
+    if refusal(lead) is .Some(code) { p.refuse(path, base.to_u64(), code); return true }
     if kind == '2' && p.leads_out() { return p.hold(path, base, k.own, lead, before, btar.sys.cpath(p.link), false, wanted) }
     p.follow(k.own, path, lead, before)
     let t = btar.crew.Task { what: .File, kind, base, wanted }
@@ -505,7 +503,7 @@ priv fn Planner.deal(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
 /// were moved or are gone.
 priv fn Planner.catch_up(mut p: Planner, path: Vec<u8>, base: u64, move list: Vec<u8>) needs { Planning } {
     let whole = btar.sys.cpath(path)
-    let fd = btar.sys.Sys.openat(btar.sys.AT_FDCWD, whole, std.os.O_RDONLY | std.os.o_directory() | std.os.O_NONBLOCK | std.os.O_CLOEXEC | (if p.o.keep_directory_symlink { 0 } else { std.os.o_nofollow() }), 0) ?? -1
+    let fd = btar.sys.Sys.openat(btar.sys.AT_FDCWD, whole, std.os.O_RDONLY | std.os.o_directory() | std.os.O_NONBLOCK | std.os.O_CLOEXEC | (if p.o.keep_directory_symlink || p.o.dereference { 0 } else { std.os.o_nofollow() }), 0) ?? -1
     // After something went wrong, what's here may still be needed.
     if !p.move_all(list, fd >= 0) || fd < 0 { if fd >= 0 { btar.sys.close(fd) }; return }
     let chunk = std.bytes.Bytes.new()
@@ -525,7 +523,7 @@ priv fn Planner.catch_up(mut p: Planner, path: Vec<u8>, base: u64, move list: Ve
         let file = btar.sys.cpath(one)
         if letter == 'Y' || letter == 'D' {
             let directory = e.kind == 4
-            if e.kind == 0 || e.kind == 10 && letter == 'D' && p.o.keep_directory_symlink {
+            if e.kind == 0 || e.kind == 10 && letter == 'D' && (p.o.keep_directory_symlink || p.o.dereference) {
                 let s = std.sys.zero_stat()
                 let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, file, mut s, if e.kind == 10 { 0 } else { std.os.AT_SYMLINK_NOFOLLOW }) ?? 0
                 directory = std.sys.stat_mode(s) & 0o170000 == 0o040000
@@ -577,8 +575,9 @@ priv fn Planner.move_all(mut p: Planner, list: Vec<u8>, needed: bool) -> bool ne
                 let .Some(new) = if to.len() == 0 { Option<Vec<u8>>.Some(spare.clone()) } else { p.place_of(to) } else { continue }
                 let base = p.picker.bases[p.at.to_u64()].len()
                 // Links that aren't made yet lead nowhere.
-                if p.lead_to(old, key_of(old, p.folds).parent, false) is .Refused || p.lead_to(new, key_of(new, p.folds).parent, false) is .Refused {
-                    btar.report.cannot("rename", old[base..old.len()], std.os.Errno { code: std.os.ENOTDIR })
+                let code = refusal(p.lead_to(old, key_of(old, p.folds).parent, false)) ?? refusal(p.lead_to(new, key_of(new, p.folds).parent, false)) ?? 0
+                if code != 0 {
+                    btar.report.cannot("rename", old[base..old.len()], std.os.Errno { code })
                     return false
                 }
                 match btar.place.rename(p.rules, btar.sys.cpath(old), base, btar.sys.cpath(new), base, needed) {
@@ -601,7 +600,7 @@ priv fn Planner.place_of(mut p: Planner, name: Vec<u8>) -> Option<Vec<u8>> needs
     p.namer.member(name, mut out)
     if p.o.strip > 0 { out = after_slashes(out) }
     if out.len() == 0 { return .None }
-    if p.o.top_level is .Some(top) { out = below(top, out) }
+    if p.o.top_level is .Some(top) { out = btar.names.below(top, out) }
     let path = p.picker.bases[p.at.to_u64()].clone()
     path.push_bytes(out)
     path.truncate(btar.names.trimmed(path))
@@ -767,7 +766,7 @@ priv fn Planner.follow(mut p: Planner, own: u64, path: Vec<u8>, lead: Lead, befo
     let .Some(b) = before else { return }
     p.led = 0
     match b.is {
-        .File => p.need(b.job),
+        .File | .Outside => p.need(b.job),
         .Directory => p.doubt = .Some(Doubt { own, path: path.clone(), old: b }),
         .Held => p.held[b.index.to_u64()].void = true,
     }
@@ -794,6 +793,7 @@ priv fn Planner.hard_link(mut p: Planner, path: Vec<u8>, base: u32, own: u64, le
     let known: Option<Seen> = if p.seen.index_of_opt(l.own) is .Some(i) { .Some(p.seen.values_view()[i]) } else { .None }
     let held = known is .Some(s) && s.is is .Held
     target.push(0)
+    if lead is .Outside || to is .Outside { btar.place.cannot_link("hard link", p.name, p.link, std.os.Errno { code: std.os.EXDEV }); return true }
     if lead is .Refused || to is .Refused {
         if !p.idle() { return false }
         if held { p.refuse_file(path, base.to_u64()); return true }
@@ -842,7 +842,7 @@ priv fn Planner.hold(mut p: Planner, path: Vec<u8>, base: u32, own: u64, lead: L
     }
     p.led = 0
     if before is .Some(b) { match b.is {
-        .File => {}
+        .File | .Outside => {}
         .Directory => if b.index != NONE { p.directories[b.index.to_u64()].void = true },
         .Held => p.held[b.index.to_u64()].void = true,
     } }
@@ -874,6 +874,9 @@ priv fn Planner.refuse_file(mut p: Planner, path: Vec<u8>, base: u64) needs { Pl
 priv fn Planner.lead_to(mut p: Planner, path: Vec<u8>, parent: u64, make: bool) -> Lead needs { Planning } {
     if parent == p.led { return p.lead }
     let lead: Lead = .Fine
+    let sure = true
+    // The user may have gone through any link to get there.
+    let own = p.top().len()
     if p.seen.index_of_opt(parent) is .Some(i) { lead = leading(p.seen.values_view()[i]) } else {
         let end: u64 = 0
         while lead is .Fine {
@@ -882,22 +885,61 @@ priv fn Planner.lead_to(mut p: Planner, path: Vec<u8>, parent: u64, make: bool) 
             if end >= btar.names.trimmed(path) { break }
             let k = key_of(path[0..end], p.folds)
             if k.own == TOP { continue }
-            if p.seen.index_of_opt(k.own) is .Some(i) { lead = leading(p.seen.values_view()[i]); continue }
-            // One that this run didn't make is as good as any.
-            if !make { return .Fine }
+            if p.seen.index_of_opt(k.own) is .Some(i) {
+                lead = leading(p.seen.values_view()[i])
+                if lead is .Outside && end < own { lead = .Fine }
+                continue
+            }
+            // Those that this run didn't make are as good as any, but for links that lead elsewhere.
+            if !make {
+                sure = false
+                if end >= own && p.strays(path[0..end]) { lead = .Outside }
+                continue
+            }
             if p.alias && !p.idle() { return .Wait }
             p.look_at(btar.sys.cpath(path[0..end]))
-            let _ = p.seen.put(k.own, Seen { is: .Directory })
+            let is: Is = if end >= own && p.strays(path[0..end]) { .Outside } else { .Directory }
+            let _ = p.seen.put(k.own, Seen { is })
+            lead = leading(Seen { is })
         }
     }
     // This way, a file can have more names than one.
     if lead is .After { .. } { p.alias = true }
+    if !sure { return lead }
     p.led = parent
     p.lead = lead
     lead
 }
 
-priv fn leading(s: Seen) -> Lead { match s.is { .Directory => .Fine, .File => .After { job: s.job }, .Held => .Refused } }
+priv fn leading(s: Seen) -> Lead { match s.is { .Directory => .Fine, .File => .After { job: s.job }, .Held => .Refused, .Outside => .Outside } }
+
+/// Why nothing can be made there.
+priv fn refusal(lead: Lead) -> Option<i32> { match lead { .Refused => .Some(std.os.ENOTDIR), .Outside => .Some(std.os.EXDEV), _ => .None } }
+
+/// The directory that all members at hand belong in.
+priv fn Planner.top(p: Planner) -> Vec<u8> {
+    let out = p.picker.bases[p.at.to_u64()].clone()
+    if p.o.top_level is .Some(top) { out.push_bytes(top[0..btar.names.trimmed(top)]); out.push('/') }
+    out
+}
+
+/// Whether there's a link at `path` that leads out of there.
+priv fn Planner.strays(p: Planner, path: [u8]) -> bool needs { btar.sys.Sys } {
+    if p.o.absolute_names || p.o.dereference { return false }
+    let st = std.sys.zero_stat()
+    let name = btar.sys.cpath(path)
+    if (btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, name, mut st, std.os.AT_SYMLINK_NOFOLLOW) ?? -1) != 0 || std.sys.stat_mode(st) & 0o170000 != 0o120000 { return false }
+    let .Some(to) = btar.sys.real(name) else {
+        // What isn't there isn't elsewhere.
+        return (btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, name, mut st, 0) ?? -1) == 0
+    }
+    let top = p.top()
+    if top.len() == 0 { top.push('.') }
+    let .Some(from) = btar.sys.real(btar.sys.cpath(top)) else { return true }
+    if from[from.len() - 1] != '/' { from.push('/') }
+    to.push('/')
+    !std.bytes.starts_with(to, from)
+}
 
 /// Make a directory that has no member of its own, unless it's there.
 priv fn Planner.look_at(mut p: Planner, path: Vec<u8>) needs { Planning } {
@@ -915,7 +957,7 @@ priv fn Planner.look_at(mut p: Planner, path: Vec<u8>) needs { Planning } {
 
 /// Make the directory at hand.
 priv fn Planner.directory(mut p: Planner, path: Vec<u8>, base: u32, own: u64, lead: Lead, before: Option<Seen>) needs { Planning } {
-    if lead is .Refused { p.refuse(path, base.to_u64(), std.os.ENOTDIR); return }
+    if refusal(lead) is .Some(code) { p.refuse(path, base.to_u64(), code); return }
     let earlier = NONE
     if before is .Some(b) {
         if b.is is .Directory { earlier = b.index } else if b.is is .Held { p.held[b.index.to_u64()].void = true }
@@ -923,9 +965,11 @@ priv fn Planner.directory(mut p: Planner, path: Vec<u8>, base: u32, own: u64, le
     let wanted = p.wanted()
     let made: btar.place.Made = if btar.place.prepare(p.rules, path, base.to_u64(), wanted) { btar.place.directory(p.rules, path, base.to_u64(), wanted) } else { .Nothing }
     let index = NONE
+    let is: Is = .Directory
     if made is .Nothing {
         index = earlier
         // It could be a link to one.
+        if p.strays(path[0..path.len() - 1]) { is = .Outside }
         let st = std.sys.zero_stat()
         let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, path, mut st, std.os.AT_SYMLINK_NOFOLLOW) ?? 0
         if std.sys.stat_mode(st) & 0o170000 == 0o120000 { p.alias = true }
@@ -939,7 +983,7 @@ priv fn Planner.directory(mut p: Planner, path: Vec<u8>, base: u32, own: u64, le
         p.directories.push(Late { path: add(mut p.text, path), base, depth: depth_of(path), wanted, more: take_in(mut p.attributes, std.mem.take(mut p.more)), made })
     }
     p.led = 0
-    let _ = p.seen.put(own, Seen { is: .Directory, index })
+    let _ = p.seen.put(own, Seen { is, index })
 }
 
 /// What the member at hand says about its file, for this system.

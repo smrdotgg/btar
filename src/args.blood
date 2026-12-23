@@ -585,25 +585,56 @@ priv fn read_map(path: Vec<u8>, group: bool, mut into: Vec<btar.options.Mapping>
     let n: u64 = 0
     for line in lines(data, 10) {
         n += 1
-        let words: Vec<Vec<u8>> = []
-        let word: Vec<u8> = []
-        for c in line {
-            if c == '#' { break }
-            if c == ' ' || c == 9 { if word.len() > 0 { words.push(std.mem.take(mut word)) }; continue }
-            word.push(c)
-        }
-        if word.len() > 0 { words.push(move word) }
+        let .Some(words) = map_words(line) else { fail btar.report.fatal("${text(path)}:$n: cannot split line: missing closing quote") }
         if words.len() == 0 { continue }
         let from = words[0].clone()
         let from_id: Option<u64> = if from.len() > 1 && from[0] == '+' { number(from[1..from.len()]) } else if btar.sys.id_of(from, group) is .Some(id) { .Some(id.to_u64()) } else { number(from) }
-        if from_id.is_none() || words.len() != 2 {
-            let what = if words.len() != 2 { "expected two fields" } else { "can't obtain ${if group { "GID" } else { "UID" }} of ${text(from)}" }
-            btar.report.failure("${text(path)}:$n: $what")
+        let kind = if group { "GID" } else { "UID" }
+        let what: Option<str> = if words.len() != 2 { .Some("malformed line") } else if from_id.is_none() { .Some("can't obtain $kind of ${text(from)}") } else { .None }
+        let to = btar.options.Owner {}
+        if what is .None {
+            let v = words[1].view_of()
+            let colon = std.bytes.find_byte(v, 0, v.len(), ':')
+            if colon < v.len() {
+                to = btar.options.Owner { name: .Some(v[0..colon].to_vec()), id: number(v[colon + 1..v.len()]) }
+                if to.id is .Some(id) { if colon == 0 { to.name = .Some(name_for(id, group)) } } else { what = .Some("invalid $kind: ${text(v[colon + 1..v.len()])}") }
+            } else if btar.sys.id_of(v, group) is .Some(id) { to = btar.options.Owner { name: .Some(v.to_vec()), id: .Some(id.to_u64()) } } else {
+                let digits = if v.len() > 0 && v[0] == '+' { v[1..v.len()] } else { v }
+                to.id = number(digits)
+                if to.id is .Some(id) { to.name = .Some(name_for(id, group)) } else { what = .Some("can't obtain $kind of ${text(v)}") }
+            }
+        }
+        if what is .Some(w) {
+            btar.report.failure("${text(path)}:$n: $w")
             fail btar.report.fatal(b"errors reading map file")
         }
-        let to = owner(words[1], group)?
         into.push(btar.options.Mapping { from, from_id, to })
     }
+}
+
+/// The words of a line, up to a comment. Quotes and backslashes keep blanks in them. Nothing if a quote
+/// isn't closed.
+priv fn map_words(line: Vec<u8>) -> Option<Vec<Vec<u8>>> {
+    let words: Vec<Vec<u8>> = []
+    let word: Vec<u8> = []
+    let some = false
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line[i]
+        i += 1
+        if quote == 0 {
+            if c == '#' { break }
+            if c == ' ' || c == 9 { if some { words.push(std.mem.take(mut word)) }; some = false; continue }
+            some = true
+            if c == '"' || c == '\'' { quote = c; continue }
+            if c == '\\' && i < line.len() { word.push(line[i]); i += 1; continue }
+        } else if c == quote { quote = 0; continue } else if quote == '"' && c == '\\' && i < line.len() && (line[i] == '"' || line[i] == '\\') { word.push(line[i]); i += 1; continue }
+        word.push(c)
+    }
+    if quote != 0 { return .None }
+    if some { words.push(word) }
+    .Some(words)
 }
 
 /// All of a list of names, or of standard input for `-`.
