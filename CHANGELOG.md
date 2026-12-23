@@ -24,7 +24,8 @@
 - `-P` with `--one-top-level` is refused, as GNU tar does.
 - Any number of names to leave out (`--exclude`, `-X`) takes hardly longer than one. Before, each file was
   compared with each name.
-- Listing a small archive takes less time than before.
+- Large archives are listed 1.5 to 3 times as fast, as several threads look for the headers. The same goes for
+  extracting a few members, and for finding the end to add more. Small ones take less time than before, too.
 - Many small differences from GNU tar are gone, which random options and archives brought to light:
   - `--exclude-tag`, `--exclude-caches`, `--exclude-ignore`, `--exclude-vcs-ignores` and their variants are for
     the names that come after them. In incremental archives, all that says what to leave out is for all names.

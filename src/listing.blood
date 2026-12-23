@@ -36,10 +36,11 @@ pub fn Lister.of(o: btar.options.Options, long: bool) -> Lister {
 /// How many spaces come before the words of a line that has only a mode and a name.
 pub fn Lister.indent(s: Lister) -> u64 { s.width + std.num.max<u64>(s.time_width, 16) - 17 }
 
-priv fn push_name(mut out: std.bytes.Bytes, m: Line) needs { btar.report.Report } {
-    let end = m.name.len()
-    if !m.outside || m.meta.kind != '5' && m.meta.kind != 'D' || end == 0 { btar.report.Report.push_name(mut out, m.name); return }
-    btar.report.Report.push_name(mut out, m.name[0..end - 1])
+/// Append `name` as in a `Line`.
+pub fn push_name(mut out: std.bytes.Bytes, name: [u8], kind: u8, outside: bool) needs { btar.report.Report } {
+    let end = name.len()
+    if !outside || kind != '5' && kind != 'D' || end == 0 { btar.report.Report.push_name(mut out, name); return }
+    btar.report.Report.push_name(mut out, name[0..end - 1])
     out.push_byte('/')
 }
 
@@ -47,7 +48,7 @@ priv fn push_name(mut out: std.bytes.Bytes, m: Line) needs { btar.report.Report 
 pub fn Lister.push(mut s: Lister, mut out: std.bytes.Bytes, m: Line) needs { btar.report.Report, btar.sys.Sys } {
     if s.blocks { out.push_str("block ${m.block}: ") }
     if !s.long {
-        push_name(mut out, m)
+        push_name(mut out, m.name, m.meta.kind, m.outside)
         out.push_byte('\n')
         return
     }
@@ -73,7 +74,7 @@ pub fn Lister.push(mut s: Lister, mut out: std.bytes.Bytes, m: Line) needs { bta
     s.time_width = std.num.max<u64>(s.time_width, out.len() - at)
     for _ in out.len() - at..s.time_width { out.push_byte(' ') }
     out.push_byte(' ')
-    push_name(mut out, m)
+    push_name(mut out, m.name, m.meta.kind, m.outside)
     match m.meta.kind {
         '1' => { out.push_str(" link to "); btar.report.Report.push_name(mut out, m.link) }
         '2' => { out.push_str(" -> "); btar.report.Report.push_name(mut out, m.link) }

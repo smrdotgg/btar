@@ -39,6 +39,8 @@ pub shareable service Help {
     /// More of the archive from the pump, in exchange for what isn't used anymore. Nothing comes
     /// after the one that is empty or says `stop`.
     fn load(move spare: Vec<Vec<u8>>) -> Option<Load>;
+    /// The headers in stretch `k` of the archive, if there are scouts, in exchange for something `old`.
+    fn find(k: u64, move old: btar.scouts.Finds) -> Option<btar.scouts.Finds>;
 }
 
 /// Whoever reads the archive is on their own.
@@ -48,6 +50,7 @@ pub layer Help.Nobody: Help {
     fn take() -> Option<Work> { .None }
     fn over() -> bool { false }
     fn load(move spare: Vec<Vec<u8>>) -> Option<Load> { .None }
+    fn find(k: u64, move old: btar.scouts.Finds) -> Option<btar.scouts.Finds> { .None }
 }
 
 /// For the pump: `n` helpers, who get their work and leave it when it's done as in `serve`.
@@ -57,6 +60,7 @@ pub layer Help.Mill(n: u64, move pipe: Shared<std.sync.Mutex<Pipe>>, move todo: 
     fn take() -> Option<Work> { next(done, ready) }
     fn over() -> bool { pipe.with_mutex { mut p => p.closed } }
     fn load(move spare: Vec<Vec<u8>>) -> Option<Load> { .None }
+    fn find(k: u64, move old: btar.scouts.Finds) -> Option<btar.scouts.Finds> { .None }
 }
 
 /// For whoever reads the archive, while the pump is at work.
@@ -75,6 +79,18 @@ pub layer Help.Pump(move pipe: Shared<std.sync.Mutex<Pipe>>, move room: Shared<s
         room.with { c => c.release(1) }
         load
     }
+    fn find(k: u64, move old: btar.scouts.Finds) -> Option<btar.scouts.Finds> { .None }
+}
+
+/// For whoever reads the archive with scouts ahead.
+pub layer Help.Scouts(move camp: btar.scouts.Camp): Help {
+    defer btar.scouts.Camp.release(move camp)
+    fn helpers() -> u64 { 0 }
+    fn give(move w: Work) {}
+    fn take() -> Option<Work> { .None }
+    fn over() -> bool { false }
+    fn load(move spare: Vec<Vec<u8>>) -> Option<Load> { .None }
+    fn find(k: u64, move old: btar.scouts.Finds) -> Option<btar.scouts.Finds> { camp.wait(k, move old) }
 }
 
 /// What's between the pump and the reader.

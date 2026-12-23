@@ -176,7 +176,11 @@ them, run the [Bench workflow](.github/workflows/bench.yml) in a fork, or
   on others.
 - **Other machines**: The archive is a pipe for everything above. At its other end, a second process talks
   to `rmt` on the other machine, with up to 4 MB on their way at any time.
-- **Listing** jumps from header to header if that's possible, and reads on if the disk is too slow for that.
+- **Listing**, or looking for a few members, jumps from header to header if that's possible, and reads on if
+  the disk is too slow for that. In large archives, scouts go ahead: they start at places all over the
+  archive, look for something like a header, and follow the sizes from there. What they find only counts
+  once the reader gets to the same place on its own way from the start, so nothing in the files can mislead
+  it.
 
 An archive that is so small that other threads wouldn't be worth it is done by one.
 

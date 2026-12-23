@@ -117,6 +117,25 @@ priv fn open(name: Vec<u8>, o: btar.options.Options, make: bool) -> btar.members
 
 /// Go to where another member can be added, past those that are there. Their times go into `known`.
 priv fn find_end(mut r: btar.members.Reader, mut known: Map<Vec<u8>, btar.dates.Time>, update: bool) -> u64 needs { Changing } fails { btar.report.Stop } {
+    let .Some(route) = r.source.route() else { return go_to_end(mut r, mut known, update)? }
+    let camp = btar.scouts.Camp.new(route)
+    let end: u64 = 0
+    let stop: Option<btar.report.Stop> = .None
+    scope {
+        let scouts: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..camp.scouts { scouts.push(fork { camp.explore() }) }
+        provide { btar.mill.Help.Scouts(camp.share()) } {
+            try { end = go_to_end(mut r, mut known, update)? } catch { e => stop = .Some(e) }
+        }
+        camp.close()
+        for t in move scouts { std.tasks.Task.join_ok(move t) }
+    }
+    btar.scouts.Camp.release(move camp)
+    if stop is .Some(e) { fail e }
+    end
+}
+
+priv fn go_to_end(mut r: btar.members.Reader, mut known: Map<Vec<u8>, btar.dates.Time>, update: bool) -> u64 needs { Changing } fails { btar.report.Stop } {
     if !r.source.need(1)? { return 0 }
     let m = btar.members.Member.new()
     let some = false

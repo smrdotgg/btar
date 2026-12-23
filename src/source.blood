@@ -45,6 +45,8 @@ pub struct Source {
     pub guessed: bool = false
     /// The way there, if the archive is on another machine.
     pub far: Option<btar.far.Passage> = .None
+    /// What scouts found further on, if there are any.
+    priv trail: Vec<btar.scouts.Trail> = []
     /// Counts records for those who want to know.
     pub tally: btar.checkpoint.Tally = btar.checkpoint.Tally {}
 }
@@ -145,6 +147,14 @@ pub fn Source.hand_over(mut s: Source) -> Option<btar.unpack.Unpacker> needs { s
     if !s.unpacker[0].is_work(std.sys.stat_size(st).to_u64()) { return .None }
     s.pumped = true
     s.unpacker.try_remove(0)
+}
+
+/// How scouts should look through the rest of the archive, if they should.
+pub fn Source.route(mut s: Source) -> Option<btar.scouts.Route> needs { btar.sys.Sys, std.os.Libc } {
+    if !s.regular || s.held() < 512 || !s.reaches(s.ahead + 1) { return .None }
+    let r = btar.scouts.plan(s.fd, s.place(), s.size, s.data[s.at..s.at + 512])
+    if r is .Some(r) { s.trail.push(btar.scouts.Trail.new(r)) }
+    r
 }
 
 /// See a compressed archive through to its end, to know whether the data was whole. If reading
@@ -310,6 +320,12 @@ priv fn Source.read_at(mut s: Source, at: u64) -> u64 needs { btar.unpack.Unpack
         s.fd = s.volumes[0].fd
         return got
     }
+    if s.trail.len() > 0 && s.pace == PEEK {
+        let size = s.data.len()
+        let place = s.ahead
+        let got = s.trail[0].take(place, mut s.data[at..size])
+        if got > 0 { return got }
+    }
     loop {
         let size = s.data.len()
         let jumped = s.seekable && s.pace == PEEK
@@ -372,7 +388,7 @@ pub fn Source.skip(mut s: Source, n: u64) -> bool needs { btar.unpack.Unpacking 
         s.at = s.end
         left -= have
         if s.ended { return s.lacks(start, n)? }
-        if s.seekable && left > (if s.lost < PATIENCE { PEEK } else { WINDOW / 4 }) && (!s.regular || s.reaches(s.ahead + left)) {
+        if s.seekable && left > (if s.trail.len() > 0 { 0 } else if s.lost < PATIENCE { PEEK } else { WINDOW / 4 }) && (!s.regular || s.reaches(s.ahead + left)) {
             s.ahead += left
             s.base += left
             s.pace = PEEK

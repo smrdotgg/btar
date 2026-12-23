@@ -5,7 +5,8 @@ namespace btar.names
 /// the last `..`, and slashes.
 pub fn unsafe_prefix(name: [u8]) -> u64 {
     let cut: u64 = 0
-    let i: u64 = 0
+    // Hardly any name has two dots in a row.
+    let i: u64 = if has_dots(name) { 0 } else { name.len() }
     while i < name.len() {
         let end = std.bytes.find_byte(name, i, name.len(), '/')
         if end - i == 2 && name[i] == '.' && name[i + 1] == '.' { cut = end }
@@ -13,6 +14,25 @@ pub fn unsafe_prefix(name: [u8]) -> u64 {
     }
     while cut < name.len() && name[cut] == '/' { cut += 1 }
     cut
+}
+
+/// Whether there are two dots in a row.
+@overflow(wrap)
+priv fn has_dots(name: [u8]) -> bool {
+    let n = name.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let x = std.bytes.load_u64_le(name, i) ^ 0x2e2e_2e2e_2e2e_2e2e
+        // The highest bit of each byte that is a dot.
+        let dots = ~((x & 0x7f7f_7f7f_7f7f_7f7f) + 0x7f7f_7f7f_7f7f_7f7f | x) & 0x8080_8080_8080_8080
+        if dots & dots >> 8 != 0 { return true }
+        i += 7
+    }
+    while i + 1 < n {
+        if name[i] == '.' && name[i + 1] == '.' { return true }
+        i += 1
+    }
+    false
 }
 
 /// The length of `name` without the slashes at its end. One that is all of it stays.
@@ -111,6 +131,19 @@ pub fn overlap(items: Vec<btar.options.Item>) -> bool {
     all.sort_by { (a: Vec<u8>, b: Vec<u8>) -> std.Ordering => std.bytes.cmp(a, b) }
     for i in 1..all.len() { if std.bytes.starts_with(all[i], all[i - 1]) { return true } }
     false
+}
+
+test "two dots are found wherever they are" {
+    for len in 0..40u64 {
+        for at in 0..len {
+            let name: Vec<u8> = []
+            for i in 0..len { name.push(if i % 3 == 0 { '/' } else { 0xae }) }
+            name[at] = '.'
+            if at >= 2 { name[at - 2] = '.' }
+            assert !has_dots(name)
+            if at > 0 { name[at - 1] = '.'; assert has_dots(name) }
+        }
+    }
 }
 
 test "unsafe prefixes" {

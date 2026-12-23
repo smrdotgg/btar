@@ -13,6 +13,7 @@ pub fn list(o: btar.options.Options, move source: btar.source.Source, started: i
     let out = std.bytes.Bytes.new()
     let name: Vec<u8> = []
     let early = false
+    let brief = o.verbose == 0 && !o.block_number && !o.show_transformed
     let link: Vec<u8> = []
     loop {
         if !(r.next(mut m)? is .Member) { break }
@@ -27,10 +28,10 @@ pub fn list(o: btar.options.Options, move source: btar.source.Source, started: i
                 if o.label.is_some() && m.data_at > m.header_at + 512 { m.meta.mtime = btar.dates.Time { sec: 0 } }
             }
             out.clear()
-            lister.push(mut out, btar.listing.Line {
+            if brief { btar.report.Report.push_name(mut out, m.name); out.push_byte('\n') } else { lister.push(mut out, btar.listing.Line {
                 meta: m.meta, user: m.user.clone(), group: m.group.clone(), name: if !o.show_transformed { m.name.clone() } else if m.meta.kind == 'V' { name.clone() } else { btar.names.placed(o.top_level, name) }, outside: o.show_transformed && btar.names.trimmed(m.name) < m.name.len(),
                 link: link.clone(), block: m.header_at / 512, offset: m.offset, mark: btar.attributes.mark(o, m.records),
-            })
+            }) }
             if o.verbose > 1 { btar.attributes.describe(o, m.records, mut out) }
             btar.report.Report.print(out.view_of())
             if o.incremental && o.verbose > 1 && m.is_listed() {

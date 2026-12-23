@@ -120,6 +120,33 @@ priv struct Useless {}
 /// Whether a number ends where it says `c`.
 priv fn ends(c: u8) -> bool { c == 0 || c == ' ' || (c >= 9 && c <= 13) }
 
+/// What `digits` has for a field that isn't as it expects.
+pub const UNUSUAL: i64 = -1
+
+/// The number in a field of 8 or 12 bytes that are octal digits but for the last, as nearly all are.
+pub fn digits(f: [u8]) -> i64 {
+    let n = f.len()
+    if n != 8 && n != 12 || f[n - 1] != 0 && f[n - 1] != ' ' { return UNUSUAL }
+    let low = std.bytes.load_u64_le(f, n - 8)
+    if low & 0x00f8_f8f8_f8f8_f8f8 != 0x0030_3030_3030_3030 { return UNUSUAL }
+    let v = eight(low & 0x0007_0707_0707_0707) >> 3
+    if n == 12 {
+        let high = std.bytes.load_u64_le(f, 0)
+        if high & 0xf8f8_f8f8 != 0x3030_3030 { return UNUSUAL }
+        v |= eight((high & 0x0707_0707) << 32) << 21
+    }
+    v.to_i64()
+}
+
+/// The number that eight digits make, the first of which is in the lowest byte.
+@overflow(wrap)
+@inline
+priv fn eight(d: u64) -> u64 {
+    let two = (d << 3 | d >> 8) & 0x00ff_00ff_00ff_00ff
+    let four = (two << 6 | two >> 16) & 0x0000_ffff_0000_ffff
+    (four << 12 | four >> 32) & 0xffff_ffff
+}
+
 /// The number in a field, which has to be in `low..=high`.
 priv fn Reader.number(mut r: Reader, f: [u8], what: str, low: i64, high: i64) -> i64 needs { btar.report.Report } fails { Useless } {
     // How far from zero it is, and on which side.
@@ -175,17 +202,14 @@ priv fn Reader.number(mut r: Reader, f: [u8], what: str, low: i64, high: i64) ->
 
 /// A number that's just there, or -1.
 priv fn Reader.field(mut r: Reader, f: [u8], what: str, low: i64, high: i64) -> i64 needs { btar.report.Report } {
-    // Most are digits and nothing else.
-    let v: i64 = 0
-    let i: u64 = 0
-    while i < f.len() && i < 20 && f[i] >= '0' && f[i] <= '7' { v = v * 8 + (f[i] - '0').to_i64(); i += 1 }
-    if i > 0 && v <= high && i < 20 && (i == f.len() || ends(f[i])) { return v }
+    let v = digits(f)
+    if v != UNUSUAL && v <= high { return v }
     r.number(f, what, low, high) ?? -1
 }
 
 /// The number of a user or group, which doesn't matter if the one called `name` is known here.
 priv fn Reader.owner(mut r: Reader, f: [u8], what: str, name: Vec<u8>, group: bool) -> u64 needs { Reading } {
-    if !r.numeric && name.len() > 0 && octal(f) is .None {
+    if !r.numeric && name.len() > 0 && digits(f) == UNUSUAL && octal(f) is .None {
         if btar.sys.id_of(name, group) is .Some(id) { return id.to_u64() }
     }
     (r.field(f, what, 0, 0xffff_ffff) & 0xffff_ffff).to_u64()
@@ -270,7 +294,8 @@ priv fn Reader.find(mut r: Reader, mut m: Member) -> Step needs { Reading } fail
         let good = sums_up(h)
         if good {
             let ok = kind != '1'
-            if ok { good = try { size = r.number(h[124..136], "off_t", 0, LAST)?; true } catch { Useless { .. } => false } }
+            if ok { size = digits(h[124..136]) }
+            if size == UNUSUAL { good = try { size = r.number(h[124..136], "off_t", 0, LAST)?; true } catch { Useless { .. } => false } }
         }
         if !good {
             if !lost {
@@ -649,4 +674,14 @@ pub fn Reader.pass(mut r: Reader, m: Member) needs { Reading } fails { btar.repo
     let end = m.data_at + (m.stored + BLOCK - 1) / BLOCK * BLOCK
     if r.source.seekable && r.source.tally.on() { r.source.count(); r.source.tally.skip(m.data_at + m.stored) }
     if !r.source.skip(end - r.source.place())? { fail cut_off() }
+}
+
+test "numbers in headers" {
+    assert digits(b"0000644\0") == 0o644
+    assert digits(b"7777777 ") == 0o7777777
+    assert digits(b"01234567012\0") == 0o1234567012
+    assert digits(b"77777777777 ") == 0o77777777777
+    assert digits(b"00000000000\0") == 0
+    for odd in [b"000064a\0", b" 000644\0", b"0000648\0", b"00006440", b"644\0\0\0\0\0", b"000 000\0", b"0000000\t", b"\x80000000\0", b"8000000\0"] { assert digits(odd) == UNUSUAL }
+    for odd in [b"0123456701 \0", b"01234567890\0", b"a1234567012\0", b"0123\x09456702\0"] { assert digits(odd) == UNUSUAL }
 }

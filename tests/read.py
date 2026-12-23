@@ -65,7 +65,8 @@ for a in (["d"], ["--show-transformed"], ["--show-transformed", "--strip=1"], ["
     CASES.append(["-tvf", "changed"] + a)
 for a in ([], ["-P"]):
     for b in ([], ["--strip=1"], ["--one-top-level=q"], *(["--transform=" + t] for t in ("s,^,r/,", "s,.*,r/,", "s,.*,r//,", "s,.*,,", "s,/,X,g", "s,$,/,", "s,$,\",", "flags=r;s,b,Q,;s,f,W,H", "s,b,Q,;flags=;s,f,W,"))):
-        if not a or "--one-top-level=q" not in b:
+        # As released, GNU tar tidies names before it puts them there. Ubuntu's doesn't.
+        if "--one-top-level=q" not in b or not a and sys.platform != "darwin":
             CASES += [["-tf", "slashes", "--show-transformed"] + a + b, ["-tvf", "slashes", "--show-transformed", "--quoting-style=c"] + a + b]
 CASES += [["-tRif", t] for t in ("twice", "zeros", "b1", "empty", "slashes")] + [["-tf", "twice", "--utc"], ["-tf", "slashes", "--utc", "-v"], ["-tf", "twice", "--warning=missing-zero-blocks"], ["-tf", "cutdata", "--warning=missing-zero-blocks"]]
 CASES += [["-tf", "twice"] + a for a in (["-K", "d"], ["-K", "d*"], ["-K", "e", "e/c", "d*", "q?"], ["-N", "@1501000000", "d"], ["-C", "nodir", "z", "--exclude=z"], ["--wildcards", "--occurrence=2", "d", "d/*"])]

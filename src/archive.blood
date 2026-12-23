@@ -11,7 +11,23 @@ pub fn open(o: btar.options.Options) needs { Opening } fails { btar.report.Stop 
     // Asking how many CPUs there are takes a while, so only do it where it matters.
     let width: u64 = if source.is_packed() { std.tasks.Tasks.width() } else { 1 }
     let unpacker = if width > 1 { source.hand_over() } else { Option<btar.unpack.Unpacker>.None }
-    if unpacker is .None { act(o, move source, started)?; return }
+    if unpacker is .None {
+        let .Some(r) = (if passes_over(o) { source.route() } else { Option<btar.scouts.Route>.None }) else { return act(o, move source, started)? }
+        let camp = btar.scouts.Camp.new(r)
+        let stop: Option<btar.report.Stop> = .None
+        scope {
+            let scouts: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..camp.scouts { scouts.push(fork { camp.explore() }) }
+            provide { btar.mill.Help.Scouts(camp.share()) } {
+                try { act(o, move source, started)? } catch { e => stop = .Some(e) }
+            }
+            camp.close()
+            for t in move scouts { std.tasks.Task.join_ok(move t) }
+        }
+        btar.scouts.Camp.release(move camp)
+        if stop is .Some(e) { fail e }
+        return
+    }
     let helpers = btar.mill.helpers_for(width)
     let desk = std.sync.Mutex.new<Option<btar.unpack.Unpacker>>(move unpacker)
     let todo = Shared.new_mutex<Vec<btar.mill.Work>>([])
@@ -45,6 +61,13 @@ pub fn open(o: btar.options.Options) needs { Opening } fails { btar.report.Stop 
     room.release()
     filled.release()
     if stop is .Some(e) { fail e }
+}
+
+/// Whether most of the archive won't be read, going by the options.
+priv fn passes_over(o: btar.options.Options) -> bool {
+    if o.mode is .List { return true }
+    for i in o.items { if i is .Name { .. } { return !(o.mode is .TestLabel) } }
+    false
 }
 
 priv fn act(o: btar.options.Options, move source: btar.source.Source, started: i64) needs { Opening } fails { btar.report.Stop } {

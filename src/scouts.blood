@@ -1,0 +1,293 @@
+/// Finding the headers in an archive on several threads.
+///
+/// Each header says where the next one is, so whoever reads an archive can't know where they are but by
+/// going from one to the next. Scouts start at places all over the archive, look for something like a
+/// header, and go on from there. They bring what isn't contents. That may be wrong, as files can be
+/// archives themselves. But the reader only takes what's found at a place when it comes to that place,
+/// and then it's the same as if it had read it there.
+namespace btar.scouts
+
+/// Pieces of the archive.
+pub struct Finds {
+    text: Vec<u8> = []
+    /// Where each starts in the archive and in `text`, in order.
+    starts: Vec<(u64, u64)> = []
+    /// How many headers there are, and where the next would be.
+    headers: u64 = 0
+    end: u64 = 0
+}
+
+/// How an archive is shared out: it's in stretches of `step` bytes, from `from` to `size`.
+@derive(Copy)
+pub struct Route {
+    fd: i32
+    from: u64
+    size: u64
+    step: u64
+}
+
+/// Where the scouts and the reader meet.
+pub struct Camp {
+    route: Route
+    /// How many scouts there should be.
+    pub scouts: u64
+    log: Shared<std.sync.Mutex<Log>>
+    /// Something changed for scouts who wait, or for the reader.
+    room: Shared<std.sync.Semaphore>
+    filled: Shared<std.sync.Semaphore>
+}
+
+priv struct Log {
+    /// What's found in each stretch.
+    found: Vec<Option<Finds>>
+    /// The stretch to look at next, and where the reader is.
+    next: u64 = 0
+    reader: u64 = 0
+    closed: bool = false
+    /// What the reader is through with, for its memory.
+    spare: Vec<Finds> = []
+}
+
+const BLOCK: u64 = 512
+/// Scouts are sent for this many members or more.
+const MANY: u64 = 8192
+/// How many of the first members are looked at to tell how many there are.
+const SAMPLE: u64 = 64
+/// How many members there should be in a stretch.
+const SOME: u64 = 1024
+/// After as much as this, there may be no header for long.
+const FAR: u64 = 1 << 20
+/// How much is read after a jump.
+const PEEK: u64 = 4 << 10
+const WINDOW: u64 = 512 << 10
+/// Contents of headers that are larger than this are left to the reader.
+const LARGE: u64 = 128 << 10
+/// As in `btar.source`, for reads that show that the archive isn't in memory. Then it's better to
+/// read all of it, in order.
+const SLOW: u64 = 30_000
+const MOST: u64 = 500_000
+const CREDIT: u64 = 10_000
+const PATIENCE: u64 = 2_000_000
+
+/// How many stretches ahead of the reader scouts may be, for each of them.
+const AHEAD: u64 = 4
+/// With more scouts than this, the reader can't keep up.
+const MOST_SCOUTS: u64 = 4
+
+priv struct Window {
+    fd: i32
+    data: Vec<u8>
+    /// Where in the archive `data` starts, and where what's been read ends.
+    base: u64 = 0
+    end: u64 = 0
+    pace: u64 = PEEK
+    lost: u64 = 0
+}
+
+priv fn Window.new(fd: i32, size: u64) -> Window { Window { fd, data: std.Vec.zeroed_u8(size) } }
+
+/// Have the `n` bytes at `at` in the window. False if there's no such place.
+priv fn Window.have(mut w: Window, at: u64, n: u64) -> bool needs { btar.sys.Sys, std.os.Libc } {
+    if at >= w.base && at + n <= w.end { return true }
+    let jumped = at < w.base || at > w.end + PEEK
+    if jumped { w.base = at; w.end = at; w.pace = PEEK } else if w.end - w.base + w.pace + PEEK > w.data.len() || at + n + PEEK > w.base + w.data.len() {
+        let from = std.num.min<u64>(at, w.end)
+        std.slice.copy_within(mut w.data, 0, from - w.base, w.end - from)
+        w.base = from
+    }
+    while w.end < at + n {
+        let used = w.end - w.base
+        // Whole pages, to the end.
+        let to = w.end + w.pace + PEEK - 1
+        let size = std.num.min<u64>(w.data.len(), to - to % PEEK - w.base)
+        let started = if jumped { btar.sys.ticks() } else { 0 }
+        let got = try { std.os.Libc.pread(w.fd, mut w.data[used..size], w.end.to_i64())?.to_u64() } catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
+        if jumped {
+            let took = btar.sys.ticks() - started
+            if took > SLOW { w.lost += std.num.min<u64>(took, MOST) } else { w.lost -= std.num.min<u64>(w.lost, CREDIT) }
+            jumped = false
+        }
+        if got == 0 { return false }
+        w.end += got
+        w.pace = std.num.min<u64>(w.pace * 4, w.data.len() / 4)
+    }
+    true
+}
+
+/// The size in a header. Zero if it's nothing we know.
+priv fn size_in(h: [u8]) -> u64 {
+    let v = btar.members.digits(h[124..136])
+    if v != btar.members.UNUSUAL { return v.to_u64() }
+    let n: u64 = 0
+    if h[124] == 0x80 {
+        for i in 129..136 { n = n << 8 | h[i].to_u64() }
+        return n
+    }
+    for i in 124..136 {
+        if h[i] >= '0' && h[i] <= '7' { n = n << 3 | (h[i] - '0').to_u64() } else if h[i] != ' ' || n > 0 { break }
+    }
+    n
+}
+
+/// Whether what follows `h` is about another member.
+priv fn is_extra(kind: u8) -> bool { kind is 'L' | 'K' | 'x' | 'X' | 'g' }
+
+/// Bring what's found at `from..to`, and what belongs to it, if a header may be at `at`.
+priv fn look(mut w: Window, from: u64, to: u64, most: u64, move old: Finds) -> Finds needs { btar.sys.Sys, std.os.Libc } {
+    let f = old
+    f.text.clear()
+    f.starts.clear()
+    f.headers = 0
+    let at = from
+    // Whether the last header leads here.
+    let led = false
+    let extra = false
+    let searched: u64 = 0
+    while (at < to || extra) && f.headers < most && w.have(at, BLOCK) {
+        let x = at - w.base
+        let h = w.data[x..x + BLOCK]
+        if !std.bytes.eq(h[257..262], b"ustar") || !led && !btar.members.sums_up(h) {
+            led = false
+            extra = false
+            at += BLOCK
+            searched += BLOCK
+            if searched >= FAR { break }
+            continue
+        }
+        led = true
+        searched = 0
+        let kind = h[156]
+        let more = h[482] != 0
+        extra = is_extra(kind)
+        let contents = if kind >= '1' && kind <= '6' { 0 } else { (size_in(h) + BLOCK - 1) / BLOCK * BLOCK }
+        let len = BLOCK
+        if extra && contents <= LARGE { len += contents }
+        if kind == 'S' {
+            // More of the map may follow.
+            while more && w.have(at, len + BLOCK) && len < LARGE { more = w.data[at - w.base + len + 504] != 0; len += BLOCK }
+        }
+        if !w.have(at, len) { break }
+        f.add(at, w.data[at - w.base..at - w.base + len])
+        at += (if extra { BLOCK } else { len }) + contents
+        f.headers += 1
+        f.end = at
+    }
+    f
+}
+
+priv fn Finds.add(mut f: Finds, at: u64, bytes: [u8]) {
+    let n = f.starts.len()
+    if n > 0 {
+        let last = f.starts[n - 1]
+        let len = f.text.len() - last.1
+        if last.0 + len == at && len + bytes.len() <= LARGE { f.text.push_bytes(bytes); return }
+    }
+    f.starts.push((at, f.text.len()))
+    f.text.push_bytes(bytes)
+}
+
+/// How to share out the archive in `fd` from `from` on, where there's the header `first`, if it's
+/// `size` bytes long and that's worth it.
+pub fn plan(fd: i32, from: u64, size: u64, first: [u8]) -> Option<Route> needs { btar.sys.Sys, std.os.Libc } {
+    // The most that so many of the first members may take up.
+    let most = size.saturating_sub(from) / MANY * SAMPLE
+    if most < SAMPLE * BLOCK || size_in(first) > most { return .None }
+    let w = Window.new(fd, LARGE + 4 * PEEK)
+    let f = look(mut w, from, from + most, SAMPLE, Finds {})
+    if f.headers < SAMPLE || w.lost > MOST { return .None }
+    let each = (f.end - from) / f.headers
+    if (size - from) / each < MANY { return .None }
+    .Some(Route { fd, from, size, step: each * SOME / BLOCK * BLOCK })
+}
+
+/// For the archive that `r` is about. If there are no other CPUs, nobody will help.
+pub fn Camp.new(r: Route) -> Camp needs { std.tasks.Tasks } {
+    let l = Log { found: [] }
+    for _ in 0..(r.size - r.from + r.step - 1) / r.step { l.found.push(.None) }
+    let n = std.num.min<u64>(std.tasks.Tasks.width() - 1, MOST_SCOUTS)
+    l.closed = n == 0
+    Camp { route: r, scouts: n, log: Shared.new_mutex<Log>(move l), room: Shared.new(std.sync.Semaphore.new(0)), filled: Shared.new(std.sync.Semaphore.new(0)) }
+}
+
+/// The same camp for someone else.
+pub fn Camp.share(c: Camp) -> Camp { Camp { route: c.route, scouts: c.scouts, log: c.log.share(), room: c.room.share(), filled: c.filled.share() } }
+
+/// What each scout does: look at one stretch after the other until there are no more or `close` is
+/// called.
+pub fn Camp.explore(c: Camp) needs { btar.sys.Sys, std.os.Libc } {
+    let r = c.route
+    let w = Window.new(r.fd, WINDOW)
+    loop {
+        let old = Finds {}
+        let task: Option<u64> = c.log.with_mutex { mut l =>
+            let k = std.num.max<u64>(l.next, l.reader)
+            if l.closed || k >= l.found.len() { return .Some(std.u64.MAX) }
+            if k >= l.reader + c.scouts * AHEAD { return .None }
+            l.next = k + 1
+            old = l.spare.pop() ?? Finds {}
+            .Some(k)
+        }
+        let .Some(k) = task else { c.room.with { s => s.acquire(1) }; continue }
+        if k == std.u64.MAX { break }
+        let from = r.from + k * r.step
+        let f: Option<Finds> = .Some(look(mut w, from, std.num.min<u64>(from + r.step, r.size), std.u64.MAX, move old))
+        let slow = w.lost >= PATIENCE
+        c.log.with_mutex { mut l => { l.found[k] = f.take(); if slow { l.closed = true } } }
+        c.filled.with { s => s.release(1) }
+    }
+}
+
+/// Have the scouts stop.
+pub fn Camp.close(c: Camp) {
+    c.log.with_mutex { mut l => { l.closed = true } }
+    c.room.with { s => s.release(c.scouts) }
+}
+
+pub fn Camp.release(move c: Camp) {
+    let Camp { log, room, filled, .. } = move c
+    log.release_mutex()
+    room.release()
+    filled.release()
+}
+
+/// For the reader: wait for what was found in stretch `k`, in exchange for something `old`. Nothing if
+/// nobody looks there.
+pub fn Camp.wait(c: Camp, k: u64, move old: Finds) -> Option<Finds> {
+    let old: Option<Finds> = .Some(move old)
+    c.log.with_mutex { mut l => { l.reader = k; if old.take() is .Some(f) { l.spare.push(move f) } } }
+    c.room.with { s => s.release(c.scouts) }
+    loop {
+        let (f, over) = c.log.with_mutex { mut l => (l.found[k].take(), l.closed) }
+        if f is .Some(_) || over { return f }
+        let _ = c.filled.with { s => s.acquire(1) }
+    }
+}
+
+/// Where the reader is in what was found.
+pub struct Trail {
+    priv route: Route
+    priv finds: Finds = Finds {}
+    /// The stretch they are from, counted from one, and which of them comes next.
+    priv stretch: u64 = 0
+    priv next: u64 = 0
+}
+
+pub fn Trail.new(route: Route) -> Trail { Trail { route } }
+
+/// Write what was found at `place` to the start of `out`, and return how much that is.
+pub fn Trail.take(mut t: Trail, place: u64, mut out: [u8]) -> u64 needs { btar.mill.Help } {
+    let r = t.route
+    if place < r.from || place >= r.size { return 0 }
+    let k = (place - r.from) / r.step
+    if k + 1 < t.stretch { return 0 }
+    if k + 1 > t.stretch { t.finds = btar.mill.Help.find(k, std.mem.replace(mut t.finds, Finds {})) ?? Finds {}; t.stretch = k + 1; t.next = 0 }
+    let n = t.finds.starts.len()
+    while t.next < n && t.finds.starts[t.next].0 < place { t.next += 1 }
+    if t.next == n || t.finds.starts[t.next].0 != place { return 0 }
+    let from = t.finds.starts[t.next].1
+    let to = if t.next + 1 < n { t.finds.starts[t.next + 1].1 } else { t.finds.text.len() }
+    t.next += 1
+    let len = std.num.min<u64>(to - from, out.len())
+    let _ = std.slice.copy_bytes(mut out[0..len], t.finds.text[from..from + len])
+    len
+}

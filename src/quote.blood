@@ -28,13 +28,26 @@ pub fn locale_is_utf8() -> bool needs { btar.sys.Sys } {
 @inline
 priv fn plain(c: u8) -> bool { c >= ' ' && c < 0x7f && c != '\\' }
 
+@overflow(wrap)
+priv fn all_plain(name: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 8 <= name.len() {
+        let x = std.bytes.load_u64_le(name, i)
+        let low = x & 0x7f7f_7f7f_7f7f_7f7f
+        // The highest bit of each byte is set if it's from the space on, not a backslash, and before DEL.
+        let good = (low + 0x6060_6060_6060_6060) & ((low ^ 0x5c5c_5c5c_5c5c_5c5c) + 0x7f7f_7f7f_7f7f_7f7f) & ~(low + 0x0101_0101_0101_0101 | x)
+        if good & 0x8080_8080_8080_8080 != 0x8080_8080_8080_8080 { return false }
+        i += 8
+    }
+    while i < name.len() && plain(name[i]) { i += 1 }
+    i == name.len()
+}
+
 /// Append `name` the way `q` wants it.
 pub fn Quoting.push(q: Quoting, mut out: std.bytes.Bytes, name: [u8]) needs { btar.sys.Sys } {
     if q.style is .Escape && q.also.len() == 0 {
         // Nearly every name is all plain characters.
-        let i: u64 = 0
-        while i < name.len() && plain(name[i]) { i += 1 }
-        if i == name.len() { out.push_bytes(name); return }
+        if all_plain(name) { out.push_bytes(name); return }
     }
     match q.style {
         .Literal => out.push_bytes(name),
@@ -198,4 +211,20 @@ pub fn unquote(name: [u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+test "names of plain characters" {
+    for len in 0..20u64 {
+        let name: Vec<u8> = []
+        for i in 0..len { name.push(b" ~a[]/"[i % 6]) }
+        assert all_plain(name)
+        for at in 0..len {
+            for c in 0..256u64 {
+                let was = name[at]
+                name[at] = c.to_u8()
+                assert all_plain(name) == plain(c.to_u8())
+                name[at] = was
+            }
+        }
+    }
 }
