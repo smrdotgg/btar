@@ -70,8 +70,6 @@ pub fn test_label(o: btar.options.Options, move source: btar.source.Source) need
     r.check_label(o)?
     if !r.source.need(512)? { if !r.source.packed() { btar.report.failure(b"This does not look like a tar archive") }; r.source.finish(false)?; return }
     let label = r.label()?
-    let _ = r.source.skip(512)?
-    r.source.leave()?
     let names: u64 = 0
     let hit = false
     for item in o.items { if item is .Name { text, flags, .. } {
@@ -91,6 +89,8 @@ pub fn test_label(o: btar.options.Options, move source: btar.source.Source) need
             btar.report.Report.print(out.view_of())
         }
     }
+    let _ = r.source.skip(512)?
+    r.source.leave()?
     if names == 0 || hit { return }
     btar.report.Report.say(.Differs, std.bytes.of_str(if o.verbose > 0 { "Archive label mismatch" } else { "" }))
     for item in o.items { if item is .Name { text, flags, .. } {
