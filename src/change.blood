@@ -173,6 +173,7 @@ priv fn Target.carry(mut t: Target, mut r: btar.members.Reader, m: btar.members.
 /// Take members out of an archive.
 pub fn delete(move o: btar.options.Options) needs { Changing } fails { btar.report.Stop } {
     btar.verify.possible(o)?
+    btar.report.Report.redirect(btar.archive.voice(o, 1)?)
     let started = std.time.wall_ns()
     // GNU tar has no eye for these here.
     o.exclude = []
@@ -259,6 +260,7 @@ pub fn concatenate(move o: btar.options.Options) needs { Changing } fails { btar
             .Name { text, .. } => {
                 let path = if text.len() > 0 && text[0] == '/' { [] } else { base.clone() }
                 path.push_bytes(text)
+                if o.interactive && !btar.report.agreed("add", text, 0) { continue }
                 let fd = try { btar.sys.Sys.openat(btar.sys.AT_FDCWD, btar.sys.cpath(path), std.os.O_RDONLY | std.os.O_CLOEXEC, 0)? } catch { e => { btar.report.cannot("open", text, e); continue } }
                 let st = std.sys.zero_stat()
                 let _ = std.os.Libc.fstat(fd, mut st) ?? 0

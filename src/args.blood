@@ -1065,6 +1065,12 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys, s
             p.o.items.push(match item { .Name { text, flags, .. } => .Name { text, flags, patterns: p.o.exclude.len() }, .Directory { path } => .Directory { path } })
         }
     }
+    // Better none than one that lacks what was asked for.
+    let missing = if p.o.incremental { "Incremental archives" } else if p.o.multi_volume { "Archives of several volumes" } else if (p.o.xattrs ?? false) || (p.o.acls ?? false) || (p.o.selinux ?? false) { "Extended attributes" } else { "" }
+    if missing != "" { fail btar.report.fatal("$missing aren't supported yet") }
+    if !p.o.force_local {
+        for a in p.o.archives { if is_remote(a) { fail btar.report.fatal(btar.report.plainly(a, ": Archives on other machines aren't supported yet. With --force-local, this is a file here").view_of()) } }
+    }
     if m is .Append | .Update | .Concatenate {
         for a in p.o.archives { if a.len() == 1 && a[0] == '-' { fail usage(b"Options '-Aru' are incompatible with '-f -'") } }
     }
@@ -1080,6 +1086,12 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys, s
         let i = p.times.len()
         while i > 0 { i -= 1; note_time(p.times[i].0, p.times[i].1, p.times[i].2, p.o.utc) }
     }
+}
+
+/// Whether an archive's name is that of a machine and of a file there, with a colon in between.
+priv fn is_remote(name: [u8]) -> bool {
+    let colon = std.bytes.find_byte(name, 0, name.len(), ':')
+    colon > 0 && colon < name.len() && std.bytes.find_byte(name, 0, colon, '/') == colon
 }
 
 /// Say how a time was understood.

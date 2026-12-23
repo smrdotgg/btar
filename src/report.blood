@@ -37,6 +37,8 @@ pub shareable service Report {
     fn flush();
     /// Print to `fd` instead.
     fn redirect(fd: i32);
+    /// Ask `question`, and read a line from `answers`. True if it starts with a y.
+    fn ask(question: [u8], answers: i32) -> bool;
     /// Do what's to be done at this point.
     fn mark(m: btar.checkpoint.Mark);
 }
@@ -97,9 +99,37 @@ pub layer Report.Terminal(move program: Vec<u8>, move quoting: btar.quote.Quotin
     fn print(text: [u8]) { voice.with_mutex { mut v => v.add(text) } }
     fn flush() { voice.with_mutex { mut v => v.flush() } }
     fn redirect(fd: i32) { voice.with_mutex { mut v => { v.fd = fd } } }
+    fn ask(question: [u8], answers: i32) -> bool {
+        voice.with_mutex { mut v => { v.flush(); btar.sys.write_all(v.fd, question) ?? (); answer(answers, v.fd) } }
+    }
     fn mark(m: btar.checkpoint.Mark) {
         voice.with_mutex { mut v => if m.number > 0 || btar.checkpoint.came(signal) { v.flush(); btar.checkpoint.act(plan, m, program, v.fd) } }
     }
+}
+
+/// Read a line from `from`, and tell whether it starts with a y. At the end, there's no line after a
+/// question, so `to` gets an empty one.
+priv fn answer(from: i32, to: i32) -> bool needs { std.os.Libc } {
+    let first: u8 = 0
+    let n: u64 = 0
+    loop {
+        let c: [u8; 1] = [0]
+        let got = try { std.os.Libc.read(from, mut c)? } catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
+        if got == 0 { btar.sys.write_all(to, b"\n") ?? (); break }
+        if c[0] == '\n' { break }
+        if n == 0 { first = c[0] }
+        n += 1
+    }
+    first == 'y' || first == 'Y'
+}
+
+/// Whether to do `what` to the file or member called `name`, which is up to the user.
+pub fn agreed(what: str, name: [u8], answers: i32) -> bool needs { Report } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("$what ")
+    Report.push_quoted(mut out, name)
+    out.push_byte('?')
+    Report.ask(out.view_of(), answers)
 }
 
 /// Something that was said while others were still to be heard.
@@ -125,6 +155,7 @@ pub layer Report.Recorder(move into: Shared<std.sync.Mutex<Vec<Event>>>): Report
     fn print(text: [u8]) { into.with_mutex { mut v => add_text(mut v, text) } }
     fn flush() {}
     fn redirect(fd: i32) { Report.redirect(fd) }
+    fn ask(question: [u8], answers: i32) -> bool { Report.ask(question, answers) }
     fn mark(m: btar.checkpoint.Mark) { if m.now { Report.mark(m) } else { into.with_mutex { mut v => v.push(.Mark { mark: m }) } } }
 }
 
@@ -145,6 +176,7 @@ pub layer Report.Judge(move same: Shared<Atomic<bool>>): Report needs { Report }
     fn print(text: [u8]) { Report.print(text) }
     fn flush() { Report.flush() }
     fn redirect(fd: i32) { Report.redirect(fd) }
+    fn ask(question: [u8], answers: i32) -> bool { Report.ask(question, answers) }
     fn mark(m: btar.checkpoint.Mark) { Report.mark(m) }
 }
 

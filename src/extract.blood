@@ -13,7 +13,7 @@ pub fn extract(o: btar.options.Options, move source: btar.source.Source, started
     }
     let r = btar.members.Reader.new(source, o)
     r.check_label(o)?
-    let p = btar.plan.Planner.new(r, o, rules)
+    let p = btar.plan.Planner.new(r, o, rules)?
     if !compare && (o.to_stdout || o.to_command.is_some()) {
         p.reader.source.keep = false
         btar.pour.pour(mut p, o)?

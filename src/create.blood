@@ -42,9 +42,10 @@ priv fn wide() -> u64 needs { std.tasks.Tasks } { std.num.min<u64>(std.tasks.Tas
 /// Write all that `o` asks for to `sink`, except for files that are `known` to be there.
 pub fn make(move o: btar.options.Options, move sink: btar.output.Sink, move known: Map<Vec<u8>, btar.dates.Time>) needs { Making, btar.verify.Verifying } fails { btar.report.Stop } {
     let started = std.time.wall_ns()
-    let width = wide()
+    // Questions are asked one after the other.
+    let width: u64 = if o.interactive { 1 } else { wide() }
     let lines = o.verbose > 1 || o.block_number
-    let voice = voice_of(o, sink.open)?
+    let voice = btar.archive.voice(o, if sink.open { 2 } else { 1 })?
     btar.report.Report.redirect(voice)
     let job = btar.walk.Job {
         header: btar.header.Writer { format: o.format, pax: o.pax.clone(), pid: btar.sys.Sys.getpid(), root: if o.numeric_owner { ([], []) } else { (btar.sys.name_of(0, false), btar.sys.name_of(0, true)) } },
@@ -97,16 +98,6 @@ priv fn first_piece(job: btar.walk.Job) -> btar.board.Part needs { std.sys.Env, 
         if job.options.verbose > 0 && !(job.options.format is .Pax) { events.push(.Line { line: btar.listing.Line { meta: btar.header.Meta { kind: 'V' }, name: name.clone() } }) }
     }
     .Piece { piece: btar.board.Piece { data, links: [], events, contents: .None, unread: 0 } }
-}
-
-/// Where the names of members go: to standard output, unless the archive does.
-priv fn voice_of(o: btar.options.Options, open: bool) -> i32 needs { btar.walk.Files } fails { btar.report.Stop } {
-    if o.index_file is .Some(name) {
-        return try { btar.sys.Sys.openat(btar.sys.AT_FDCWD, btar.sys.cpath(name), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC, 0o666)? } catch {
-            e => { btar.report.cannot("open", name, e); fail btar.report.gone() }
-        }
-    }
-    if open { 2 } else { 1 }
 }
 
 /// Work out which directory each item counts from.

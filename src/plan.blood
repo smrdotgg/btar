@@ -95,6 +95,8 @@ pub struct Planner {
     pub reader: btar.members.Reader
     pub picker: btar.select.Picker
     priv o: btar.options.Options
+    /// Where answers come from if the user is asked about each file.
+    priv answers: Option<i32>
     priv rules: btar.place.Rules
     priv namer: btar.names.Namer
     priv lister: btar.listing.Lister
@@ -151,12 +153,12 @@ const UNIT: u64 = 8 << 20
 const RESERVE: u64 = 4 << 20
 const AHEAD: u64 = 64 << 20
 
-pub fn Planner.new(move reader: btar.members.Reader, o: btar.options.Options, rules: btar.place.Rules) -> Planner needs { btar.sys.Sys } {
+pub fn Planner.new(move reader: btar.members.Reader, o: btar.options.Options, rules: btar.place.Rules) -> Planner needs { btar.sys.Sys, btar.report.Report } fails { btar.report.Stop } {
     let picker = btar.select.Picker.new(o)
     let entered: Vec<bool> = []
     for i in 0..picker.bases.len() { entered.push(i == 0) }
     Planner {
-        reader, picker, entered, o: o.clone(), rules: rules.clone(), namer: btar.names.Namer.new(o),
+        reader, picker, entered, answers: if o.interactive && o.mode is .Extract { .Some(btar.archive.answers(o)?) } else { .None }, o: o.clone(), rules: rules.clone(), namer: btar.names.Namer.new(o),
         lister: btar.listing.Lister.of(o, o.verbose > 1), m: btar.members.Member.new(), job: btar.crew.Job { id: 0 }, seen: Map.new(),
         folds: std.os.macos() && btar.sys.Sys.pathconf(b".\0", 11) == 0,
     }
@@ -172,6 +174,8 @@ pub fn Planner.step(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.E
             if p.doubt.take() is .Some(d) { p.look_again(d) }
         }
         if !p.have {
+            // All that was agreed to is done by the next question.
+            if p.answers.is_some() && !p.idle() { p.give_away(); return .Drain }
             let next = p.reader.next(mut p.m)?
             p.turn()
             p.hear(log)
@@ -302,6 +306,7 @@ priv fn Planner.choose(mut p: Planner) -> bool needs { Planning } fails { btar.r
         if kind == '1' && p.o.strip > 0 { p.link = after_slashes(p.link) }
     }
     p.at = base
+    if p.answers is .Some(from) { if kind != 'V' && !btar.report.agreed("extract", p.name[0..btar.names.trimmed(p.name)], from) { return false } }
     if p.o.verbose > 0 {
         let out = std.bytes.Bytes.new()
         if p.o.verify { out.push_str("Verify ") }

@@ -4,7 +4,7 @@
 usage: messages.py BTAR [GNU_TAR]
 
 Both go through the same steps, each in a directory of its own. Lines that start with `$` are for the
-shell, and the others are arguments for tar."""
+shell, and the others are arguments for tar. What comes after a `<` are the lines that it gets to read."""
 import concurrent.futures, os, re, shlex, shutil, subprocess, sys, tempfile
 
 btar = os.path.abspath(sys.argv[1])
@@ -101,6 +101,46 @@ $ rm e/a:b; mkdir e/a:b; echo > e/a:b/x
 $ mkdir g; echo > g/k:k; echo > g/7:7
 -df k.tar -C g
 -df all.tar -C no:g
+""", "asking": """
+$ mkdir t; mkdir t/d t/e; echo a > t/a; echo b > t/d/b; echo c > t/e/c; ln t/a t/h; touch -d 2020-01-01T00:00:00Z t/a t/d/b t/e/c t/d t/e t; mkdir o
+-cf 0.tar --sort=name t
+-cwf w.tar --sort=name t < y n yes Y  x
+-tf w.tar
+-cwvf w.tar --sort=name t < y n yes Y  x
+-cwvf w.tar --sort=name t < y y y y y y y y
+-tf w.tar
+-cwf w.tar t <
+-cwf w.tar t/a nope t/d < y yes n
+-cwf w.tar --exclude=a --sort=name t < y n yes Y  x
+-cwvf w.tar --index-file=i0 t/a < y
+$ cat i0
+-xwvf 0.tar -C o < y n yes Y  x
+-xwf 0.tar -C o < y n yes Y  x
+-xwvf 0.tar -C o < y y y y y y y y
+-xwOf 0.tar < y n yes Y  x
+-xwf 0.tar -C o <
+-xwf 0.tar --transform=s,t,T, -C o < y n yes Y  x
+-xwf 0.tar -C o t/a < y
+-twf 0.tar <
+-dwf 0.tar <
+-xwkf 0.tar -C o < y y y y y y y y
+-tf 0.tar --index-file=i1
+$ cat i1
+-xvf 0.tar -C o --index-file=i2
+$ cat i2
+-xvf 0.tar -C o --index-file=no/x
+-tf no.tar --index-file=i2
+$ cat i2
+-dvf 0.tar -C o --index-file=i3
+$ cat i3
+-xvOf 0.tar --index-file=i5 t/a
+$ cat i5
+--delete -vf 0.tar --index-file=i8 t/a
+$ cat i8
+-rvf 0.tar --index-file=i9 t/a
+$ cat i9; echo more >> t/d/b; touch -d 2020-01-01T00:00:00Z t/d/b
+-df 0.tar --index-file=i10
+$ cat i10
 """}
 
 
@@ -138,9 +178,12 @@ def go(tool, part):
     said = []
     for line in STEPS[part].strip().split("\n"):
         if line.startswith("$ "):
-            subprocess.run(["sh", "-c", line[2:]], cwd=here, env=env, check=True)
+            r = subprocess.run(["sh", "-c", line[2:]], cwd=here, env=env, check=True, capture_output=True)
+            said.append((line, plain(r.stdout, here), b"", 0))
             continue
-        r = subprocess.run(["tar"] + shlex.split(line), executable=tool, cwd=here, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        line, _, answers = line.partition(" <")
+        answers = "".join(a + "\n" for a in answers.strip().split(" ")) if answers.strip() else ""
+        r = subprocess.run(["tar"] + shlex.split(line), executable=tool, cwd=here, env=env, input=answers.encode(), capture_output=True, timeout=30)
         said.append((line, plain(r.stdout, here), plain(r.stderr, here), r.returncode))
     return said
 

@@ -65,6 +65,8 @@ pub struct Walker {
     priv chunk: std.bytes.Bytes
     /// The ignore files that apply here, the innermost last.
     priv ignored: Vec<btar.ignore.List>
+    /// Whether something that the user agreed to isn't written yet.
+    priv asked: bool
 }
 
 /// The size of a piece's buffer. There is always room for `READ` bytes and a header.
@@ -86,7 +88,7 @@ pub fn Walker.new() -> Walker {
         log: std.bytes.Bytes.new(), events: [], links: [], parts: [],
         gathered: 0, files: 0, unread: 0, path: [], depth: 0, told: [],
         users: btar.owners.Owners.new(false), groups: btar.owners.Owners.new(true),
-        chunk: std.bytes.Bytes.new(), ignored: [],
+        chunk: std.bytes.Bytes.new(), ignored: [], asked: false,
     }
 }
 
@@ -96,6 +98,7 @@ pub fn Walker.run(mut w: Walker, job: Job, b: btar.board.Board, move task: btar.
     w.files = 0
     w.depth = 0
     w.told.clear()
+    w.asked = false
     if w.out.data.len() < BUFFER { w.out = b.buffer(BUFFER) }
     match task {
         .Items { from, to } => w.items(job, b, from, to),
@@ -172,7 +175,15 @@ priv fn Walker.finish(mut w: Walker, b: btar.board.Board) -> Vec<btar.board.Part
 pub fn Walker.worked(w: Walker) -> bool { w.full() }
 
 /// Whether it's time to leave the rest to others.
-priv fn Walker.full(w: Walker) -> bool { w.gathered + w.out.len >= FULL || w.files >= MANY }
+priv fn Walker.full(w: Walker) -> bool { w.gathered + w.out.len >= FULL || w.files >= MANY || w.asked }
+
+/// Whether the user wants the current file in the archive, if that's up to them. What was agreed to
+/// before should be written by the next question.
+priv fn Walker.agreed(mut w: Walker, job: Job, s: Spot) -> bool needs { btar.report.Report } {
+    if !job.options.interactive { return true }
+    w.asked = true
+    btar.report.agreed("add", w.shown(s), 0)
+}
 
 /// Make a piece of what there is.
 priv fn Walker.flush(mut w: Walker, b: btar.board.Board, move contents: Option<btar.board.Contents>) {
@@ -269,7 +280,7 @@ priv fn Walker.item(mut w: Walker, job: Job, b: btar.board.Board, base: Vec<u8>,
     if !job.options.absolute_names { s.cut = btar.names.unsafe_prefix(name) }
     w.path.push_bytes(name)
     w.depth = 0
-    if w.excluded(job, s) { return }
+    if w.excluded(job, s) || !w.agreed(job, s) { return }
     if s.cut > 0 && !std.bytes.eq(w.told, name[0..s.cut]) {
         w.told = name[0..s.cut].to_vec()
         w.settle()
@@ -301,7 +312,7 @@ priv fn Walker.entries(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, e
         if slash { w.path.push('/') }
         w.path.push_bytes(name[0..name.len() - 1])
         if job.apart { w.flush(b, .None) }
-        if !w.excluded(job, s) {
+        if !w.excluded(job, s) && w.agreed(job, s) {
             match e.kind {
                 4 => w.directory(job, b, dir, name, s),
                 8 => w.regular(job, b, dir, name, s),
@@ -510,6 +521,8 @@ priv fn Walker.inside(mut w: Walker, job: Job, b: btar.board.Board, fd: i32, st:
     s.dev = dev
     s.top = false
     w.depth += 1
+    // It should be in the archive before the user is asked about what's in it.
+    if job.options.interactive { w.asked = true }
     if tag is .Some(i) { if job.options.tags[i].rule is .Contents { w.only(job, b, fd, job.options.tags[i].name, s) } } else { w.entries(job, b, fd, all, s) }
     w.depth -= 1
 }
