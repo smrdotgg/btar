@@ -208,7 +208,7 @@ priv fn Scribe.happen(mut s: Scribe, events: Vec<btar.board.Event>) -> bool need
         .Log { text } => s.text.push_bytes(text),
         .Once { text } => s.once(text),
         .Line { line } => {
-            let l = btar.listing.Line { meta: line.meta, user: line.user.clone(), group: line.group.clone(), name: line.name.clone(), link: line.link.clone(), block: s.block + line.block }
+            let l = btar.listing.Line { meta: line.meta, user: line.user.clone(), group: line.group.clone(), name: line.name.clone(), link: line.link.clone(), block: s.block + line.block, mark: line.mark }
             s.lister.push(mut s.text, l)
         }
         .Remove { path, directory } => if directory { s.directories.push(path.clone()) } else { s.files.push(path.clone()) },
@@ -251,11 +251,11 @@ priv fn Scribe.settle_links(mut s: Scribe, job: btar.walk.Job, mut p: btar.board
         out.push_bytes(p.data.data[kept..l.from])
         kept = l.to
         let start = out.len
-        let complaint = try { job.header.push(mut out, l.meta, btar.header.Names { member: l.member, plain: l.plain, link, user: l.user, group: l.group }, [])? } catch { btar.header.Refused { why } => why }
+        let complaint = try { job.header.push(mut out, l.meta, btar.header.Names { member: l.member, plain: l.plain, link, user: l.user, group: l.group, attributes: [] }, [])? } catch { btar.header.Refused { why } => why }
         if complaint.len() > 0 { added.push((l.event, .Say { kind: .Failure, text: complaint })) }
         for j in l.event..p.events.len() {
             if p.events[j] is .Line { line } {
-                let new = btar.listing.Line { meta: l.meta, user: l.user.clone(), group: l.group.clone(), name: line.name.clone(), link: link.to_vec(), block: l.from / 512 + job.header.before_line(link) }
+                let new = btar.listing.Line { meta: l.meta, user: l.user.clone(), group: l.group.clone(), name: line.name.clone(), link: link.to_vec(), block: l.from / 512 + job.header.before_line(link), mark: btar.attributes.mark(job.options, []) }
                 new.meta.mtime = line.meta.mtime
                 p.events[j] = .Line { line: new }
                 break

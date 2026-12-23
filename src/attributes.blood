@@ -1,0 +1,462 @@
+/// Extended attributes of files, access control lists and security contexts, and how archives have
+/// them. Only Linux has them in a way that GNU tar knows.
+namespace btar.attributes
+
+@derive(Copy, Eq)
+pub enum What {
+    Named
+    /// Who may do what with the file, and with files that are made in it.
+    Access, Default
+    Context
+}
+
+/// Something that a file is to get.
+pub struct Attribute {
+    pub what: What
+    /// Of what is `Named`, with a NUL at its end.
+    pub name: Vec<u8> = []
+    /// As the system has it. For an access control list, nothing means that the file's mode says it all.
+    pub value: Vec<u8> = []
+    /// The error for an access control list that makes no sense.
+    pub wrong: i32 = 0
+}
+
+/// Records of an extended header.
+priv const NAMED: [u8] = b"SCHILY.xattr."
+priv const ACCESS: [u8] = b"SCHILY.acl.access"
+priv const DEFAULT: [u8] = b"SCHILY.acl.default"
+priv const CONTEXT: [u8] = b"RHT.security.selinux"
+
+/// What the system calls them, with a NUL at the end.
+priv const SYSTEM_ACCESS: [u8] = b"system.posix_acl_access\0"
+priv const SYSTEM_DEFAULT: [u8] = b"system.posix_acl_default\0"
+priv const SYSTEM_CONTEXT: [u8] = b"security.selinux\0"
+
+/// The most that an attribute, or the names of all, can take.
+priv const MOST: u64 = 64 << 10
+
+/// Whether records with this key are about attributes.
+pub fn knows(key: [u8]) -> bool { std.bytes.starts_with(key, NAMED) || std.bytes.eq(key, ACCESS) || std.bytes.eq(key, DEFAULT) || std.bytes.eq(key, CONTEXT) }
+
+/// Whether any of this is asked for.
+pub fn wanted(o: btar.options.Options) -> bool { (o.xattrs ?? false) || (o.acls ?? false) || (o.selinux ?? false) }
+
+/// Whether the attribute `name` is meant. If the user doesn't say which, it's those for users, or
+/// really all of them.
+priv fn picks(o: btar.options.Options, name: [u8], all: bool) -> bool {
+    let is_in = all || std.bytes.starts_with(name, b"user.")
+    if o.xattrs_include.len() > 0 {
+        is_in = false
+        for p in o.xattrs_include { if p.matches(name) { is_in = true; break } }
+    }
+    if !is_in { return false }
+    for p in o.xattrs_exclude { if p.matches(name) { return false } }
+    true
+}
+
+/// The name of an attribute in the key of a record, where it has no `=`.
+priv fn decoded(key: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = NAMED.len()
+    while i < key.len() {
+        if key[i] == '%' && i + 2 < key.len() {
+            let next = key[i + 1..i + 3]
+            if std.bytes.eq(next, b"3D") { out.push('='); i += 3; continue }
+            if std.bytes.eq(next, b"25") { out.push('%'); i += 3; continue }
+        }
+        out.push(key[i])
+        i += 1
+    }
+    out
+}
+
+priv fn encoded(name: [u8]) -> Vec<u8> {
+    let out = NAMED.to_vec()
+    for c in name { if c == '%' { out.push_bytes(b"%25") } else if c == '=' { out.push_bytes(b"%3D") } else { out.push(c) } }
+    out
+}
+
+/// What the file of a member with these records is to get. `known` has the lists that were seen before.
+pub fn of_member(o: btar.options.Options, records: Vec<(Vec<u8>, Vec<u8>)>, directory: bool, mut known: Map<Vec<u8>, (Vec<u8>, i32)>) -> Vec<Attribute> needs { btar.sys.Sys } {
+    let out: Vec<Attribute> = []
+    let access = Attribute { what: .Access }
+    let default = Attribute { what: .Default }
+    let context: Option<Attribute> = .None
+    for r in records {
+        if std.bytes.starts_with(r.0, NAMED) {
+            if !(o.xattrs ?? false) { continue }
+            let name = decoded(r.0)
+            if picks(o, name, false) { name.push(0); out.push(Attribute { what: .Named, name, value: r.1.clone() }) }
+        } else if std.bytes.eq(r.0, ACCESS) || std.bytes.eq(r.0, DEFAULT) {
+            if !(o.acls ?? false) { continue }
+            let a = parsed(r.1, mut known)
+            if std.bytes.eq(r.0, ACCESS) { access = Attribute { what: .Access, value: a.0, wrong: a.1 } } else { default = Attribute { what: .Default, value: a.0, wrong: a.1 } }
+        } else if std.bytes.eq(r.0, CONTEXT) && (o.selinux ?? false) {
+            let value = r.1[0..std.bytes.find_byte(r.1, 0, r.1.len(), 0)].to_vec()
+            value.push(0)
+            context = .Some(Attribute { what: .Context, value })
+        }
+    }
+    if o.acls ?? false {
+        out.push(access)
+        if directory { out.push(default) }
+    }
+    if context.take() is .Some(c) { out.push(c) }
+    out
+}
+
+/// Whether a member has attributes that may be set before its mode.
+pub fn has_named(o: btar.options.Options, records: Vec<(Vec<u8>, Vec<u8>)>) -> bool {
+    if !(o.xattrs ?? false) { return false }
+    for r in records { if std.bytes.starts_with(r.0, NAMED) { return true } }
+    false
+}
+
+/// What a long listing shows after the mode: whether there's more to know. Zero if nobody asked.
+pub fn mark(o: btar.options.Options, records: Vec<(Vec<u8>, Vec<u8>)>) -> u8 {
+    if !wanted(o) { return 0 }
+    let mark: u8 = ' '
+    for r in records {
+        if r.1.len() > 0 && (o.acls ?? false) && (std.bytes.eq(r.0, ACCESS) || std.bytes.eq(r.0, DEFAULT)) { return '+' }
+        if (o.selinux ?? false) && std.bytes.eq(r.0, CONTEXT) { mark = '.' }
+        if mark == ' ' && (o.xattrs ?? false) && std.bytes.starts_with(r.0, NAMED) && picks(o, decoded(r.0), false) { mark = '*' }
+    }
+    mark
+}
+
+/// Append lines with all there is to know.
+pub fn describe(o: btar.options.Options, records: Vec<(Vec<u8>, Vec<u8>)>, mut out: std.bytes.Bytes) {
+    if o.selinux ?? false {
+        for r in records { if std.bytes.eq(r.0, CONTEXT) { out.push_str("  s: "); out.push_bytes(r.1[0..std.bytes.find_byte(r.1, 0, r.1.len(), 0)]); out.push_byte('\n') } }
+    }
+    if o.acls ?? false {
+        let lists: u64 = 0
+        for key in [ACCESS, DEFAULT] { for r in records {
+            if r.1.len() == 0 || !std.bytes.eq(r.0, key) { continue }
+            out.push_str(if lists == 0 { "  a: " } else { "," })
+            lists += 1
+            let from: u64 = 0
+            let all = std.bytes.find_byte(r.1, 0, r.1.len(), 0)
+            while from < all {
+                let end = from
+                while end < all && r.1[end] != ',' && r.1[end] != '\n' { end += 1 }
+                if end == from { break }
+                if from > 0 { out.push_byte(',') }
+                if std.bytes.eq(key, DEFAULT) { out.push_str("default:") }
+                out.push_bytes(r.1[from..end])
+                from = end + 1
+            }
+        } }
+        if lists > 0 { out.push_byte('\n') }
+    }
+    if o.xattrs ?? false {
+        for r in records {
+            if !std.bytes.starts_with(r.0, NAMED) { continue }
+            let name = decoded(r.0)
+            if !picks(o, name, false) { continue }
+            out.push_str("  x: ${r.1.len()} ")
+            out.push_bytes(name)
+            out.push_byte('\n')
+        }
+    }
+}
+
+// Access control lists: as the system has them, that's a version and then entries of a tag, a mode
+// and a number.
+
+const OWNER: u32 = 1
+const USER: u32 = 2
+const OWNERS: u32 = 4
+const GROUP: u32 = 8
+const MASK: u32 = 16
+const OTHER: u32 = 32
+const NOBODY: u32 = 0xffff_ffff
+
+@derive(Copy)
+priv struct Entry { tag: u32, bits: u32, id: u32 = NOBODY }
+
+priv fn packed(entries: Vec<Entry>) -> Vec<u8> {
+    let out: Vec<u8> = [2, 0, 0, 0]
+    for e in entries {
+        for v in [e.tag, e.bits] { out.push((v & 0xff).to_u8()); out.push((v >> 8 & 0xff).to_u8()) }
+        for i in 0..4u32 { out.push((e.id >> (8 * i) & 0xff).to_u8()) }
+    }
+    out
+}
+
+/// The list that says what `mode` does.
+priv fn of_mode(mode: u32) -> Vec<u8> {
+    packed([Entry { tag: OWNER, bits: mode >> 6 & 7 }, Entry { tag: OWNERS, bits: mode >> 3 & 7 }, Entry { tag: OTHER, bits: mode & 7 }])
+}
+
+/// A list as text, an entry a line.
+priv fn text_of(list: [u8], numeric: bool) -> Vec<u8> needs { btar.sys.Sys } {
+    let out: Vec<u8> = []
+    let i: u64 = 4
+    while i + 8 <= list.len() {
+        let id: u32 = 0
+        for k in 0..4u64 { id |= list[i + 4 + k].to_u32() << (8 * k).to_u32() }
+        let tag = list[i].to_u32()
+        let bits = list[i + 2]
+        out.push_bytes(match tag { OWNER | USER => "user:", OWNERS | GROUP => "group:", MASK => "mask:", _ => "other:" })
+        if tag == USER || tag == GROUP {
+            let name: Vec<u8> = if numeric { [] } else { btar.sys.name_of(id, tag == GROUP) }
+            if name.len() > 0 { out.push_bytes(name) } else { out.push_bytes("$id") }
+        }
+        out.push(':')
+        out.push(if bits & 4 != 0 { 'r' } else { '-' })
+        out.push(if bits & 2 != 0 { 'w' } else { '-' })
+        out.push(if bits & 1 != 0 { 'x' } else { '-' })
+        out.push('\n')
+        i += 8
+    }
+    if numeric && out.len() > 0 { out.truncate(out.len() - 1) }
+    out
+}
+
+/// The list in `text`, or an error. An empty text says nothing.
+priv fn parsed(text: Vec<u8>, mut known: Map<Vec<u8>, (Vec<u8>, i32)>) -> (Vec<u8>, i32) needs { btar.sys.Sys } {
+    let i = known.index_of_slice(text) ?? std.u64.MAX
+    if i != std.u64.MAX { let v = known.values_view()[i]; return (v.0.clone(), v.1) }
+    let end = std.bytes.find_byte(text, 0, text.len(), 0)
+    let v: (Vec<u8>, i32) = if end == 0 { (packed([]), 0) } else { try { (parse(text[0..end])?, 0) } catch { std.os.Errno { code } => ([], code) } }
+    known.insert(text.clone(), (v.0.clone(), v.1))
+    v
+}
+
+@inline
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == 9 || c == 13 }
+
+@inline
+priv fn is_space(c: u8) -> bool { is_blank(c) || c == 10 }
+
+/// Read a list as libacl does. It knows short forms, comments after entries, and empty lines.
+priv fn parse(text: [u8]) -> Vec<u8> needs { btar.sys.Sys } fails { std.os.Errno } {
+    let bad = std.os.Errno { code: std.os.EINVAL }
+    // Some write the number of the user or group after an entry.
+    let d: Vec<u8> = []
+    let colons: u64 = 0
+    for c in text {
+        if c == ',' || c == '\n' { colons = 0 } else if c == ':' { colons += 1 }
+        if colons < 3 { d.push(c) }
+    }
+    let all: Vec<Entry> = []
+    let i: u64 = 0
+    while i < d.len() && is_space(d[i]) { i += 1 }
+    loop {
+        if i >= d.len() { break }
+        let word: [u8] = match d[i] { 'u' => b"user", 'g' => b"group", 'm' => b"mask", 'o' => b"other", _ => fail bad }
+        let person = d[i] == 'u' || d[i] == 'g'
+        let group = d[i] == 'g'
+        i += if std.bytes.starts_with(d[i..d.len()], word) { word.len() } else { 1 }
+        while i < d.len() && is_space(d[i]) { i += 1 }
+        if i < d.len() && d[i] == ':' { i += 1 }
+        let e = Entry { tag: if person { if group { OWNERS } else { OWNER } } else if word[0] == 'm' { MASK } else { OTHER }, bits: 0 }
+        if person {
+            let first = i
+            while i < d.len() && is_space(d[i]) { i += 1 }
+            let end = i
+            while end < d.len() && std.bytes.find_byte(b":,\n\r", 0, 4, d[end]) == 4 { end += 1 }
+            if end == i && (end == d.len() || d[end] != ':') { fail bad }
+            if end > first {
+                e.tag = if group { GROUP } else { USER }
+                let name = unescaped(d[i..end])
+                e.id = if number(name) is .Some(n) { n } else if btar.sys.id_of(name, group) is .Some(n) { n } else { fail std.os.Errno { code: if group { std.os.EINVAL } else { std.os.ENOMEM } } }
+            }
+            i = end
+        } else {
+            while i < d.len() && is_space(d[i]) { i += 1 }
+        }
+        if i < d.len() && d[i] == ':' { i += 1 } else if person { fail bad }
+        let from = i
+        while i < d.len() && i < from + 3 {
+            let bit: u32 = match d[i] { 'r' => 4, 'w' => 2, 'x' => 1, '-' => 0, _ => break }
+            if e.bits & bit != 0 { fail bad }
+            e.bits |= bit
+            i += 1
+        }
+        if i == from { fail bad }
+        all.push(e)
+        let after = i
+        while i < d.len() && is_blank(d[i]) { i += 1 }
+        if i > after && i < d.len() && d[i] != ',' && d[i] != '\n' && d[i] != '#' { fail bad }
+        while i < d.len() && is_space(d[i]) { i += 1 }
+        if i < d.len() && d[i] == ',' { i += 1 }
+        while i < d.len() && is_space(d[i]) { i += 1 }
+        if i < d.len() && d[i] == '#' {
+            while i < d.len() && d[i] != '\n' { i += 1 }
+            if i == d.len() { break }
+            while i < d.len() && is_space(d[i]) { i += 1 }
+            // Another entry has to follow the line.
+            if i == d.len() { fail bad }
+        }
+    }
+    if all.len() == 0 { fail bad }
+    all.sort_by { (x: Entry, y: Entry) -> std.Ordering => (x.tag.to_u64() << 32 | x.id.to_u64()).cmp(y.tag.to_u64() << 32 | y.id.to_u64()) }
+    packed(all)
+}
+
+/// A name whose odd characters are written as `\NNN`.
+priv fn unescaped(name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < name.len() {
+        if name[i] == '\\' && i + 3 < name.len() {
+            let v: u32 = 0
+            let fine = true
+            for k in 1..4u64 { let c = name[i + k]; if c >= '0' && c <= '7' { v = v * 8 + (c - '0').to_u32() } else { fine = false } }
+            if fine { out.push((v & 0xff).to_u8()); i += 4; continue }
+        }
+        out.push(name[i])
+        i += 1
+    }
+    out
+}
+
+/// A number as C has it: decimal, or in base 8 or 16. What's too large for the system is cut.
+priv fn number(text: [u8]) -> Option<u32> {
+    let i: u64 = 0
+    while i < text.len() && is_space(text[i]) { i += 1 }
+    let negative = i < text.len() && text[i] == '-'
+    if i < text.len() && (text[i] == '-' || text[i] == '+') { i += 1 }
+    let base: u64 = 10
+    if i + 1 < text.len() && text[i] == '0' {
+        if text[i + 1] == 'x' || text[i + 1] == 'X' { base = 16; i += 2 } else { base = 8 }
+    }
+    if i >= text.len() { return .None }
+    let v: u64 = 0
+    for c in text[i..text.len()] {
+        let digit: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { 16 }
+        if digit >= base { return .None }
+        v = if v > (std.i64.MAX.to_u64() - digit) / base { std.i64.MAX.to_u64() } else { v * base + digit }
+    }
+    // Ones below 0 are what they'd be in 16 bits.
+    .Some((if negative { (0x1_0000 - (v & 0xffff)) & 0xffff } else { v & 0xffff_ffff }).to_u32())
+}
+
+/// What the header of a file says about its attributes. It's open as `fd`, or called `path`, with a
+/// NUL at the end. `texts` has the lists that were seen before.
+pub fn of_file(o: btar.options.Options, fd: i32, path: [u8], follow: bool, mode: u32, mut texts: Map<Vec<u8>, Vec<u8>>, mut room: Vec<u8>) -> Vec<(Vec<u8>, Vec<u8>)> needs { btar.sys.Sys } {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    if !std.os.linux() { return out }
+    if room.len() == 0 { room = std.Vec.zeroed_u8(MOST) }
+    let kind = mode & 0o170000
+    let got = if fd >= 0 { btar.sys.Sys.flistxattr(fd, mut room) ?? 0 } else if follow { btar.sys.Sys.listxattr(path, mut room) ?? 0 } else { btar.sys.Sys.llistxattr(path, mut room) ?? 0 }
+    let names = room[0..got.to_u64()].to_vec()
+    if (o.acls ?? false) && kind != 0o120000 && names.len() > 0 {
+        let some = [false, false]
+        let i: u64 = 0
+        while i < names.len() {
+            let end = std.bytes.find_byte(names, i, names.len(), 0)
+            if std.bytes.eq(names[i..end], b"system.posix_acl_access") { some[0] = true }
+            if std.bytes.eq(names[i..end], b"system.posix_acl_default") { some[1] = true }
+            i = end + 1
+        }
+        if some[0] || some[1] {
+            let list: Vec<u8> = if some[0] { value(fd, path, follow, SYSTEM_ACCESS, mut room) ?? [] } else { [] }
+            if list.len() == 0 { list = of_mode(mode) }
+            out.push((ACCESS.to_vec(), written(list, o.numeric_owner, mut texts)))
+        }
+        if some[1] && kind == 0o040000 {
+            if value(fd, path, follow, SYSTEM_DEFAULT, mut room) is .Some(list) { out.push((DEFAULT.to_vec(), written(list, o.numeric_owner, mut texts))) }
+        }
+    }
+    if o.selinux ?? false {
+        if value(fd, path, follow, SYSTEM_CONTEXT, mut room) is .Some(v) { out.push((CONTEXT.to_vec(), v[0..std.bytes.find_byte(v, 0, v.len(), 0)].to_vec())) }
+    }
+    if o.xattrs ?? false {
+        let i: u64 = 0
+        while i < names.len() {
+            let end = std.bytes.find_byte(names, i, names.len(), 0)
+            if end == names.len() { break }
+            if picks(o, names[i..end], true) {
+                if value(fd, path, follow, names[i..end + 1], mut room) is .Some(v) { out.push((encoded(names[i..end]), v)) }
+            }
+            i = end + 1
+        }
+    }
+    out
+}
+
+/// The text of `list`, which many files may have.
+priv fn written(list: Vec<u8>, numeric: bool, mut texts: Map<Vec<u8>, Vec<u8>>) -> Vec<u8> needs { btar.sys.Sys } {
+    let i = texts.index_of_slice(list) ?? std.u64.MAX
+    if i != std.u64.MAX { return texts.values_view()[i].clone() }
+    let text = text_of(list, numeric)
+    texts.insert(list.clone(), text.clone())
+    text
+}
+
+priv fn value(fd: i32, path: [u8], follow: bool, name: [u8], mut room: Vec<u8>) -> Option<Vec<u8>> needs { btar.sys.Sys } {
+    if !std.os.linux() { return .None }
+    try {
+        let got = if fd >= 0 { btar.sys.Sys.fgetxattr(fd, name, mut room)? } else if follow { btar.sys.Sys.getxattr(path, name, mut room)? } else { btar.sys.Sys.lgetxattr(path, name, mut room)? }
+        .Some(room[0..got.to_u64()].to_vec())
+    } catch { std.os.Errno { .. } => .None }
+}
+
+/// Which attributes to set now.
+@derive(Copy, Eq)
+pub enum When { Always, Early, Late }
+
+/// Whether changing its owner or contents takes this from a file.
+priv fn is_fragile(a: Attribute) -> bool { std.bytes.eq(a.name, b"security.capability\0") }
+
+/// Give a file its attributes. It's open as `fd`, or called `path`. Messages call it `name`. `Early`
+/// are those that don't suffer from what is still to be done to it, and `Late` the others.
+pub fn give(all: [Attribute], fd: i32, path: [u8], symbolic: bool, mode: u32, name: [u8], when: When, warnings: u64) needs { btar.sys.Sys, btar.report.Report } {
+    for a in all {
+        let early = a.what is .Named && !is_fragile(a)
+        if when is .Early && !early || when is .Late && early { continue }
+        match a.what {
+            .Named => put(fd, path, symbolic, a.name, a.value, if symbolic { "lsetxattr" } else { "setxattrat" }, "'${std.text.from_utf8_lossy(a.name[0..a.name.len() - 1])}' extended attribute", name, warnings, false),
+            .Context => put(fd, path, symbolic, SYSTEM_CONTEXT, a.value, if symbolic { "lsetfileconat" } else { "setfileconat" }, "SELinux context", name, warnings, false),
+            .Access | .Default => {
+                if symbolic { continue }
+                if a.wrong != 0 { btar.report.note(btar.report.about(name, ": Warning: Cannot acl_from_text: ${btar.sys.message(a.wrong)}").view_of()); continue }
+                let empty = a.value.len() == 0
+                if a.what is .Access { put(fd, path, false, SYSTEM_ACCESS, if empty { of_mode(mode) } else { a.value }, "acl_set_file_at", "POSIX ACLs", name, warnings, empty) }
+                else if empty { drop_default(fd, path) }
+                else { put(fd, path, false, SYSTEM_DEFAULT, a.value, "acl_set_file_at", "POSIX ACLs", name, warnings, false) }
+            }
+        }
+    }
+}
+
+/// Set an attribute, and say so if that fails. With `quiet`, it's no loss where there are none.
+priv fn put(fd: i32, path: [u8], symbolic: bool, key: [u8], value: Vec<u8>, how: str, what: str, name: [u8], warnings: u64, quiet: bool) needs { btar.sys.Sys, btar.report.Report } {
+    if !std.os.linux() { return }
+    let _ = symbolic
+    let failed = try { let _ = if fd >= 0 { btar.sys.Sys.fsetxattr(fd, key, value, 0)? } else { btar.sys.Sys.lsetxattr(path, key, value, 0)? }; return } catch { e => e }
+    if quiet && failed.code == std.os.ENOTSUP || warnings & btar.warnings.XATTR_WRITE == 0 { return }
+    let out = std.bytes.Bytes.new()
+    out.push_str("$how: Cannot set $what for file '")
+    out.push_bytes(name)
+    out.push_str("': ")
+    out.push_str(btar.sys.message(failed.code))
+    btar.report.note(out.view_of())
+}
+
+/// Have a new directory go by its mode only, whatever the one it's in has for it.
+pub fn clear(path: [u8], mode: u32) needs { btar.sys.Sys } {
+    if !std.os.linux() { return }
+    let _ = btar.sys.Sys.lsetxattr(path, SYSTEM_ACCESS, of_mode(mode), 0) ?? 0
+    drop_default(-1, path)
+}
+
+priv fn drop_default(fd: i32, path: [u8]) needs { btar.sys.Sys } {
+    if !std.os.linux() { return }
+    let _ = if fd >= 0 { btar.sys.Sys.fremovexattr(fd, SYSTEM_DEFAULT) ?? 0 } else { btar.sys.Sys.lremovexattr(path, SYSTEM_DEFAULT) ?? 0 }
+}
+
+test "access control lists" {
+    provide { btar.sys.System } {
+        let known: Map<Vec<u8>, (Vec<u8>, i32)> = Map.new()
+        let (list, wrong) = parsed(b"o::r,u::rw #x\ng::r-x , m:rwx\nuser:0x10:r--:5,user:7:---".to_vec(), mut known)
+        assert wrong == 0
+        assert std.bytes.eq(text_of(list, true), b"user::rw-\nuser:7:---\nuser:16:r--\ngroup::r-x\nmask::rwx\nother::r--")
+        for bad in [b"x".to_vec(), b"group:rw-".to_vec(), b"user::r #x\n,other::r".to_vec(), b"user::".to_vec(), b"user::rw-x".to_vec(), b",user::r".to_vec(), b"user::r,,other::r".to_vec(), b"mask:1:r".to_vec()] {
+            assert parsed(bad, mut known).1 == std.os.EINVAL
+        }
+    }
+}

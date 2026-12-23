@@ -12,6 +12,8 @@ pub struct Line {
     pub block: u64 = 0
     /// Where in the file a continued member goes on.
     pub offset: u64 = 0
+    /// See `btar.attributes.mark`.
+    pub mark: u8 = 0
 }
 
 /// Writes lines whose columns only ever get wider.
@@ -41,6 +43,7 @@ pub fn Lister.push(mut s: Lister, mut out: std.bytes.Bytes, m: Line) needs { bta
         return
     }
     push_mode(mut out, m.meta.kind, m.meta.mode)
+    if m.mark != 0 { out.push_byte(m.mark) }
     out.push_byte(' ')
     let from = out.len()
     if m.user.len() > 0 && !s.numeric { out.push_bytes(m.user) } else { out.push_str("${m.meta.uid}") }

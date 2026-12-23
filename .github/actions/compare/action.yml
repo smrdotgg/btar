@@ -13,7 +13,7 @@ runs:
     # The runner's own may lack fixes that Ubuntu made since.
     - if: runner.os == 'Linux'
       shell: bash
-      run: sudo apt-get install -yq tar pigz zstd && tar --version | head -1 && dpkg -s tar | grep ^Version
+      run: sudo apt-get update -q && sudo apt-get install -yq tar pigz zstd && tar --version | head -1 && dpkg -s tar | grep ^Version
     - shell: bash
       env:
         BTAR: ${{ inputs.btar }}
@@ -24,5 +24,11 @@ runs:
           python3 tests/$t.py "$BTAR" "$gnu" > $t.out 2>&1 || failed=1
           echo "$t: $(tail -1 $t.out)"
         done
+        if [ "$RUNNER_OS" = Linux ]; then
+          python3 tests/attributes.py "$BTAR" "$gnu" > attributes.out 2>&1 || failed=1
+          # What only root may set.
+          sudo python3 tests/attributes.py "$BTAR" "$gnu" > attributes-root.out 2>&1 || failed=1
+          tail -qn 1 attributes.out attributes-root.out
+        fi
         if [ $failed = 1 ]; then for t in *.out; do echo "::group::$t"; head -c 60000 $t; echo "::endgroup::"; done; fi
         exit $failed

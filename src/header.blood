@@ -32,6 +32,8 @@ pub struct Names {
     pub group: [u8]
     /// Whether another record has the member's real name, so that this one may be cut short.
     pub passing: bool = false
+    /// Records about the attributes of its file.
+    pub attributes: [(Vec<u8>, Vec<u8>)]
 }
 
 pub struct Writer {
@@ -209,7 +211,7 @@ pub fn Writer.push_sparse(w: Writer, mut out: btar.buffer.Buffer, m: Meta, n: Na
     }
     // Those who don't know about the records shouldn't take it for the file.
     let name = if version.0 > 0 || version.1 > 0 { w.named(b"%d/GNUSparseFile.%p/%f", n.plain) } else { n.member.to_vec() }
-    let complaint = w.push(mut out, meta, Names { member: name, plain: n.plain, link: n.link, user: n.user, group: n.group, passing: version.0 > 0 }, records)?
+    let complaint = w.push(mut out, meta, Names { member: name, plain: n.plain, link: n.link, user: n.user, group: n.group, passing: version.0 > 0, attributes: n.attributes }, records)?
     if map.len() > 0 {
         out.push_bytes(map)
         out.pad()
@@ -368,6 +370,7 @@ priv fn Writer.extended(w: Writer, mut out: btar.buffer.Buffer, m: Meta, n: Name
     w.add(mut text, b"ctime", time_text(m.ctime))
     if n.user.len() > 32 || !is_ascii(n.user) { w.add(mut text, b"uname", n.user) }
     if n.group.len() > 32 || !is_ascii(n.group) { w.add(mut text, b"gname", n.group) }
+    for r in n.attributes { w.add(mut text, r.0, r.1) }
     if text.len() == 0 { return }
     push_reversed(mut text, w.pax.each)
     w.pax_block(mut out, 'x', w.pax_name(n.plain), w.pax.mtime ?? m.stamp, text)

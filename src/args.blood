@@ -224,6 +224,8 @@ priv struct Parser {
     /// Times that were put in words: the option, the words, and what they mean.
     times: Vec<(str, Vec<u8>, btar.dates.Time)>
     pax_given: bool
+    /// Whether any option is about attributes, even if a later one took it back.
+    attributes_given: bool = false
     /// Whether there was a list of names, even an empty one.
     listed: bool
     /// Lists being read, to notice one that includes itself.
@@ -918,16 +920,17 @@ priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: s
             if p.o.backup is .None { p.o.backup = .Existing; p.control = true }
         }
         "interactive" => p.o.interactive = true,
-        "acls" => p.o.acls = .Some(true),
+        "acls" => { p.o.acls = .Some(true); p.attributes_given = true }
         "no-acls" => p.o.acls = .Some(false),
-        "selinux" => p.o.selinux = .Some(true),
+        "selinux" => { p.o.selinux = .Some(true); p.attributes_given = true }
         "no-selinux" => p.o.selinux = .Some(false),
-        "xattrs" => p.o.xattrs = .Some(true),
+        "xattrs" => { p.o.xattrs = .Some(true); p.attributes_given = true }
         "no-xattrs" => p.o.xattrs = .Some(false),
         "xattrs-include" | "xattrs-exclude" => {
             let pattern = btar.glob.Pattern { text: v, flags: btar.glob.Flags { wildcards: true, anchored: true, slash: true, recursive: false } }
             if name == "xattrs-include" { p.o.xattrs_include.push(pattern) } else { p.o.xattrs_exclude.push(pattern) }
             p.o.xattrs = .Some(true)
+            p.attributes_given = true
         }
 
         // What is said.
@@ -1036,9 +1039,12 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys, s
         if m is .Concatenate { fail usage(b"Cannot concatenate compressed archives") }
     }
     if p.pax_given && !(p.o.format is .Pax | .Default) && writes { fail usage(b"--pax-option can be used only on POSIX archives") }
+    if !(p.o.format is .Pax | .Default) && writes {
+        for (asked, what) in [(p.o.acls, "acls"), (p.o.selinux, "selinux"), (p.o.xattrs, "xattrs")] { if asked ?? false { fail usage("--$what can be used only on POSIX archives") } }
+    }
     if p.o.pax.global.len() > 0 && m is .Append | .Update { fail usage(b"can't update global extended header record") }
     if p.o.format is .Default {
-        let more = p.pax_given || (p.o.acls ?? false) || (p.o.selinux ?? false) || (p.o.xattrs ?? false)
+        let more = p.pax_given || p.attributes_given
         if more { p.o.format = .Pax }
     }
     if m is .Create && p.o.label.is_some() && p.o.format is .V7 | .Ustar {
@@ -1066,7 +1072,7 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys, s
         }
     }
     // Better none than one that lacks what was asked for.
-    let missing = if p.o.incremental { "Incremental archives" } else if p.o.multi_volume { "Archives of several volumes" } else if (p.o.xattrs ?? false) || (p.o.acls ?? false) || (p.o.selinux ?? false) { "Extended attributes" } else { "" }
+    let missing = if p.o.incremental { "Incremental archives" } else if p.o.multi_volume { "Archives of several volumes" } else { "" }
     if missing != "" { fail btar.report.fatal("$missing aren't supported yet") }
     if !p.o.force_local {
         for a in p.o.archives { if is_remote(a) { fail btar.report.fatal(btar.report.plainly(a, ": Archives on other machines aren't supported yet. With --force-local, this is a file here").view_of()) } }

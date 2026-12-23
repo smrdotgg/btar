@@ -26,6 +26,7 @@ priv struct Late {
     base: u32
     depth: u32
     wanted: btar.place.Wanted
+    more: btar.crew.Part
     made: btar.place.Made
     void: bool = false
 }
@@ -38,6 +39,7 @@ priv struct Held {
     target: btar.crew.Part
     hard: bool
     wanted: btar.place.Wanted
+    more: btar.crew.Part
     void: bool = false
 }
 
@@ -56,6 +58,7 @@ priv struct Flowing {
     base: u32
     own: u64
     wanted: btar.place.Wanted
+    more: Vec<btar.attributes.Attribute>
     flow: btar.members.Flow
     /// Whether its contents are far ahead in the archive. If so, `at` is where the rest of them
     /// start, `left` how much that is, and `to` where in the file it belongs.
@@ -126,13 +129,20 @@ pub struct Planner {
     priv doubt: Option<Doubt> = .None
     priv directories: Vec<Late> = []
     priv held: Vec<Held> = []
-    /// Names for both.
+    /// Names and attributes for both.
     priv text: Vec<u8> = []
+    priv attributes: Vec<btar.attributes.Attribute> = []
+    /// What the file at hand is to get.
+    priv more: Vec<btar.attributes.Attribute> = []
+    /// Access control lists seen so far.
+    priv lists: Map<Vec<u8>, (Vec<u8>, i32)>
     priv users: Vec<(Vec<u8>, u32)> = []
     priv groups: Vec<(Vec<u8>, u32)> = []
     priv said_contiguous: bool = false
     /// Whether that was said about the member at hand.
     priv told: bool = false
+    /// How much of the member's name is there because of `--one-top-level`.
+    priv added: u64 = 0
     /// The file that's being written, if there is one, and how many there were.
     priv flowing: Vec<Flowing> = []
     priv flowed: u64 = 0
@@ -159,7 +169,7 @@ pub fn Planner.new(move reader: btar.members.Reader, o: btar.options.Options, ru
     for i in 0..picker.bases.len() { entered.push(i == 0) }
     Planner {
         reader, picker, entered, answers: if o.interactive && o.mode is .Extract { .Some(btar.archive.answers(o)?) } else { .None }, o: o.clone(), rules: rules.clone(), namer: btar.names.Namer.new(o),
-        lister: btar.listing.Lister.of(o, o.verbose > 1), m: btar.members.Member.new(), job: btar.crew.Job { id: 0 }, seen: Map.new(),
+        lister: btar.listing.Lister.of(o, o.verbose > 1), m: btar.members.Member.new(), job: btar.crew.Job { id: 0 }, seen: Map.new(), lists: Map.new(),
         folds: std.os.macos() && btar.sys.Sys.pathconf(b".\0", 11) == 0,
     }
 }
@@ -312,8 +322,9 @@ priv fn Planner.choose(mut p: Planner) -> bool needs { Planning } fails { btar.r
         if p.o.verify { out.push_str("Verify ") }
         p.lister.push(mut out, btar.listing.Line {
             meta: p.m.meta, user: p.m.user.clone(), group: p.m.group.clone(), name: if p.o.show_transformed { p.name.clone() } else { p.m.name.clone() },
-            link: p.link.clone(), block: p.m.header_at / BLOCK + (if p.o.verify { 0 } else { 1 }), offset: p.m.offset,
+            link: p.link.clone(), block: p.m.header_at / BLOCK + (if p.o.verify { 0 } else { 1 }), offset: p.m.offset, mark: btar.attributes.mark(p.o, p.m.records),
         })
+        if p.o.verbose > 2 { btar.attributes.describe(p.o, p.m.records, mut out) }
         btar.report.Report.print(out.view_of())
         if p.lister.long && p.lister.indent() != p.job.indent {
             p.give_away()
@@ -328,7 +339,9 @@ priv fn Planner.choose(mut p: Planner) -> bool needs { Planning } fails { btar.r
     }
     if p.o.top_level is .Some(top) {
         let compare = p.o.mode is .Compare
+        let before = p.name.len()
         p.name = if compare { within(top, p.name) } else { below(top, p.name) }
+        p.added = p.name.len().saturating_sub(before)
         if kind == '1' { p.link = if compare { within(top, p.link) } else { below(top, p.link) } }
     }
     true
@@ -452,6 +465,7 @@ priv fn Planner.deal(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
     if kind == '2' && p.leads_out() { return p.hold(path, base, k.own, lead, before, btar.sys.cpath(p.link), false, wanted) }
     p.follow(k.own, path, lead, before)
     let t = btar.crew.Task { what: .File, kind, base, wanted }
+    if p.more.len() > 0 && !clear { t.more = take_in(mut p.job.attributes, std.mem.take(mut p.more)) }
     match kind {
         '2' => p.job.tasks.push(btar.crew.Task { what: .Symlink, target: add(mut p.job.text, btar.sys.cpath(p.link)), path: add(mut p.job.text, path), ..t }),
         '3' | '4' | '6' => p.job.tasks.push(btar.crew.Task { what: .Node, path: add(mut p.job.text, path), major: (p.m.meta.major & 0xffff_ffff).to_u32(), minor: (p.m.meta.minor & 0xffff_ffff).to_u32(), ..t }),
@@ -643,7 +657,7 @@ priv fn Planner.hold(mut p: Planner, path: Vec<u8>, base: u32, own: u64, lead: L
         .Held => p.held[b.index.to_u64()].void = true,
     } }
     let index = p.held.len().to_u32()
-    p.held.push(Held { path: add(mut p.text, path), base, target: add(mut p.text, target), hard, wanted })
+    p.held.push(Held { path: add(mut p.text, path), base, target: add(mut p.text, target), hard, wanted, more: take_in(mut p.attributes, std.mem.take(mut p.more)) })
     let _ = p.seen.put(own, Seen { is: .Held, job: p.job.id, index })
     true
 }
@@ -704,6 +718,7 @@ priv fn Planner.look_at(mut p: Planner, path: Vec<u8>) needs { Planning } {
     } catch { e => if e.code == std.os.ENOENT {
         let base = std.num.min<u64>(p.picker.bases[p.at.to_u64()].len(), path.len() - 1)
         let made = try { btar.sys.Sys.mkdirat(btar.sys.AT_FDCWD, path, 0o777 & ~p.rules.umask)? == 0 } catch { std.os.Errno { .. } => false }
+        if made && p.rules.lists { btar.attributes.clear(path, 0o777 & ~p.rules.umask) }
         if made && p.o.verbose > 1 { btar.place.creating(path[base..path.len() - 1], p.rules) }
     } }
 }
@@ -731,7 +746,7 @@ priv fn Planner.directory(mut p: Planner, path: Vec<u8>, base: u32, own: u64, le
             p.directories[earlier.to_u64()].void = true
         }
         index = p.directories.len().to_u32()
-        p.directories.push(Late { path: add(mut p.text, path), base, depth: depth_of(path), wanted, made })
+        p.directories.push(Late { path: add(mut p.text, path), base, depth: depth_of(path), wanted, more: take_in(mut p.attributes, std.mem.take(mut p.more)), made })
     }
     p.led = 0
     let _ = p.seen.put(own, Seen { is: .Directory, index })
@@ -745,7 +760,20 @@ priv fn Planner.wanted(mut p: Planner) -> btar.place.Wanted needs { btar.sys.Sys
         w.uid = uid
         w.gid = gid
     }
+    p.more.clear()
+    w.added = p.added.to_u32()
+    if btar.attributes.wanted(p.o) {
+        p.more = btar.attributes.of_member(p.o, p.m.records, p.m.meta.kind == '5' || p.m.meta.kind == 'D', mut p.lists)
+        w.first = btar.attributes.has_named(p.o, p.m.records)
+    }
     w
+}
+
+/// Put `some` at the end of `all`.
+priv fn take_in(mut all: Vec<btar.attributes.Attribute>, move some: Vec<btar.attributes.Attribute>) -> btar.crew.Part {
+    let from = all.len().to_u32()
+    for a in move some { all.push(a) }
+    btar.crew.Part { from, to: all.len().to_u32() }
 }
 
 /// The user and the group of the member at hand. Those with names that are known here have the
@@ -785,7 +813,7 @@ pub fn Planner.cast(mut p: Planner) needs { btar.report.Report } {
         p.said_contiguous = true
     } else if p.o.warnings & btar.warnings.UNKNOWN_CAST != 0 {
         // GNU tar takes this for an error when it compares.
-        btar.report.Report.say(if compare { .Failure } else { .Note }, btar.report.about(p.name, ": Unknown file type '${std.text.from_utf8_lossy([kind])}', ${if compare { "diffed" } else { "extracted" }} as normal file").view_of())
+        btar.report.Report.say(if compare { .Failure } else { .Note }, btar.report.about(p.name[p.added..p.name.len()], ": Unknown file type '${std.text.from_utf8_lossy([kind])}', ${if compare { "diffed" } else { "extracted" }} as normal file").view_of())
     }
 }
 
@@ -794,7 +822,7 @@ priv fn Planner.begin(mut p: Planner, path: Vec<u8>, base: u32, own: u64, wanted
     if !btar.place.prepare(p.rules, path, base.to_u64(), wanted) { return }
     let .Some(fd) = btar.place.create(p.rules, path, base.to_u64(), wanted) else { return }
     if far { btar.sys.reserve(fd, 0, p.m.stored) }
-    let f = Flowing { fd, number: p.flowed + 1, path: path.clone(), base, own, wanted, flow: btar.members.Flow.new(), far, at: p.m.data_at, left: p.m.stored, first: 0 }
+    let f = Flowing { fd, number: p.flowed + 1, path: path.clone(), base, own, wanted, more: std.mem.take(mut p.more), flow: btar.members.Flow.new(), far, at: p.m.data_at, left: p.m.stored, first: 0 }
     p.flowed += 1
     if far {
         // What's left of the window is in the middle of this file.
@@ -849,6 +877,7 @@ priv fn Planner.flow(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
     }
     t.what = if p.flowing[0].flow.cut { .Close } else { .Finish }
     if p.m.sparse { t.size = p.m.meta.size }
+    t.more = take_in(mut p.job.attributes, std.mem.take(mut p.flowing[0].more))
     p.job.tasks.push(t)
     if t.far { p.job.since = .Some(p.flowing[0].first) }
     let _ = p.seen.put(p.flowing[0].own, Seen { is: .File, job: p.job.id })
@@ -871,7 +900,7 @@ priv fn Planner.stream(mut p: Planner, path: Vec<u8>, base: u64, wanted: btar.pl
     p.reader.source.keep = true
     if f.cut { btar.sys.close(fd); return }
     if p.m.sparse { try { let _ = btar.sys.Sys.ftruncate(fd, p.m.meta.size.to_i64())? } catch { e => btar.report.cannot("truncate", path[base..path.len() - 1], e) } }
-    btar.place.finish(p.rules, fd, path, base, wanted)
+    btar.place.finish(p.rules, fd, path, base, wanted, p.more)
 }
 
 /// Make the links that were held back, and give directories their modes and times.
@@ -880,7 +909,7 @@ pub fn Planner.settle(p: Planner) needs { Planning } {
         if h.void { continue }
         let path = h.path.of(p.text)
         let target = h.target.of(p.text)
-        if h.hard { btar.place.link(p.rules, path, h.base.to_u64(), target, false) } else { btar.place.symlink(p.rules, path, h.base.to_u64(), target, h.wanted) }
+        if h.hard { btar.place.link(p.rules, path, h.base.to_u64(), target, false) } else { btar.place.symlink(p.rules, path, h.base.to_u64(), target, h.wanted, h.more.among(p.attributes)) }
     }
     // The deepest come first: what's done to a directory may close it, and changes the one it's in.
     let order: Vec<u64> = []
@@ -888,6 +917,6 @@ pub fn Planner.settle(p: Planner) needs { Planning } {
     order.sort()
     for o in order {
         let d = p.directories[o & 0xffff_ffff]
-        { btar.place.settle_directory(p.rules, d.path.of(p.text), d.base.to_u64(), d.wanted, d.made) }
+        { btar.place.settle_directory(p.rules, d.path.of(p.text), d.base.to_u64(), d.wanted, d.made, d.more.among(p.attributes)) }
     }
 }

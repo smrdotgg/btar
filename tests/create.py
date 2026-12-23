@@ -6,6 +6,7 @@ usage: create.py BTAR [GNU_TAR] [-k TEXT]
 What both say and how they exit is compared too."""
 import concurrent.futures, os, re, shutil, subprocess, sys, tempfile
 
+from craft import settled
 from trees import TREES, make_sparse, write
 
 args = sys.argv[1:]
@@ -112,17 +113,6 @@ for i, text in enumerate((
 )):
     LISTS.append(text)
     CASES.append(["-cvf", "A", "-T", f"../lines{i}"])
-
-
-def settled(data):
-    """An archive without what depends on the process that made it."""
-    out = bytearray(data)
-    for m in re.finditer(rb"GNUSparseFile\.(\d+)", data):
-        out[m.start(1):m.end(1)] = b"P" * len(m[1])
-        block = m.start() // 512 * 512
-        if data[block + 257:block + 262] == b"ustar":
-            out[block + 148:block + 156] = bytes(8)
-    return bytes(out)
 
 
 def run(tool, case, n, which):

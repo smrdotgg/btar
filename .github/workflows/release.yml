@@ -40,6 +40,7 @@ jobs:
   test:
     needs: [linux, macos]
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { os: ubuntu-24.04, name: linux-x86_64 }
@@ -60,6 +61,7 @@ jobs:
   old:
     needs: linux
     strategy:
+      fail-fast: false
       matrix:
         image: ["ubuntu:20.04", "debian:10", "almalinux:8", "fedora:latest"]
     runs-on: ubuntu-24.04
@@ -69,7 +71,7 @@ jobs:
         with: { name: linux-x86_64, path: dist }
       - run: |
           tar -xzf dist/btar-linux-x86_64.tar.gz
-          docker run --rm -v "$PWD:/w" -w /w ${{ matrix.image }} sh -ec './btar --version; ./btar -czf /tmp/etc.tar.gz -C / etc; mkdir /tmp/x; ./btar -xzf /tmp/etc.tar.gz -C /tmp/x; diff -r --no-dereference /etc /tmp/x/etc'
+          docker run --rm -v "$PWD:/w" -w /w ${{ matrix.image }} sh -ec 'command -v diff || dnf install -yq diffutils; ./btar --version; ./btar -czf /tmp/etc.tar.gz -C / etc; mkdir /tmp/x; ./btar -xzf /tmp/etc.tar.gz -C /tmp/x; diff -r --no-dereference /etc /tmp/x/etc'
   publish:
     if: github.ref_type == 'tag'
     needs: [test, old]

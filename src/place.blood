@@ -12,6 +12,10 @@ pub struct Rules {
     pub umask: u32
     pub same_owner: bool
     pub same_permissions: bool
+    /// Whether that's what `-p` said, or what's usual for the user.
+    pub exact: bool
+    /// Whether access control lists are restored.
+    pub lists: bool
     pub touch: bool
     pub verbose: u64
     /// How far to the right it says that a directory is made.
@@ -36,7 +40,13 @@ pub struct Wanted {
     pub uid: u32
     pub gid: u32
     pub mtime: btar.dates.Time
+    /// Whether it gets attributes before its mode.
+    pub first: bool = false
+    /// How much of its name is there because of `--one-top-level`, which some messages leave out.
+    pub added: u32 = 0
 }
+
+priv fn Wanted.brief(w: Wanted, name: [u8]) -> [u8] from { name } { name[std.num.min<u64>(w.added.to_u64(), name.len())..name.len()] }
 
 /// What came of making a directory.
 @derive(Copy, Eq)
@@ -113,6 +123,7 @@ priv fn make_parents(r: Rules, path: [u8], base: u64, mut why: std.os.Errno) -> 
         p[i] = 0
         try {
             let _ = btar.sys.Sys.mkdirat(btar.sys.AT_FDCWD, p[0..i + 1], 0o777 & ~r.umask)?
+            if r.lists { btar.attributes.clear(p[0..i + 1], 0o777 & ~r.umask) }
             if r.verbose > 1 { creating(p[std.num.min<u64>(base, i)..i], r) }
         } catch { e => {
             let st = std.sys.zero_stat()
@@ -180,10 +191,11 @@ pub fn prepare(r: Rules, path: [u8], base: u64, w: Wanted) -> bool needs { Placi
 
 /// Create a file to write to.
 pub fn create(r: Rules, path: [u8], base: u64, w: Wanted) -> Option<i32> needs { Placing } {
-    let how = if r.existing is .Overwrite { std.os.O_TRUNC | std.os.o_nofollow() | std.os.O_NONBLOCK } else { std.os.O_EXCL }
+    let how = if r.existing is .Overwrite && !w.first { std.os.O_TRUNC | std.os.o_nofollow() | std.os.O_NONBLOCK } else { std.os.O_EXCL }
     let mode = r.mode(w.mode) & 0o777
     // Until it has the right owner, nobody else has any business with it.
     if r.same_owner && (w.uid != r.uid || w.gid != r.gid) { mode &= 0o700 }
+    if w.first { mode = 0o600 }
     let tries: u32 = 0
     loop {
         let failed = try { return .Some(btar.sys.Sys.openat(btar.sys.AT_FDCWD, path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_CLOEXEC | how, mode)?) } catch { e => e }
@@ -198,17 +210,19 @@ pub fn create(r: Rules, path: [u8], base: u64, w: Wanted) -> Option<i32> needs {
 }
 
 /// Give an open file all but its contents, and close it.
-pub fn finish(r: Rules, fd: i32, path: [u8], base: u64, w: Wanted) needs { Placing } {
+pub fn finish(r: Rules, fd: i32, path: [u8], base: u64, w: Wanted, more: [btar.attributes.Attribute]) needs { Placing } {
     let name = shown(path, base)
     let mode = r.mode(w.mode)
+    if more.len() > 0 { btar.attributes.give(more, fd, path, false, mode, w.brief(name), .Early, r.warnings) }
     if r.same_owner { try { let _ = btar.sys.Sys.fchown(fd, w.uid, w.gid)? } catch { e => no_owner(name, w, e) } }
-    if mode & 0o7000 != 0 || r.existing is .Overwrite || r.same_owner && (w.uid != r.uid || w.gid != r.gid) {
+    if mode & 0o7000 != 0 || w.first || r.existing is .Overwrite || r.same_owner && (w.uid != r.uid || w.gid != r.gid) {
         try { let _ = btar.sys.Sys.fchmod(fd, mode)? } catch { e => no_mode(name, mode, e) }
     }
     if !r.touch {
         odd_time(r, name, w.mtime)
         try { let _ = btar.sys.Sys.futimens(fd, times(w.mtime))? } catch { e => btar.report.cannot("utime", name, e) }
     }
+    if more.len() > 0 { btar.attributes.give(more, fd, path, false, mode, w.brief(name), .Late, r.warnings) }
     try { let _ = btar.sys.Sys.close(fd)? } catch { e => btar.report.cannot("close", name, e) }
 }
 
@@ -242,8 +256,8 @@ priv fn odd_time(r: Rules, name: [u8], t: btar.dates.Time) needs { btar.report.R
     btar.report.note(btar.report.plainly(name, ": time stamp $text is $sec.${std.text.from_utf8_lossy(digits[1..10])} s in the future").view_of())
 }
 
-/// Set owner, mode and time by name. For what can't be opened, or needn't be.
-priv fn settle(r: Rules, path: [u8], base: u64, w: Wanted, symbolic: bool) needs { Placing } {
+/// Set owner, mode, time and attributes by name. For what can't be opened, or needn't be.
+priv fn settle(r: Rules, path: [u8], base: u64, w: Wanted, symbolic: bool, more: [btar.attributes.Attribute]) needs { Placing } {
     let name = shown(path, base)
     if r.same_owner {
         try { let _ = btar.sys.Sys.fchownat(btar.sys.AT_FDCWD, path, w.uid, w.gid, std.os.AT_SYMLINK_NOFOLLOW)? } catch { e => no_owner(name, w, e) }
@@ -253,22 +267,23 @@ priv fn settle(r: Rules, path: [u8], base: u64, w: Wanted, symbolic: bool) needs
         odd_time(r, name, w.mtime)
         try { let _ = btar.sys.Sys.utimensat(btar.sys.AT_FDCWD, path, times(w.mtime), std.os.AT_SYMLINK_NOFOLLOW)? } catch { e => btar.report.cannot("utime", name, e) }
     }
+    if more.len() > 0 { btar.attributes.give(more, -1, path, symbolic, r.mode(w.mode), w.brief(name), .Always, r.warnings) }
 }
 
 /// The same for a symbolic link. On macOS, these have modes too.
-priv fn settle_link(r: Rules, path: [u8], base: u64, w: Wanted) needs { Placing } {
+priv fn settle_link(r: Rules, path: [u8], base: u64, w: Wanted, more: [btar.attributes.Attribute]) needs { Placing } {
     if std.os.macos() {
         try { let _ = btar.sys.Sys.fchmodat(btar.sys.AT_FDCWD, path, r.mode(w.mode), std.os.AT_SYMLINK_NOFOLLOW)? } catch { e => no_mode(shown(path, base), r.mode(w.mode), e) }
     }
-    settle(r, path, base, w, true)
+    settle(r, path, base, w, true, more)
 }
 
 /// Make a symbolic link to `target`, which ends with a NUL too. `held` is for one that comes after
 /// everything else, when complaints are about a file that would have held its place.
-pub fn symlink(r: Rules, path: [u8], base: u64, target: [u8], w: Wanted) needs { Placing } {
+pub fn symlink(r: Rules, path: [u8], base: u64, target: [u8], w: Wanted, more: [btar.attributes.Attribute]) needs { Placing } {
     let tries: u32 = 0
     loop {
-        let failed = try { let _ = btar.sys.Sys.symlinkat(target, btar.sys.AT_FDCWD, path)?; settle_link(r, path, base, w); return } catch { e => e }
+        let failed = try { let _ = btar.sys.Sys.symlinkat(target, btar.sys.AT_FDCWD, path)?; settle_link(r, path, base, w, more); return } catch { e => e }
         match recover(r, path, base, mut failed, mut tries) {
             .Again => {}
             .Skip => return,
@@ -328,11 +343,11 @@ priv fn same(a: [u8], b: [u8]) -> bool needs { btar.sys.Sys } {
 }
 
 /// Make a device or a FIFO.
-pub fn node(r: Rules, path: [u8], base: u64, kind: u8, major: u64, minor: u64, w: Wanted) needs { Placing } {
+pub fn node(r: Rules, path: [u8], base: u64, kind: u8, major: u64, minor: u64, w: Wanted, more: [btar.attributes.Attribute]) needs { Placing } {
     let bits: u32 = match kind { '3' => 0o020000, '4' => 0o060000, _ => 0o010000 }
     let tries: u32 = 0
     loop {
-        let failed = try { btar.sys.make_node(path, bits | (r.mode(w.mode) & (if r.same_owner { 0o700 } else { 0o7777 })), major, minor)?; settle(r, path, base, w, false); return } catch { e => e }
+        let failed = try { btar.sys.make_node(path, bits | (r.mode(w.mode) & (if r.same_owner { 0o700 } else { 0o7777 })), major, minor)?; settle(r, path, base, w, false, more); return } catch { e => e }
         match recover(r, path, base, mut failed, mut tries) {
             .Again => {}
             .Skip => return,
@@ -406,13 +421,14 @@ pub fn directory(r: Rules, path: [u8], base: u64, w: Wanted) -> Made needs { Pla
 /// `path` without slashes at its end, which would lead through a symbolic link.
 priv fn trimmed_path(path: [u8]) -> Vec<u8> { btar.sys.cpath(path[0..btar.names.trimmed(path[0..path.len() - 1])]) }
 
-/// Give a directory its owner, mode and time, now that nothing more happens in it.
-pub fn settle_directory(r: Rules, path: [u8], base: u64, w: Wanted, made: Made) needs { Placing } {
+/// Give a directory its owner, mode, time and attributes, now that nothing more happens in it.
+pub fn settle_directory(r: Rules, path: [u8], base: u64, w: Wanted, made: Made, more: [btar.attributes.Attribute]) needs { Placing } {
     let name = shown_trimmed(path, base)
     let mode = r.mode(w.mode)
     let now: Option<u32> = if made is .New { mode: m } { .Some(m) } else { .None }
-    let change = if now is .Some(m) { m != mode } else { true }
-    if !change && !r.same_owner {
+    // With `--acls`, its list is to see to a new one's mode.
+    let change = if now is .Some(m) { m != mode && !r.lists || r.exact } else { true }
+    if !change && !r.same_owner && more.len() == 0 {
         // Nothing but the time.
         if r.touch { return }
         odd_time(r, name, w.mtime)
@@ -425,8 +441,9 @@ pub fn settle_directory(r: Rules, path: [u8], base: u64, w: Wanted, made: Made) 
     }
     if fd < 0 {
         // It may be one that can't be read.
-        settle(r, path, base, w, true)
+        settle(r, path, base, w, true, [])
         try { let _ = btar.sys.Sys.fchmodat(btar.sys.AT_FDCWD, path, mode, 0)? } catch { e => no_mode(name, mode, e) }
+        btar.attributes.give(more, -1, path, false, mode, w.brief(name), .Always, r.warnings)
         return
     }
     if r.same_owner { try { let _ = btar.sys.Sys.fchown(fd, w.uid, w.gid)? } catch { e => no_owner(name, w, e) } }
@@ -434,6 +451,13 @@ pub fn settle_directory(r: Rules, path: [u8], base: u64, w: Wanted, made: Made) 
         odd_time(r, name, w.mtime)
         try { let _ = btar.sys.Sys.futimens(fd, times(w.mtime))? } catch { e => btar.report.cannot("utime", name, e) }
     }
-    try { let _ = btar.sys.Sys.fchmod(fd, mode)? } catch { e => no_mode(name, mode, e) }
+    // Users can only set attributes of what they may write to.
+    let shut = w.first && mode & 0o200 == 0
+    if change || r.same_owner { try { let _ = btar.sys.Sys.fchmod(fd, if shut { mode | 0o200 } else { mode })? } catch { e => no_mode(name, mode, e) } }
+    if more.len() > 0 { btar.attributes.give(more, fd, path, false, mode, w.brief(name), if shut { .Early } else { .Always }, r.warnings) }
+    if shut {
+        try { let _ = btar.sys.Sys.fchmod(fd, mode)? } catch { e => no_mode(name, mode, e) }
+        btar.attributes.give(more, fd, path, false, mode, w.brief(name), .Late, r.warnings)
+    }
     btar.sys.close(fd)
 }

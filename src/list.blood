@@ -33,8 +33,9 @@ pub fn list(o: btar.options.Options, move source: btar.source.Source, started: i
             out.clear()
             lister.push(mut out, btar.listing.Line {
                 meta: m.meta, user: m.user.clone(), group: m.group.clone(), name: if o.show_transformed { name.clone() } else { m.name.clone() },
-                link: link.clone(), block: m.header_at / 512, offset: m.offset,
+                link: link.clone(), block: m.header_at / 512, offset: m.offset, mark: btar.attributes.mark(o, m.records),
             })
+            if o.verbose > 1 { btar.attributes.describe(o, m.records, mut out) }
             btar.report.Report.print(out.view_of())
         } else {
             if picker.done(m.name) { early = true; break }

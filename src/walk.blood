@@ -67,6 +67,11 @@ pub struct Walker {
     priv ignored: Vec<btar.ignore.List>
     /// Whether something that the user agreed to isn't written yet.
     priv asked: bool
+    /// Records about the attributes of the current file, the access control lists seen so far, and
+    /// where the system puts them.
+    priv attributes: Vec<(Vec<u8>, Vec<u8>)>
+    priv lists: Map<Vec<u8>, Vec<u8>>
+    priv room: Vec<u8>
 }
 
 /// The size of a piece's buffer. There is always room for `READ` bytes and a header.
@@ -88,7 +93,7 @@ pub fn Walker.new() -> Walker {
         log: std.bytes.Bytes.new(), events: [], links: [], parts: [],
         gathered: 0, files: 0, unread: 0, path: [], depth: 0, told: [],
         users: btar.owners.Owners.new(false), groups: btar.owners.Owners.new(true),
-        chunk: std.bytes.Bytes.new(), ignored: [], asked: false,
+        chunk: std.bytes.Bytes.new(), ignored: [], asked: false, attributes: [], lists: Map.new(), room: [],
     }
 }
 
@@ -402,6 +407,7 @@ priv fn Walker.special(mut w: Walker, job: Job, dir: i32, name: [u8], s: Spot, s
         if job.options.transforms.len() > 0 { target = btar.transform.apply(job.options.transforms, target) { r => r.symlinks } }
     }
     let size = if kind == '0' { std.sys.stat_size(st).to_u64() } else { 0 }
+    w.look_closer(job, -1, st)
     if !w.member(job, s, st, kind, size, target, []) { return }
     let from = w.out.len
     w.out.push_bytes(w.head.view_of())
@@ -504,6 +510,7 @@ priv fn Walker.directory(mut w: Walker, job: Job, b: btar.board.Board, dir: i32,
 priv fn Walker.inside(mut w: Walker, job: Job, b: btar.board.Board, fd: i32, st: std.sys.CStat, all: btar.board.Entries, tag: Option<u64>, len: u64, given: Spot) needs { Files } {
     let s = given
     let old = w.has(job, s, st)
+    if !old { w.look_closer(job, fd, st) }
     let ok = old || w.member(job, s, st, '5', 0, [], [])
     if ok && !old {
         w.out.push_bytes(w.head.view_of())
@@ -586,7 +593,7 @@ priv fn Walker.regular(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, n
     if w.out.room() < READ + HEADER { w.flush(b, .None) }
     // The contents go where they belong if the header is as long as the last one.
     let from = w.out.len
-    let head = std.num.max<u64>(w.head.len, 512)
+    let head: u64 = if w.head.len > HEADER { 512 } else { std.num.max<u64>(w.head.len, 512) }
     let st = std.sys.zero_stat()
     let got: u64 = 0
     try {
@@ -597,8 +604,15 @@ priv fn Walker.regular(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, n
     if std.sys.stat_mode(st) & 0o170000 != 0o100000 { return }
     if w.unwanted(job, s, st) { return }
     let size = std.sys.stat_size(st).to_u64()
+    w.look_closer(job, fd, st)
     if job.options.sparse && std.sys.stat_blocks(st).to_u64() < (size + 511) / 512 { handed = w.sparse(job, b, fd, st, before, s); return }
     if !w.member(job, s, st, '0', size, [], []) { return }
+    if w.head.len > HEADER {
+        // What was read shouldn't be left behind.
+        w.out.len = from + head + got
+        w.out.reserve(w.head.len + READ)
+        w.out.len = from
+    }
     let changed = false
     if got == size && std.sys.stat_ctime(st).sec >= job.settled {
         // It may have been written to while we read it. Now that we know what it was before, once more.
@@ -736,6 +750,12 @@ priv fn Walker.shrank(mut w: Walker, job: Job, s: Spot, by: u64) needs { Files }
     w.say(.Differs, text)
 }
 
+/// Find out what attributes the current file has, if they are to be stored. It's open as `fd`, or not.
+priv fn Walker.look_closer(mut w: Walker, job: Job, fd: i32, st: std.sys.CStat) needs { btar.sys.Sys } {
+    if !btar.attributes.wanted(job.options) { return }
+    w.attributes = btar.attributes.of_file(job.options, fd, btar.sys.cpath(w.path), job.options.dereference, std.sys.stat_mode(st).to_u32(), mut w.lists, mut w.room)
+}
+
 /// Put the header of the current file in `head`. If only parts of the file are stored, `runs` says
 /// which. False if it can't be a member.
 priv fn Walker.member(mut w: Walker, job: Job, s: Spot, st: std.sys.CStat, kind: u8, size: u64, link: [u8], runs: [btar.board.Run]) -> bool needs { Files } {
@@ -749,13 +769,13 @@ priv fn Walker.member(mut w: Walker, job: Job, s: Spot, st: std.sys.CStat, kind:
     let complaint = try {
         if runs.len() > 0 {
             let member = w.stored(job, s)
-            let names = btar.header.Names { member, plain: plain(w.path, s), link, user: w.users.known[u].name, group: w.groups.known[g].name }
+            let names = btar.header.Names { member, plain: plain(w.path, s), link, user: w.users.known[u].name, group: w.groups.known[g].name, attributes: w.attributes }
             job.header.push_sparse(mut w.head, meta, names, runs, (o.sparse_major, o.sparse_minor))?
         } else if o.transforms.len() == 0 {
-            job.header.push(mut w.head, meta, btar.header.Names { member: plain(w.path, s), plain: plain(w.path, s), link, user: w.users.known[u].name, group: w.groups.known[g].name }, [])?
+            job.header.push(mut w.head, meta, btar.header.Names { member: plain(w.path, s), plain: plain(w.path, s), link, user: w.users.known[u].name, group: w.groups.known[g].name, attributes: w.attributes }, [])?
         } else {
             let member = w.stored(job, s)
-            job.header.push(mut w.head, meta, btar.header.Names { member, plain: plain(w.path, s), link, user: w.users.known[u].name, group: w.groups.known[g].name }, [])?
+            job.header.push(mut w.head, meta, btar.header.Names { member, plain: plain(w.path, s), link, user: w.users.known[u].name, group: w.groups.known[g].name, attributes: w.attributes }, [])?
         }
     } catch { btar.header.Refused { why } => { w.say(.Failure, why); return false } }
     if complaint.len() > 0 { w.say(.Failure, complaint) }
@@ -852,5 +872,5 @@ priv fn Walker.announce(mut w: Walker, job: Job, s: Spot, st: std.sys.CStat, kin
     meta.gid = w.groups.known[g].id
     w.settle()
     let nameless = o.format is .V7
-    w.events.push(.Line { line: btar.listing.Line { meta, user: if nameless { [] } else { w.users.known[u].name.clone() }, group: if nameless { [] } else { w.groups.known[g].name.clone() }, name, link: target.to_vec(), block: from / 512 + job.header.before_line(target) } })
+    w.events.push(.Line { line: btar.listing.Line { meta, user: if nameless { [] } else { w.users.known[u].name.clone() }, group: if nameless { [] } else { w.groups.known[g].name.clone() }, name, link: target.to_vec(), block: from / 512 + job.header.before_line(target), mark: btar.attributes.mark(o, w.attributes) } })
 }

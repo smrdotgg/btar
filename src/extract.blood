@@ -7,7 +7,7 @@ pub fn extract(o: btar.options.Options, move source: btar.source.Source, started
     let root = btar.sys.Sys.geteuid() == 0
     let rules = btar.place.Rules {
         existing: o.existing, recursive_unlink: o.recursive_unlink, keep_directory_symlink: o.keep_directory_symlink, umask: btar.sys.Sys.umask(0),
-        same_owner: o.same_owner ?? root, same_permissions: o.same_permissions ?? root, touch: o.touch, verbose: o.verbose, indent: btar.crew.INDENT, warnings: o.warnings, follow: o.dereference, access_time: o.access_time,
+        same_owner: o.same_owner ?? root, same_permissions: (o.acls ?? false) || (o.same_permissions ?? root), exact: o.same_permissions ?? root, lists: o.acls ?? false, touch: o.touch, verbose: o.verbose, indent: btar.crew.INDENT, warnings: o.warnings, follow: o.dereference, access_time: o.access_time,
         now: btar.dates.Time { sec: started / 1_000_000_000, nsec: started % 1_000_000_000 }, uid: btar.sys.Sys.geteuid(), gid: btar.sys.Sys.getegid(),
         archive: source.fd, backup: o.backup, suffix: o.suffix.clone(),
     }

@@ -21,6 +21,10 @@ pub struct Part { pub from: u32 = 0, pub to: u32 = 0 }
 @inline
 pub fn Part.of(p: Part, text: Vec<u8>) -> [u8] from { text } { text[p.from.to_u64()..p.to.to_u64()] }
 
+/// Those of `all`.
+@inline
+pub fn Part.among(p: Part, all: Vec<btar.attributes.Attribute>) -> [btar.attributes.Attribute] from { all } { all[p.from.to_u64()..p.to.to_u64()] }
+
 /// One thing to do. Names are in the job's `text`, each with a NUL at its end.
 @derive(Copy)
 pub struct Task {
@@ -39,6 +43,8 @@ pub struct Task {
     pub far: bool = false
     /// For a sparse file, which of the job's `runs` say where contents go.
     pub runs: Part = Part {}
+    /// Which of the job's `attributes` the file gets.
+    pub more: Part = Part {}
     /// The size of a file that's sparse or compared.
     pub size: u64 = 0
     pub say: btar.report.Kind = .Note
@@ -58,6 +64,7 @@ pub struct Job {
     pub text: Vec<u8> = []
     pub tasks: Vec<Task> = []
     pub runs: Vec<btar.board.Run> = []
+    pub attributes: Vec<btar.attributes.Attribute> = []
     pub marks: Vec<btar.checkpoint.Mark> = []
     /// Jobs that have to be done before.
     pub needs: Vec<u64> = []
@@ -272,13 +279,13 @@ pub fn Worker.run(mut w: Worker, r: btar.place.Rules, job: Job) needs { btar.pla
             .Part => w.part_of(r, job, t, path),
             .Finish => {
                 if t.size > 0 { try { let _ = btar.sys.Sys.ftruncate(t.fd, t.size.to_i64())? } catch { e => btar.report.cannot("truncate", path[base..path.len() - 1], e) } }
-                btar.place.finish(r, t.fd, path, base, t.wanted)
+                btar.place.finish(r, t.fd, path, base, t.wanted, t.more.among(job.attributes))
             }
             .Close => btar.sys.close(t.fd),
             .Compare => btar.compare.compare(mut w.eye, r, job, t, path),
-            .Symlink => if btar.place.prepare(r, path, base, t.wanted) { btar.place.symlink(r, path, base, t.target.of(job.text), t.wanted) },
+            .Symlink => if btar.place.prepare(r, path, base, t.wanted) { btar.place.symlink(r, path, base, t.target.of(job.text), t.wanted, t.more.among(job.attributes)) },
             .Link => if btar.place.prepare(r, path, base, t.wanted) { btar.place.link(r, path, base, t.target.of(job.text), t.look) },
-            .Node => if btar.place.prepare(r, path, base, t.wanted) { btar.place.node(r, path, base, t.kind, t.major.to_u64(), t.minor.to_u64(), t.wanted) },
+            .Node => if btar.place.prepare(r, path, base, t.wanted) { btar.place.node(r, path, base, t.kind, t.major.to_u64(), t.minor.to_u64(), t.wanted, t.more.among(job.attributes)) },
         }
     }
 }
@@ -289,7 +296,7 @@ priv fn Worker.file(mut w: Worker, r: btar.place.Rules, job: Job, t: Task, path:
     let .Some(fd) = btar.place.create(r, path, base, t.wanted) else { return }
     let failed = try { w.fill(r, job, t, fd)?; Option<std.os.Errno>.None } catch { e => .Some(e) }
     if failed is .Some(e) { btar.report.cannot("write", path[base..path.len() - 1], e) }
-    btar.place.finish(r, fd, path, base, t.wanted)
+    btar.place.finish(r, fd, path, base, t.wanted, t.more.among(job.attributes))
 }
 
 /// Write some of the contents of a file.

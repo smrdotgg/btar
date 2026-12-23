@@ -293,6 +293,8 @@ priv fn Reader.find(mut r: Reader, mut m: Member) -> Step needs { Reading } fail
                 let data = r.contents(size.to_u64())?
                 r.parse_records(data, mut some)
                 let label: Option<Vec<u8>> = .None
+                // GNU tar forgets those before.
+                r.global.clear()
                 for s in move some { if std.bytes.eq(s.0, b"GNU.volume.label") { label = .Some(s.1) } else { r.set_global(s.0, s.1) } }
                 start = .None
                 if label is .None { m.globals.push((m.header_at, r.source.place())) }
@@ -457,7 +459,7 @@ priv fn set(mut m: Member, key: Vec<u8>, value: Vec<u8>, warnings: u64, numeric:
         }
         "GNU.dumpdir" | "GNU.volume.label" | "GNU.volume.size" | "GNU.volume.offset" | "GNU.volume.filename" => m.records.push((key.clone(), value.clone())),
         _ => {
-            if std.bytes.starts_with(key, b"SCHILY.xattr.") || std.bytes.starts_with(key, b"SCHILY.acl.") || std.bytes.eq(key, b"RHT.security.selinux") {
+            if btar.attributes.knows(key) {
                 m.records.push((key.clone(), value.clone()))
             } else if warnings & btar.warnings.UNKNOWN_KEYWORD != 0 {
                 btar.report.note("Ignoring unknown extended header keyword '$k'")

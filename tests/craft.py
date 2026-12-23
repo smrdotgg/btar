@@ -1,4 +1,5 @@
 """Archives put together by hand, many of them odd or damaged."""
+import re
 
 
 def hdr(name=b"f", mode=b"0000644\0", uid=b"0001751\0", gid=b"0001751\0", size=0, mtime=b"07000000000\0", kind=b"0", link=b"", magic=b"ustar\x0000",
@@ -38,6 +39,20 @@ def raw(text, kind=b"x", name=b"PaxHeaders/f"):
     return hdr(name, size=len(text), kind=kind) + data(text)
 
 
+def settled(archive):
+    """An archive without what depends on the process that made it."""
+    out = bytearray(archive)
+    for m in re.finditer(rb"GNUSparseFile\.(\d+)", archive):
+        out[m.start(1):m.end(1)] = b"P" * len(m[1])
+        block = m.start() // 512 * 512
+        if archive[block + 257:block + 262] == b"ustar":
+            out[block + 148:block + 156] = bytes(8)
+    for m in re.finditer(rb"GlobalHead\.", archive):
+        block = m.start() // 512 * 512
+        out[block + 136:block + 156] = bytes(20)
+    return bytes(out)
+
+
 END = bytes(1024)
 GNU = b"ustar  \0"
 F = hdr(b"f", size=3) + data(b"hi\n")
@@ -46,6 +61,7 @@ CRAFTED = {
     "empty": b"", "zeros": bytes(10240), "one": bytes(512), "short": b"x" * 100, "text": b"This is no archive.\n" * 200, "short2": F + G[:100], "short3": F[:512] + b"hi",
     "unknown": hdr(b"u", kind=b"Z", size=2) + data(b"z\n") + F + END,
     "contiguous": hdr(b"c", kind=b"7", size=2) + data(b"z\n") + F + END,
+    "globals": pax([(b"uname", b"glo"), (b"mtime", b"5")], b"g") + F + pax([(b"gname", b"grp")], b"g") + F + pax([(b"comment", b"x")], b"g") + pax([(b"gid", b"7")]) + F + END,
     "keyword": pax([(b"foo", b"1"), (b"path", b"longer"), (b"mtime", b"5.25"), (b"size", b"3"), (b"uid", b"77"), (b"uname", b"zed")]) + F + G + END,
     "badkeyword": pax([(b"mtime", b"abc"), (b"uid", b"-7"), (b"size", b"x"), (b"gid", b"99999999999"), (b"atime", b"1.x"), (b"size", b"99999999999999999999")]) + F + G + END,
     "global": pax([(b"uname", b"glo"), (b"comment", b"x")], b"g") + F + pax([(b"uname", b"loc")]) + G + F + pax([(b"uname", b"two"), (b"gname", b"g")], b"g") + F + END,
