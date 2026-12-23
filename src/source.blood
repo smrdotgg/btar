@@ -8,6 +8,8 @@ pub struct Source {
     priv record: u64
     /// Whether to jump over what isn't needed.
     pub seekable: bool
+    /// Whether it's a file, and not a device.
+    priv regular: bool
     /// Where the next bytes from `fd` belong in the archive.
     priv ahead: u64
     /// The window. Bytes `at..end` of `data` are still to be used.
@@ -22,6 +24,12 @@ pub struct Source {
     pub old: Vec<Vec<u8>> = []
     /// Windows that are free to be used.
     pub spare: Vec<Vec<u8>> = []
+    /// The size of the archive when we last asked, if it's a file.
+    priv size: u64 = 0
+    /// How much to read next. It's little after a jump, and more and more after that.
+    priv pace: u64 = FIRST
+    /// The time that slow reads after jumps took, as far as it wasn't made up for.
+    priv lost: u64 = 0
     /// Where the bytes start that are kept for `let_go`, and those that left the window already.
     priv held_from: Option<u64> = .None
     priv saved: Vec<u8> = []
@@ -30,6 +38,17 @@ pub struct Source {
 }
 
 pub const WINDOW: u64 = 1 << 20
+/// How much to read at first, and after a jump.
+const FIRST: u64 = 64 << 10
+const PEEK: u64 = 4 << 10
+/// Jumping over less than a window only pays off while the archive is in memory. When reading a bit
+/// takes `SLOW` nanoseconds, it isn't. After `PATIENCE` of them, all that's near is read. On a busy
+/// machine, any read may take long now and then, so no single one counts for more than `MOST`, and
+/// those that are fast make up for `CREDIT` each.
+const SLOW: u64 = 30_000
+const PATIENCE: u64 = 2_000_000
+const MOST: u64 = 500_000
+const CREDIT: u64 = 10_000
 
 /// Open the archive called `name` for reading.
 pub fn open(name: Vec<u8>, o: btar.options.Options) -> Source needs { btar.unpack.Unpacking, btar.child.Spawn, std.sys.Env } fails { btar.report.Stop } {
@@ -51,7 +70,7 @@ pub fn on(fd: i32, name: Vec<u8>, o: btar.options.Options, unpack: bool) -> Sour
     let regular = std.sys.stat_mode(st) & 0o170000 == 0o100000
     // Standard input may not be at its start.
     let base: u64 = if fd == 0 && regular { (btar.sys.Sys.lseek(0, 0, 1) ?? 0).to_u64() } else { 0 }
-    let s = Source { fd, name: name.clone(), record: o.blocking * 512, seekable: o.seek ?? regular, ahead: base, data: [] }
+    let s = Source { fd, name: name.clone(), record: o.blocking * 512, seekable: o.seek ?? regular, regular, ahead: base, data: [] }
     s.origin(base)
     if !(o.coding is .None) { s.unpack(o.coding, o.program, regular)?; return s }
     let whole = s.need(512)?
@@ -174,6 +193,14 @@ priv fn Source.read_at(mut s: Source, at: u64) -> u64 needs { std.os.Libc, btar.
     }
     loop {
         let size = s.data.len()
+        let jumped = s.seekable && s.pace == PEEK
+        if s.seekable && s.pace < WINDOW {
+            // Whole pages, to the end.
+            let to = s.ahead + s.pace + PEEK - 1
+            size = std.num.min<u64>(size, at + (to - to % PEEK - s.ahead))
+            s.pace *= 4
+        }
+        let started = if jumped { btar.sys.ticks() } else { 0 }
         let failed: Option<std.os.Errno> = .None
         let got: u64 = try {
             if s.seekable { std.os.Libc.pread(s.fd, mut s.data[at..size], s.ahead.to_i64())?.to_u64() } else { std.os.Libc.read(s.fd, mut s.data[at..size])?.to_u64() }
@@ -184,16 +211,22 @@ priv fn Source.read_at(mut s: Source, at: u64) -> u64 needs { std.os.Libc, btar.
             if s.ahead == 0 { btar.report.failure(b"At beginning of tape, quitting now") }
             fail btar.report.gone()
         }
+        if jumped {
+            let took = btar.sys.ticks() - started
+            if took > SLOW { s.lost += std.num.min<u64>(took, MOST) } else { s.lost -= std.num.min<u64>(s.lost, CREDIT) }
+        }
         return got
     }
 }
 
 /// Whether the archive is a file that can be read from anywhere, and has at least `n` bytes.
-pub fn Source.reaches(s: Source, n: u64) -> bool needs { std.os.Libc } {
+pub fn Source.reaches(mut s: Source, n: u64) -> bool needs { std.os.Libc } {
     if !s.seekable { return false }
+    if n <= s.size { return true }
     let st = std.sys.zero_stat()
     let _ = std.os.Libc.fstat(s.fd, mut st) ?? 0
-    std.sys.stat_mode(st) & 0o170000 == 0o100000 && n <= std.sys.stat_size(st).to_u64()
+    if std.sys.stat_mode(st) & 0o170000 == 0o100000 { s.size = std.sys.stat_size(st).to_u64() }
+    n <= s.size
 }
 
 /// Go on at `place`, which is further ahead, with a new window.
@@ -215,15 +248,17 @@ pub fn Source.skip(mut s: Source, n: u64) -> bool needs { btar.sys.Sys, std.os.L
         s.at = s.end
         left -= have
         if s.ended { return s.lacks(start, n)? }
-        if s.seekable && left > WINDOW / 4 {
-            // Is that much there?
-            let st = std.sys.zero_stat()
-            let _ = std.os.Libc.fstat(s.fd, mut st) ?? 0
-            if std.sys.stat_mode(st) & 0o170000 != 0o100000 || s.ahead + left <= std.sys.stat_size(st).to_u64() {
-                s.ahead += left
-                s.base += left
-                return true
+        if s.seekable && left > (if s.lost < PATIENCE { PEEK } else { WINDOW / 4 }) && (!s.regular || s.reaches(s.ahead + left)) {
+            s.ahead += left
+            s.base += left
+            s.pace = PEEK
+            if !s.keep && s.held_from is .None {
+                // What's at the start of the window is still in the cache.
+                s.base += s.at
+                s.at = 0
+                s.end = 0
             }
+            return true
         }
         if !s.fill(1)? { return s.lacks(start, n)? }
     }

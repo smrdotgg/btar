@@ -80,7 +80,7 @@ def occupied(top):
 def jumble(seed, targets=(b"a", b"b", b"d", b"d/e", b"e")):
     """Members that get in each other's way, enough of them that several workers are at it."""
     r = random.Random(seed)
-    names = [b"a", b"b", b"c", b"d", b"d/a", b"d/b", b"d/e", b"d/e/a", b"d/e/f/g", b"b/a", b"b/c", b"c/x/y", b"A", b"D/a"]
+    names = [b"a", b"b", b"c", b"d", b"d/a", b"d/b", b"d/e", b"d/e/a", b"d/e/f/g", b"b/a", b"b/c", b"c/x/y", b"q", b"r/a"]
     parts = []
     for i in range(400):
         n = r.choice(names)
@@ -116,6 +116,8 @@ MADE = {
     "sparsebad": hdr(b"s", kind=b"S", size=512, magic=GNU, tail=((386, b"%011o\0%011o\0" % (512, 5120)), (483, b"%011o\0" % 9000))) + b"a" * 512 + f(b"g") + END,
     "sparsebig": hdr(b"s", kind=b"S", size=400_384, magic=GNU, tail=((386, b"%011o\0%011o\0%011o\0%011o\0" % (512, 400_000 - 512 * 200, 10_000_000, 102784)), (483, b"%011o\0" % 20_000_000))) + b"ab" * 200192 + f(b"g") + END,
 }
+# The same files to macOS, two at a time. The second of them has to win.
+MADE["case"] = b"".join(f(b"%s/%s%d" % (d, n, i), n * (i * 97)) for i in range(150) for d, n in ((b"dir", b"name"), (b"Dir", b"NAME"))) + END
 ALONE = {}
 for i in range(12):
     MADE[f"jumble{i}"] = jumble(i)
@@ -144,6 +146,9 @@ CASES += [("closed", "tree-small", ["-xv"]), ("closed", "implied", ["-xv"]), ("c
 CASES += [(b, n, ["-xv"] + a) for b in ("", "<") for n in ALONE for a in ([], ["-P"], ["-k"])]
 CASES += [("<", n, ["-xv"]) for n in list(MADE) + ["tree-gnu", "tree-many", "short3", "cutdata", "cutdata2", "sparse", "sparse2", "sparsepax1"]]
 MADE["aliased"] = b"".join(f(b"%s/%d" % (r, i % 40), bytes([i % 256]) * 9000) for i in range(600) for r in ((b"one", b"two")[i % 2],)) + END
+if sys.platform == "darwin":
+    # GNU tar has no fixes there that Ubuntu made for directories, and loses its way in archives with empty names.
+    CASES = [c for c in CASES if "--no-overwrite-dir" not in c[2] and c[1:] != ("blanks", ["-xvv"])]
 
 
 def prepare(name, top):

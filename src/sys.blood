@@ -24,6 +24,7 @@ pub shareable extern service Sys {
     fn lseek(fd: i32, offset: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
     fn pwrite(fd: i32, bytes: [u8], offset: i64) -> i64 fails { std.os.Errno } = "pwrite";
     fn ftruncate(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate";
+    fn clock_gettime(clock: i32, mut at: Moment) -> i32 = "clock_gettime";
     fn umask(mask: u32) -> u32 = "umask";
     fn getpid() -> u32 = "getpid";
     fn geteuid() -> u32 = "geteuid";
@@ -46,6 +47,18 @@ pub shareable extern service Sys {
     fn gmtime_r(@ptr seconds: [i64], mut into: Tm) -> std.ffi.Ptr<Tm> = "gmtime_r";
     fn mktime(mut from: Tm) -> i64 = "mktime";
     @target(os: "linux") fn fadvise(fd: i32, offset: i64, count: i64, advice: i32) -> i32 = "posix_fadvise";
+}
+
+/// C's `struct timespec`.
+@derive(Copy)
+@repr(C)
+pub struct Moment { pub sec: i64, pub nsec: i64 }
+
+/// Nanoseconds since some moment in the past, which don't jump when somebody sets the clock.
+pub fn ticks() -> u64 needs { Sys } {
+    let at = Moment { sec: 0, nsec: 0 }
+    let _ = Sys.clock_gettime(if std.os.macos() { 6 } else { 1 }, mut at)
+    at.sec.to_u64() * 1_000_000_000 + at.nsec.to_u64()
 }
 
 /// C's broken-down time.

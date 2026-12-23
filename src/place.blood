@@ -255,12 +255,20 @@ priv fn settle(r: Rules, path: [u8], base: u64, w: Wanted, symbolic: bool) needs
     }
 }
 
+/// The same for a symbolic link. On macOS, these have modes too.
+priv fn settle_link(r: Rules, path: [u8], base: u64, w: Wanted) needs { Placing } {
+    if std.os.macos() {
+        try { let _ = btar.sys.Sys.fchmodat(btar.sys.AT_FDCWD, path, r.mode(w.mode), std.os.AT_SYMLINK_NOFOLLOW)? } catch { e => no_mode(shown(path, base), r.mode(w.mode), e) }
+    }
+    settle(r, path, base, w, true)
+}
+
 /// Make a symbolic link to `target`, which ends with a NUL too. `held` is for one that comes after
 /// everything else, when complaints are about a file that would have held its place.
 pub fn symlink(r: Rules, path: [u8], base: u64, target: [u8], w: Wanted) needs { Placing } {
     let tries: u32 = 0
     loop {
-        let failed = try { let _ = btar.sys.Sys.symlinkat(target, btar.sys.AT_FDCWD, path)?; settle(r, path, base, w, true); return } catch { e => e }
+        let failed = try { let _ = btar.sys.Sys.symlinkat(target, btar.sys.AT_FDCWD, path)?; settle_link(r, path, base, w); return } catch { e => e }
         match recover(r, path, base, mut failed, mut tries) {
             .Again => {}
             .Skip => return,

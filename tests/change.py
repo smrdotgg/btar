@@ -67,6 +67,9 @@ CASES += [("big", [["--delete", "-f", "A", "1"]]), ("big", [["--delete", "-f", "
 for one in ["old-gnu", "old-pax", "empty", "zeros", "noend", "label", "links", "mixed-pax", "none", "stale"]:
     CASES += [(one, [["-Af", "A", "../" + other + ".tar"]]) for other in ("old-gnu", "old-pax", "twice", "links", "big", "zeros", "empty", "noend", "nope", "global", "long")]
 CASES += [("old-gnu", [["-Af", "A"]]), ("old-gnu", [["-Af", "A", "nope"]]), ("old-gnu", [["-Af", "A", "-C", "small", "../../twice.tar"]]), ("pack.gz", [["-Af", "A", "../twice.tar"]]), ("old-gnu", [["-Avvf", "A", "../twice.tar"]])]
+if sys.platform == "darwin":
+    # There, GNU tar has the kind of file in the mode of this format.
+    CASES = [c for c in CASES if c[0] != "old-oldgnu" or c[1][0][0] == "--delete"]
 
 
 def run(tool, case, n, which):
@@ -150,7 +153,8 @@ def check(job):
         # GNU tar goes through what is to be updated in an order of its own.
         a, b = in_order(a), in_order(b)
         for said in want[1], got[1]:
-            said[:] = [(b"\n".join(sorted(s[0].split(b"\n"))), *s[1:]) for s in said]
+            # Columns get wider on the way, too.
+            said[:] = [(b"\n".join(sorted(re.sub(rb" +", b" ", s[0]).split(b"\n"))), *s[1:]) for s in said]
     if a != b:
         wrong.append("  archive: " + difference(a, b))
     for i, (x, y) in enumerate(zip(want[1], got[1])):
