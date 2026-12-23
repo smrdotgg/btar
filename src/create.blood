@@ -42,13 +42,18 @@ priv fn wide() -> u64 needs { std.tasks.Tasks } { std.num.min<u64>(std.tasks.Tas
 /// Write all that `o` asks for to `sink`, except for files that are `known` to be there.
 pub fn make(move o: btar.options.Options, move sink: btar.output.Sink, move known: Map<Vec<u8>, btar.dates.Time>) needs { Making, btar.verify.Verifying } fails { btar.report.Stop } {
     let started = std.time.wall_ns()
+    let dumping = o.incremental && o.mode is .Create
+    if dumping {
+        // The snapshot tells what's new, or everything is.
+        o.newer = .None
+    }
     // Questions are asked one after the other.
     let width: u64 = if o.interactive { 1 } else { wide() }
     let lines = o.verbose > 1 || o.block_number
     let voice = btar.archive.voice(o, if sink.open { 2 } else { 1 })?
     btar.report.Report.redirect(voice)
     let job = btar.walk.Job {
-        header: btar.header.Writer { format: o.format, pax: o.pax.clone(), pid: btar.sys.Sys.getpid(), root: if o.numeric_owner { ([], []) } else { (btar.sys.name_of(0, false), btar.sys.name_of(0, true)) } },
+        header: btar.header.Writer { format: o.format, pax: o.pax.clone(), pid: btar.sys.Sys.getpid(), root: if o.numeric_owner { ([], []) } else { (btar.sys.name_of(0, false), btar.sys.name_of(0, true)) }, times: o.incremental },
         base_of: [], bases: [[]],
         track: o.dereference || o.items.len() > 1 && (o.transforms.len() > 0 || btar.names.overlap(o.items)),
         nowhere: sink.nowhere,
@@ -61,6 +66,8 @@ pub fn make(move o: btar.options.Options, move sink: btar.output.Sink, move know
         options: move o,
     }
     find_bases(mut job)
+    let snapshot = btar.incremental.open(job.options, dumping)?
+    let order: Vec<u64> = if dumping { arrange(mut job) } else { [] }
     let s = Scribe {
         lister: btar.listing.Lister.of(job.options, job.options.verbose > 1),
         sink, voice, text: std.bytes.Bytes.new(),
@@ -70,8 +77,9 @@ pub fn make(move o: btar.options.Options, move sink: btar.output.Sink, move know
     let early = job.options.mode is .Update
     if early { for line in job.options.afterwards { btar.report.failure(line) } }
     let parts: Vec<btar.board.Part> = if s.sink.from == 0 { [first_piece(job)] } else { [] }
+    if dumping { for part in move btar.incremental.plan(job, order, mut snapshot, width)? { parts.push(part) } }
     let i: u64 = 0
-    while i < job.options.items.len() {
+    while !dumping && i < job.options.items.len() {
         let to = std.num.min<u64>(i + 64, job.options.items.len())
         parts.push(.Task { task: .Items { from: i, to } })
         i = to
@@ -82,6 +90,9 @@ pub fn make(move o: btar.options.Options, move sink: btar.output.Sink, move know
     s.flush_text()
     if job.options.check_links { s.report_missing() }
     if s.verified(job)? { s.remove_all() }
+    // Times of files may be that much behind.
+    let start = started - 10_000_000
+    snapshot.save(btar.dates.Time { sec: start / 1_000_000_000, nsec: start % 1_000_000_000 })
     if !early { for line in job.options.afterwards { btar.report.failure(line) } }
     if job.options.totals { btar.totals.say("written", s.sink.written(), std.time.wall_ns() - started) }
 }
@@ -114,6 +125,22 @@ priv fn find_bases(mut job: btar.walk.Job) {
         job.base_of.push(now)
     }
 }
+
+/// Put the items in the order of their names, as incremental archives have them. Returns where they were.
+priv fn arrange(mut job: btar.walk.Job) -> Vec<u64> {
+    let items = std.mem.take(mut job.options.items)
+    let base_of = std.mem.take(mut job.base_of)
+    let order: Vec<u64> = []
+    for i in 0..items.len() { order.push(i) }
+    order.sort_by { (a: u64, b: u64) -> std.Ordering => std.bytes.cmp(name_of(items[a]), name_of(items[b])) }
+    for i in order {
+        job.options.items.push(items[i].clone())
+        job.base_of.push(base_of[i])
+    }
+    order
+}
+
+priv fn name_of(item: btar.options.Item) -> [u8] from { item } { match item { .Name { text, .. } => text.view_of(), .Directory { .. } => b"" } }
 
 /// Have walkers fill the board while pieces are written.
 priv fn fill(job: btar.walk.Job, b: btar.board.Board, move s: Scribe, width: u64) -> Scribe needs { Making, std.tasks.Tasks } fails { btar.report.Stop } {

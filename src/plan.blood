@@ -260,6 +260,13 @@ priv fn Planner.clean(p: Planner) -> bool { p.clear && p.ready.len() == 0 }
 /// Whether nothing is left to be done at all.
 priv fn Planner.idle(p: Planner) -> bool { p.clean() && p.job.tasks.len() == 0 }
 
+/// Whether nothing is left to be done but to say something.
+priv fn Planner.quiet(p: Planner) -> bool {
+    if !p.clean() { return false }
+    for t in p.job.tasks { if !(t.what is .Say | .Print | .Mark) { return false } }
+    true
+}
+
 /// The number of the job at hand.
 pub fn Planner.next(p: Planner) -> u64 { p.job.id }
 
@@ -431,6 +438,7 @@ priv fn Planner.deal(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
     if p.m.is_file() { p.cast(); p.hear(log) }
     if p.o.mode is .Compare {
         if stream && !p.idle() { return false }
+        if p.m.is_listed() { p.check_list()?; p.hear(log) }
         p.check(far, stream)?
         return true
     }
@@ -438,6 +446,14 @@ priv fn Planner.deal(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
     let base = path.len().to_u32()
     path.push_bytes(p.name)
     if kind == '5' || kind == 'D' { path.truncate(btar.names.trimmed(path)) }
+    // What's to be made anew isn't looked into.
+    if p.o.incremental && p.m.is_listed() && !(p.rules.existing is .UnlinkFirst) {
+        if !p.quiet() { return false }
+        let list = p.reader.list_of(p.m)?
+        p.turn()
+        p.catch_up(path, base.to_u64(), list)
+        p.hear(log)
+    }
     let k = key_of(path, p.folds)
     if k.odd { p.alias = true }
     let lead = p.lead_to(path, k.parent, true)
@@ -485,6 +501,154 @@ priv fn Planner.deal(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
     true
 }
 
+/// Do what `list`, that of directory `path`, says was done since the archive before this one: files
+/// were moved or are gone.
+priv fn Planner.catch_up(mut p: Planner, path: Vec<u8>, base: u64, move list: Vec<u8>) needs { Planning } {
+    let whole = btar.sys.cpath(path)
+    let fd = btar.sys.Sys.openat(btar.sys.AT_FDCWD, whole, std.os.O_RDONLY | std.os.o_directory() | std.os.O_NONBLOCK | std.os.O_CLOEXEC | (if p.o.keep_directory_symlink { 0 } else { std.os.o_nofollow() }), 0) ?? -1
+    // After something went wrong, what's here may still be needed.
+    if !p.move_all(list, fd >= 0) || fd < 0 { if fd >= 0 { btar.sys.close(fd) }; return }
+    let chunk = std.bytes.Bytes.new()
+    let st = std.sys.zero_stat()
+    let found = try { let _ = std.os.Libc.fstat(fd, mut st)?; btar.walk.read_directory(fd, mut chunk)? } catch {
+        e => { btar.report.cannot("read", path[base..path.len()], e); btar.walk.nothing() }
+    }
+    btar.sys.close(fd)
+    let wanted = btar.incremental.List.new(move list)
+    for e in found.list {
+        let name = found.text[e.at.to_u64()..(e.at + e.len).to_u64()]
+        let letter = wanted.letter(name)
+        if letter == 'N' { continue }
+        let one = path.clone()
+        if one[one.len() - 1] != '/' { one.push('/') }
+        one.push_bytes(name)
+        let file = btar.sys.cpath(one)
+        if letter == 'Y' || letter == 'D' {
+            let directory = e.kind == 4
+            if e.kind == 0 || e.kind == 10 && letter == 'D' && p.o.keep_directory_symlink {
+                let s = std.sys.zero_stat()
+                let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, file, mut s, if e.kind == 10 { 0 } else { std.os.AT_SYMLINK_NOFOLLOW }) ?? 0
+                directory = std.sys.stat_mode(s) & 0o170000 == 0o040000
+            }
+            // It's fine, unless a file stands where a directory should be, or the other way round.
+            if directory == (letter == 'D') { continue }
+        }
+        if p.o.one_file_system {
+            let s = std.sys.zero_stat()
+            let ok = (btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, file, mut s, std.os.AT_SYMLINK_NOFOLLOW) ?? -1) == 0
+            if ok && std.sys.stat_dev(s) != std.sys.stat_dev(st) {
+                btar.report.note(btar.report.about(one[base..one.len()], ": directory is on a different device: not purging").view_of())
+                continue
+            }
+        }
+        if p.answers is .Some(from) { if !btar.report.agreed("delete", one[base..one.len()], from) { continue } }
+        if p.o.verbose > 0 {
+            let out = std.bytes.of_str("${btar.report.program()}: Deleting ")
+            let shown = std.bytes.Bytes.new()
+            btar.report.Report.push_quoted(mut shown, one[base..one.len()])
+            out.push_bytes(shown.view_of())
+            out.push('\n')
+            btar.report.Report.print(out)
+        }
+        try { btar.place.remove_all(file)? } catch { e => btar.report.cannot("remove", one[base..one.len()], e) }
+        p.moved(one, .None)
+    }
+}
+
+/// Do the renames in `list`, up to the first that fails. Unless they are `needed`, there may be nothing
+/// to rename.
+priv fn Planner.move_all(mut p: Planner, list: Vec<u8>, needed: bool) -> bool needs { Planning } {
+    let all = btar.incremental.Renames.new()
+    let spare: Vec<u8> = []
+    loop {
+        match all.next(list) {
+            .End => return true,
+            .Wrong { why } => { btar.report.failure("Malformed dumpdir: $why"); return false }
+            .Temporary { dir } => {
+                spare = p.place_of(dir) ?? []
+                if spare.len() > 0 && spare[spare.len() - 1] != '/' { spare.push('/') }
+                spare.push_bytes("tar.${btar.sys.Sys.getpid()}")
+                let s = std.sys.zero_stat()
+                while (btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, btar.sys.cpath(spare), mut s, std.os.AT_SYMLINK_NOFOLLOW) ?? -1) == 0 { spare.push('x') }
+            }
+            .Move { from, to } => {
+                if from.len() == 0 && spare.len() == 0 { btar.report.failure(b"Malformed dumpdir: empty name in 'R'"); return false }
+                let .Some(old) = if from.len() == 0 { Option<Vec<u8>>.Some(spare.clone()) } else { p.place_of(from) } else { continue }
+                let .Some(new) = if to.len() == 0 { Option<Vec<u8>>.Some(spare.clone()) } else { p.place_of(to) } else { continue }
+                let base = p.picker.bases[p.at.to_u64()].len()
+                // Links that aren't made yet lead nowhere.
+                if p.lead_to(old, key_of(old, p.folds).parent, false) is .Refused || p.lead_to(new, key_of(new, p.folds).parent, false) is .Refused {
+                    btar.report.cannot("rename", old[base..old.len()], std.os.Errno { code: std.os.ENOTDIR })
+                    return false
+                }
+                match btar.place.rename(p.rules, btar.sys.cpath(old), base, btar.sys.cpath(new), base, needed) {
+                    .Yes => p.moved(old, .Some(new)),
+                    .Nothing => {}
+                    .Failed => return false,
+                }
+            }
+        }
+    }
+}
+
+/// Where the file is that's called `name` in the archive, if there's to be one.
+priv fn Planner.place_of(mut p: Planner, name: Vec<u8>) -> Option<Vec<u8>> needs { Planning } {
+    if !p.o.absolute_names && has_dots(name) {
+        btar.report.failure(btar.report.about(name, ": Member name contains '..'").view_of())
+        return .None
+    }
+    let out: Vec<u8> = []
+    p.namer.member(name, mut out)
+    if p.o.strip > 0 { out = after_slashes(out) }
+    if out.len() == 0 { return .None }
+    if p.o.top_level is .Some(top) { out = below(top, out) }
+    let path = p.picker.bases[p.at.to_u64()].clone()
+    path.push_bytes(out)
+    path.truncate(btar.names.trimmed(path))
+    .Some(path)
+}
+
+/// Keep track of what's still to be done to files at `from`, or in it: they are at `to` now, or gone.
+priv fn Planner.moved(mut p: Planner, from: Vec<u8>, to: Option<Vec<u8>>) {
+    p.led = 0
+    if p.seen.len() == 0 || to is .None && p.seen.index_of_opt(key_of(from, p.folds).own) is .None { return }
+    for i in 0..p.directories.len() {
+        if p.directories[i].void { continue }
+        let .Some(new) = after_move(p.directories[i].path.of(p.text), from, to) else { continue }
+        if new.len() == 0 { p.directories[i].void = true } else { p.directories[i].depth = depth_of(new); p.directories[i].path = add(mut p.text, new) }
+    }
+    for i in 0..p.held.len() {
+        if p.held[i].void { continue }
+        let .Some(new) = after_move(p.held[i].path.of(p.text), from, to) else { continue }
+        if new.len() == 0 { p.held[i].void = true } else { p.held[i].path = add(mut p.text, new) }
+    }
+    // All jobs are done, so nothing else has to be known.
+    p.seen = Map.new()
+    for i in 0..p.directories.len() {
+        let d = p.directories[i]
+        if d.void { continue }
+        let path = d.path.of(p.text)
+        p.seen.insert(key_of(path[0..path.len() - 1], p.folds).own, Seen { is: .Directory, index: i.to_u32() })
+    }
+    for i in 0..p.held.len() {
+        let h = p.held[i]
+        if h.void { continue }
+        let path = h.path.of(p.text)
+        p.seen.insert(key_of(path[0..path.len() - 1], p.folds).own, Seen { is: .Held, index: i.to_u32() })
+    }
+}
+
+/// What the name `path`, which ends with a NUL, becomes. It's nothing if it's not in `from`, and empty
+/// if it's gone.
+priv fn after_move(path: [u8], from: Vec<u8>, to: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let n = from.len()
+    if path.len() <= n || !std.bytes.starts_with(path, from) || path[n] != 0 && path[n] != '/' { return .None }
+    let .Some(new) = to else { return .Some([]) }
+    let out = new.clone()
+    out.push_bytes(path[n..path.len()])
+    .Some(out)
+}
+
 /// See where the contents of the member at hand are: far away in the archive, or only to be had bit
 /// by bit. Without either, they are in the window.
 priv fn Planner.fetch(mut p: Planner) -> (bool, bool) needs { Planning } fails { btar.report.Stop } {
@@ -517,6 +681,32 @@ priv fn Planner.put(mut p: Planner, task: btar.crew.Task, far: bool) needs { bta
         p.turn()
         p.cut()
     }
+}
+
+/// See whether the directory at hand has in it what the archive says.
+priv fn Planner.check_list(mut p: Planner) needs { Planning } fails { btar.report.Stop } {
+    let wanted = btar.incremental.List.new(p.reader.list_of(p.m)?)
+    p.turn()
+    let path = p.picker.bases[p.at.to_u64()].clone()
+    if p.o.top_level is .Some(top) { path.push_bytes(top); path.push('/') }
+    let base = path.len()
+    path.push_bytes(p.name)
+    path.truncate(btar.names.trimmed(path))
+    path.push(0)
+    let chunk = std.bytes.Bytes.new()
+    let fd = try { btar.sys.Sys.openat(btar.sys.AT_FDCWD, path, std.os.O_RDONLY | std.os.o_directory() | std.os.O_NONBLOCK | std.os.O_CLOEXEC | (if p.o.dereference { 0 } else { std.os.o_nofollow() }), 0)? } catch {
+        // If it isn't there, or no directory, that will be said.
+        e => { if e.code == std.os.EACCES { btar.report.cannot("open", path[base..path.len() - 1], e) }; return }
+    }
+    let found = try { btar.walk.read_directory(fd, mut chunk)? } catch { e => { btar.report.cannot("read", path[base..path.len() - 1], e); btar.walk.nothing() } }
+    let same = found.list.len() == wanted.len()
+    for e in found.list {
+        if !same { break }
+        let letter = wanted.letter(found.text[e.at.to_u64()..(e.at + e.len).to_u64()])
+        same = letter == 'N' || letter != 0 && (e.kind == 0 || e.kind == 10 || (e.kind == 4) == (letter == 'D'))
+    }
+    btar.sys.close(fd)
+    if !same { btar.compare.Verdict.Different.say(path, base) }
 }
 
 /// Have a file compared with the member at hand.

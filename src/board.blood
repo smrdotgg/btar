@@ -42,6 +42,17 @@ pub enum Task {
     Directory { place: Place }
     /// Some of what is in a directory.
     Entries { place: Place, entries: Entries }
+    /// Directories with lists of what's in them, which is stored elsewhere.
+    Lists { all: Vec<Listed> }
+}
+
+/// A directory in an incremental archive. `list` is what the archive says about its contents. The
+/// rest is as in `Place`.
+pub struct Listed {
+    pub path: Vec<u8>
+    pub base: u64
+    pub cut: u64
+    pub list: Vec<u8>
 }
 
 /// Something to be said, or done, when its turn comes.

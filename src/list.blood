@@ -37,6 +37,11 @@ pub fn list(o: btar.options.Options, move source: btar.source.Source, started: i
             })
             if o.verbose > 1 { btar.attributes.describe(o, m.records, mut out) }
             btar.report.Report.print(out.view_of())
+            if o.incremental && o.verbose > 1 && m.is_listed() {
+                out.clear()
+                show(r.list_of(m)?, mut out)
+                btar.report.Report.print(out.view_of())
+            }
         } else {
             if picker.done(m.name) { early = true; break }
             if o.show_omitted && m.meta.kind == '5' { btar.report.note(btar.report.about(m.name[0..btar.names.trimmed(m.name)], ": Omitting").view_of()) }
@@ -46,6 +51,20 @@ pub fn list(o: btar.options.Options, move source: btar.source.Source, started: i
     r.source.finish(early)?
     picker.report()
     if o.totals { btar.totals.say("read", r.source.records(), std.time.wall_ns() - started) }
+}
+
+/// Write each entry of a directory's list to a line.
+priv fn show(text: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < text.len() && text[i] != 0 {
+        let end = std.bytes.find_byte(text, i, text.len(), 0)
+        out.push_byte(text[i])
+        if text[i] is 'Y' | 'N' | 'D' | 'R' | 'T' | 'X' { out.push_byte(' ') }
+        out.push_bytes(text[i + 1..end])
+        out.push_byte('\n')
+        i = end + 1
+    }
+    out.push_byte('\n')
 }
 
 /// Show the archive's label, or tell whether it's one of those given.

@@ -851,7 +851,7 @@ priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: s
         "hole-detection" => { p.o.holes_by_reading = choice("--hole-detection", v, ["raw", "seek"])? == 0; p.o.sparse = true }
         "incremental" => p.o.incremental = true,
         "listed-incremental" => { p.o.snapshot = .Some(v); p.o.incremental = true }
-        "level" => p.o.level = .Some(number(v) ?? { fail usage(b"Invalid incremental level value") }),
+        "level" => p.o.level = .Some(level(v) ?? { fail usage(b"Invalid incremental level value") }),
         "check-device" => p.o.check_device = true,
         "no-check-device" => p.o.check_device = false,
         "ignore-failed-read" => p.o.ignore_failed_read = true,
@@ -1062,8 +1062,16 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys, s
     }
     if p.control { if std.sys.Env.var_bytes("VERSION_CONTROL") is .Some(v) { if v.len() > 0 { p.o.backup = backup_kind("$$VERSION_CONTROL", v.view_of())? } } }
     if !p.suffix_given { p.o.suffix = if std.sys.Env.var_bytes("SIMPLE_BACKUP_SUFFIX") is .Some(v) { v.view_of().to_vec() } else { std.bytes.of_str("~") } }
-    if m is .Create && p.names == 0 && !p.listed && p.o.snapshot.is_none() {
+    if m is .Create && p.names == 0 && !p.listed {
         fail usage(b"Cowardly refusing to create an empty archive")
+    }
+    if m is .Create && p.o.incremental {
+        if p.o.format is .V7 | .Ustar { fail usage(b"GNU features wanted on incompatible archive format") }
+        let places: u64 = 0
+        let named = false
+        for item in p.o.items { if item is .Directory { .. } { places += 1 } else { named = true } }
+        if places > 1 && p.o.snapshot.is_some() { fail usage(b"Only one -C option is allowed with --listed-incremental") }
+        if !named { p.o.items.push(.Name { text: [46], flags: p.matching.inclusion(), patterns: p.o.exclude.len() }) }
     }
     if !(m is .Create) {
         // There, patterns apply wherever they are given.
@@ -1072,7 +1080,7 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys, s
         }
     }
     // Better none than one that lacks what was asked for.
-    let missing = if p.o.incremental { "Incremental archives" } else if p.o.multi_volume { "Archives of several volumes" } else { "" }
+    let missing = if p.o.multi_volume { "Archives of several volumes" } else { "" }
     if missing != "" { fail btar.report.fatal("$missing aren't supported yet") }
     if !p.o.force_local {
         for a in p.o.archives { if is_remote(a) { fail btar.report.fatal(btar.report.plainly(a, ": Archives on other machines aren't supported yet. With --force-local, this is a file here").view_of()) } }
@@ -1092,6 +1100,19 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys, s
         let i = p.times.len()
         while i > 0 { i -= 1; note_time(p.times[i].0, p.times[i].1, p.times[i].2, p.o.utc) }
     }
+}
+
+/// The level of an incremental archive. Only 0 makes a difference.
+priv fn level(v: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i < v.len() && (v[i] == ' ' || v[i] >= 9 && v[i] <= 13) { i += 1 }
+    if i < v.len() && (v[i] == '-' || v[i] == '+') { i += 1 }
+    let n: u64 = 0
+    while i < v.len() && v[i] >= '0' && v[i] <= '9' {
+        if v[i] != '0' { n = 1 }
+        i += 1
+    }
+    if i == v.len() { .Some(n) } else { .None }
 }
 
 /// Whether an archive's name is that of a machine and of a file there, with a colon in between.

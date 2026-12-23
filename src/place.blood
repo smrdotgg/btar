@@ -89,6 +89,52 @@ pub fn remove(r: Rules, path: [u8]) needs { btar.sys.Sys, std.os.Libc } fails { 
     remove_tree(path)?
 }
 
+/// Take away what is at `path`, with all that's in it.
+pub fn remove_all(path: [u8]) needs { btar.sys.Sys, std.os.Libc } fails { std.os.Errno } {
+    let failed = try { let _ = btar.sys.Sys.unlinkat(btar.sys.AT_FDCWD, path, 0)?; return } catch { e => e }
+    if failed.code != std.os.EISDIR && failed.code != std.os.EPERM { fail failed }
+    try { remove_tree(path)? } catch { e => fail if e.code == std.os.ENOTDIR { failed } else { e } }
+}
+
+/// What became of a file that was to have another name.
+pub enum Renamed { Yes, Nothing, Failed }
+
+/// Give what's at `from` the name `to`, and make directories for that. Of either, the first bytes aren't
+/// shown, `from_base` and `base` of them. It's fine if there's nothing at `from`, unless it's `needed` and
+/// the directory it would be in is there.
+pub fn rename(r: Rules, from: [u8], from_base: u64, to: [u8], base: u64, needed: bool) -> Renamed needs { Placing } {
+    let again = false
+    loop {
+        let failed = try { let _ = btar.sys.Sys.renameat(btar.sys.AT_FDCWD, from, btar.sys.AT_FDCWD, to)?; return .Yes } catch { e => e }
+        let st = std.sys.zero_stat()
+        let there = (btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, from, mut st, std.os.AT_SYMLINK_NOFOLLOW) ?? -1) == 0
+        if !there && (!needed || !is_directory(above(from))) { return .Nothing }
+        if there && failed.code == std.os.ENOENT && !again && make_parents(r, to, base, mut failed) { again = true; continue }
+        let out = std.bytes.Bytes.new()
+        out.push_str("Cannot rename ")
+        btar.report.Report.push_quoted(mut out, shown(from, from_base))
+        out.push_str(" to ")
+        btar.report.Report.push_quoted(mut out, shown(to, base))
+        out.push_str(": ${btar.sys.message(failed.code)}")
+        btar.report.failure(out.view_of())
+        return .Failed
+    }
+}
+
+/// The directory that `path` is in.
+priv fn above(path: [u8]) -> Vec<u8> {
+    let end = match std.bytes.rfind_byte(path, '/') { .Some(i) => i + 1, .None => 0 }
+    let out: Vec<u8> = if end > 0 { path[0..end].to_vec() } else { [46] }
+    out.push(0)
+    out
+}
+
+/// Whether there's a directory at `path`.
+priv fn is_directory(path: Vec<u8>) -> bool needs { btar.sys.Sys } {
+    let st = std.sys.zero_stat()
+    (btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, path, mut st, 0) ?? -1) == 0 && std.sys.stat_mode(st) & 0o170000 == 0o040000
+}
+
 /// Delete a directory with all that's in it. Links in it aren't followed.
 priv fn remove_tree(path: [u8]) needs { btar.sys.Sys, std.os.Libc } fails { std.os.Errno } {
     let fd = btar.sys.Sys.openat(btar.sys.AT_FDCWD, path, std.os.O_RDONLY | std.os.o_directory() | std.os.o_nofollow() | std.os.O_CLOEXEC, 0)?

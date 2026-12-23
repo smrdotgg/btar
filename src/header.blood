@@ -43,6 +43,8 @@ pub struct Writer {
     pub pid: u32
     /// The names of user 0 and group 0, who headers of long names belong to.
     pub root: (Vec<u8>, Vec<u8>)
+    /// Whether headers in GNU's format say when files were last read and changed.
+    pub times: bool = false
 }
 
 /// Why a member can't be in this kind of archive.
@@ -51,6 +53,9 @@ pub struct Refused { pub why: Vec<u8> }
 const NAME: u64 = 0
 const MODE: u64 = 100
 const UID: u64 = 108
+/// Only in GNU's format.
+const ATIME: u64 = 345
+const CTIME: u64 = 357
 const GID: u64 = 116
 const SIZE: u64 = 124
 const MTIME: u64 = 136
@@ -264,6 +269,10 @@ priv fn Writer.fill(w: Writer, mut h: [u8], m: Meta, n: Names) fails { Refused }
         .Gnu | .OldGnu | .Default => {
             h[KIND] = m.kind
             put(mut h, MAGIC, 8, b"ustar  \0")
+            if w.times {
+                w.number(mut h, ATIME, 12, m.atime.sec, "time_t")?
+                w.number(mut h, CTIME, 12, m.ctime.sec, "time_t")?
+            }
         }
         .Ustar | .Pax => {
             h[KIND] = m.kind

@@ -1,0 +1,755 @@
+/// Incremental archives, which hold what changed since the last one. A snapshot file remembers when
+/// that was, and which directories there were.
+///
+/// Every directory is stored with a list of what's in it. Each entry is a letter, a name and a NUL:
+/// `Y` for a file in the archive, `N` for one that isn't, and `D` for a directory. Before the first
+/// list there may be renames of directories: `R` with the old name, then `T` with the new one. An empty
+/// name stands for a temporary one, for which `X` gives the directory.
+namespace btar.incremental
+
+const NONE: u32 = 0xffff_ffff
+const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+
+/// A directory in the snapshot.
+priv struct Known {
+    /// Whether it's on a file system that may have another device number next time.
+    remote: bool
+    dev: u64
+    ino: u64
+    name: Vec<u8>
+    list: List
+    parent: u32
+    /// Which directory it is now, once that's settled.
+    now: u32
+}
+
+/// What was in a directory.
+pub struct List {
+    priv text: Vec<u8>
+    /// Where the entries start in it, in the order of their names.
+    priv starts: Vec<u32>
+}
+
+/// The list that `text` starts with.
+pub fn List.new(move text: Vec<u8>) -> List {
+    let starts: Vec<u32> = []
+    let i: u64 = 0
+    while i < text.len() && text[i] != 0 {
+        if !(text[i] is 'R' | 'T' | 'X') { starts.push(i.to_u32()) }
+        i = std.bytes.find_byte(text, i, text.len(), 0) + 1
+    }
+    let sorted = true
+    for k in 1..starts.len() { if std.bytes.cmp(entry(text, starts[k - 1].to_u64()), entry(text, starts[k].to_u64())) == .Greater { sorted = false; break } }
+    if !sorted { starts.sort_unstable_by { (a: u32, b: u32) -> std.Ordering => std.bytes.cmp(entry(text, a.to_u64()), entry(text, b.to_u64())) } }
+    List { text, starts }
+}
+
+/// The name of the entry that starts at `at`.
+priv fn entry(text: [u8], at: u64) -> [u8] from { text } { text[at + 1..std.bytes.find_byte(text, at + 1, text.len(), 0)] }
+
+/// How many entries there are.
+pub fn List.len(l: List) -> u64 { l.starts.len() }
+
+/// The letter of the entry called `name`, or 0.
+pub fn List.letter(l: List, name: [u8]) -> u8 {
+    let low: u64 = 0
+    let high = l.starts.len()
+    while low < high {
+        let middle = (low + high) / 2
+        let at = l.starts[middle].to_u64()
+        match std.bytes.cmp(entry(l.text, at), name) {
+            .Less => low = middle + 1,
+            .Greater => high = middle,
+            .Equal => return l.text[at],
+        }
+    }
+    0
+}
+
+/// The renames in a list, one after the other.
+pub struct Renames {
+    priv at: u64 = 0
+    /// Whether there's a temporary directory that nothing was moved to yet.
+    priv spare: bool = false
+}
+
+pub fn Renames.new() -> Renames { Renames {} }
+
+pub enum Rename {
+    /// Something will be moved to a new name in this directory, and from there.
+    Temporary { dir: Vec<u8> }
+    /// Either name may be empty, which is the temporary one.
+    Move { from: Vec<u8>, to: Vec<u8> }
+    /// The list isn't as it should be.
+    Wrong { why: str }
+    End
+}
+
+pub fn Renames.next(mut r: Renames, text: [u8]) -> Rename {
+    while r.at < text.len() && text[r.at] != 0 {
+        let letter = text[r.at]
+        let name = entry(text, r.at)
+        r.at += name.len() + 2
+        match letter {
+            'X' => {
+                if r.spare { r.at = text.len(); return .Wrong { why: "'X' duplicated" } }
+                r.spare = true
+                return .Temporary { dir: name.to_vec() }
+            }
+            'R' => {
+                if r.at >= text.len() || text[r.at] != 'T' { r.at = text.len(); return .Wrong { why: "expected 'T' but found end of data" } }
+                let to = entry(text, r.at)
+                r.at += to.len() + 2
+                if to.len() == 0 {
+                    if !r.spare { r.at = text.len(); return .Wrong { why: "empty name in 'T'" } }
+                    r.spare = false
+                }
+                return .Move { from: name.to_vec(), to: to.to_vec() }
+            }
+            'T' => { r.at = text.len(); return .Wrong { why: "'T' not preceded by 'R'" } }
+            _ => {}
+        }
+    }
+    .End
+}
+
+/// What is known from last time.
+pub struct Snapshot {
+    /// The file, or -1.
+    priv fd: i32
+    priv name: Vec<u8>
+    priv since: Option<btar.dates.Time>
+    priv known: Vec<Known>
+    /// By name, without `./` at its start, and by device and number.
+    priv names: Map<Vec<u8>, u32>
+    priv numbers: Map<(u64, u64), u32>
+    /// What's to be written about the directories.
+    priv next: Vec<u8>
+}
+
+pub bundle Looking = { btar.walk.Files, std.tasks.Tasks }
+
+/// `name` without what makes no difference at its start.
+priv fn key(name: [u8]) -> [u8] from { name } {
+    let i: u64 = 0
+    while i + 1 < name.len() && name[i] == '.' && name[i + 1] == '/' {
+        i += 2
+        while i < name.len() && name[i] == '/' { i += 1 }
+    }
+    if name.len() - i == 1 && name[i] == '.' { i += 1 }
+    name[i..name.len()]
+}
+
+/// The name of `base` in directory `dir`.
+priv fn join(dir: [u8], base: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(dir.len() + base.len() + 1)
+    out.push_bytes(dir)
+    if dir.len() > 0 && dir[dir.len() - 1] != '/' { out.push('/') }
+    out.push_bytes(base)
+    out
+}
+
+/// Reads the numbers and names in a snapshot.
+priv struct Reader { text: Vec<u8>, at: u64, name: Vec<u8> }
+
+/// The next piece of text, without the NUL after it.
+priv fn Reader.text(mut r: Reader) -> [u8] from { r } needs { btar.report.Report } fails { btar.report.Stop } {
+    let from = r.at
+    let end = std.bytes.find_byte(r.text, from, r.text.len(), 0)
+    if end == r.text.len() { fail btar.report.fatal(btar.report.about(r.name, ": Unexpected EOF in snapshot file").view_of()) }
+    r.at = end + 1
+    r.text[from..end]
+}
+
+/// The number called `field`, from 0 to `most`.
+priv fn Reader.number(mut r: Reader, field: str, most: u64) -> u64 needs { btar.report.Report } fails { btar.report.Stop } { r.signed(field, most, "0")?.1 }
+
+/// A time in seconds.
+priv fn Reader.seconds(mut r: Reader) -> i64 needs { btar.report.Report } fails { btar.report.Stop } {
+    let (minus, n) = r.signed("sec", 0x7fff_ffff_ffff_ffff, "-9223372036854775808")?
+    if !minus { return n.to_i64() }
+    if n > 0x7fff_ffff_ffff_ffff { std.i64.MIN } else { -n.to_i64() }
+}
+
+/// The number called `field`, and whether there's a minus before it. It's at most `most`, and at least
+/// `least`, which is 0 or just as far from that.
+priv fn Reader.signed(mut r: Reader, field: str, most: u64, least: str) -> (bool, u64) needs { btar.report.Report } fails { btar.report.Stop } {
+    let from = r.at
+    let i = from
+    let minus = i < r.text.len() && r.text[i] == '-'
+    if minus { i += 1 }
+    let n: u64 = 0
+    let large = false
+    while i < r.text.len() && r.text[i] >= '0' && r.text[i] <= '9' {
+        let digit = (r.text[i] - '0').to_u64()
+        if n > (0xffff_ffff_ffff_ffff - digit) / 10 { large = true } else { n = n * 10 + digit }
+        i += 1
+    }
+    if i == r.text.len() { fail btar.report.fatal(btar.report.about(r.name, ": Unexpected EOF in snapshot file").view_of()) }
+    let digits = std.text.from_utf8_lossy(r.text[from..i])
+    r.at = i + 1
+    let wrong = ""
+    if r.text[i] != 0 {
+        let hex = b"0123456789abcdef"
+        let code: [u8; 2] = [hex[(r.text[i] >> 4).to_u64()], hex[(r.text[i] & 15).to_u64()]]
+        wrong = "$field $digits followed by invalid byte 0x${std.text.from_utf8_lossy(code)}"
+    } else if minus && least == "0" {
+        wrong = "$field $digits: Invalid argument"
+    } else {
+        if large || n > most && !(minus && n == most + 1) { wrong = "(valid range $least..$most)\n\t$field $digits: Numerical result out of range" }
+    }
+    if wrong != "" { fail btar.report.fatal(btar.report.about(r.name, ": byte ${r.at}: $wrong").view_of()) }
+    (minus, n)
+}
+
+/// Open the snapshot that `o` names, if there is one, and read it. Nothing is done unless it's `wanted`.
+pub fn open(o: btar.options.Options, wanted: bool) -> Snapshot needs { btar.walk.Files } fails { btar.report.Stop } {
+    let s = Snapshot { fd: -1, name: [], since: .None, known: [], names: Map.new(), numbers: Map.new(), next: [] }
+    if !wanted { return s }
+    let .Some(name) = o.snapshot else { return s }
+    s.name = name.clone()
+    let text = try {
+        s.fd = btar.sys.Sys.openat(btar.sys.AT_FDCWD, btar.sys.cpath(name), std.os.O_RDWR | std.os.O_CREAT | std.os.O_CLOEXEC, 0o666)?
+        if o.level is .Some(0) { return s }
+        btar.sys.read_all(s.fd)?
+    } catch { e => { btar.report.cannot(if s.fd < 0 { "open" } else { "read" }, name, e); return s } }
+    if text.len() > 0 { s.read(o, text)? }
+    s
+}
+
+priv fn Snapshot.read(mut s: Snapshot, o: btar.options.Options, move text: Vec<u8>) needs { btar.report.Report } fails { btar.report.Stop } {
+    let end = std.bytes.find_byte(text, 0, text.len(), '\n')
+    let line = text[0..end]
+    let rest = std.num.min<u64>(end + 1, text.len())
+    if !std.bytes.starts_with(line, b"GNU tar-") {
+        // Only the time, as it was long ago.
+        s.since = .Some(s.moment(line, 1)?)
+        if rest < text.len() { fail s.outdated() }
+        return
+    }
+    let dash = std.bytes.rfind_byte(line, '-') ?? 0
+    match std.text.from_utf8_lossy(line[dash + 1..line.len()]) {
+        "2" if dash > 7 => {}
+        "0" | "1" if dash > 7 => {
+            let next = std.bytes.find_byte(text, rest, text.len(), '\n')
+            s.since = .Some(s.moment(text[rest..next], 2)?)
+            if next + 1 < text.len() { fail s.outdated() }
+            return
+        }
+        v => {
+            btar.report.failure(if dash > 7 && v.len() > 0 && std.bytes.find_byte(b"0123456789", 0, 10, line[dash + 1]) < 10 { "Unsupported incremental format version: $v" } else { "Bad incremental file format" })
+            fail btar.report.Stop { code: 2 }
+        }
+    }
+    let r = Reader { text: move text, at: rest, name: s.name.clone() }
+    s.since = .Some(btar.dates.Time { sec: r.seconds()?, nsec: r.number("nsec", 999_999_999)?.to_i64() })
+    while r.at < r.text.len() {
+        let k = Known { remote: r.number("nfs", 1)? == 1, dev: 0, ino: 0, name: [], list: List { text: [], starts: [] }, parent: NONE, now: NONE }
+        let _ = r.seconds()?
+        let _ = r.number("nsec", 999_999_999)?
+        k.dev = r.number("dev", 0xffff_ffff_ffff_ffff)?
+        k.ino = r.number("ino", 0xffff_ffff_ffff_ffff)?
+        k.name = r.text()?.to_vec()
+        let from = r.at
+        loop {
+            if r.at == r.text.len() { fail btar.report.fatal(btar.report.about(s.name, ": byte ${r.at}: Missing record terminator").view_of()) }
+            if r.text()?.len() == 0 { break }
+        }
+        if r.at == r.text.len() || r.text[r.at] != 0 { fail btar.report.fatal(btar.report.about(s.name, ": byte ${r.at}: Missing record terminator").view_of()) }
+        k.list = List.new(r.text[from..r.at].to_vec())
+        r.at += 1
+        s.add(o, move k)
+    }
+    for i in 0..s.known.len() {
+        let name = key(s.known[i].name)
+        if name.len() == 0 { continue }
+        let above = if std.bytes.rfind_byte(name, '/') is .Some(slash) { s.by_name(name[0..std.num.max<u64>(slash, 1)]) } else { s.by_name(b"") }
+        if above != i.to_u32() { s.known[i].parent = above }
+    }
+}
+
+priv fn Snapshot.add(mut s: Snapshot, o: btar.options.Options, move k: Known) {
+    let i = s.known.len().to_u32()
+    s.names.insert(key(k.name).to_vec(), i)
+    let own = (if k.remote || !o.check_device { 0 } else { k.dev }, k.ino)
+    // Of two that seem to be the same, neither is of use.
+    if s.numbers.index_of_opt(own) is .Some(_) { s.numbers.insert(own, NONE) } else { s.numbers.insert(own, i) }
+    s.known.push(k)
+}
+
+/// The time in a snapshot of an old format.
+priv fn Snapshot.moment(s: Snapshot, line: [u8], number: u64) -> btar.dates.Time needs { btar.report.Report } fails { btar.report.Stop } {
+    let words = std.bytes.find_byte(line, 0, line.len(), ' ')
+    let sec = btar.dates.since_epoch(line[0..words])
+    let nsec = if words < line.len() { btar.dates.since_epoch(line[words + 1..line.len()]) } else { Option<btar.dates.Time>.Some(btar.dates.Time { sec: 0 }) }
+    if sec is .Some(a) { if nsec is .Some(b) { return btar.dates.Time { sec: a.sec, nsec: std.num.min<i64>(std.num.max<i64>(b.sec, 0), 999_999_999) } } }
+    fail btar.report.fatal(btar.report.about(s.name, ":$number: Invalid time stamp: Invalid argument").view_of())
+}
+
+priv fn Snapshot.outdated(s: Snapshot) -> btar.report.Stop needs { btar.report.Report } {
+    btar.report.fatal(btar.report.about(s.name, ": This is from a tar older than 1.15.91, whose snapshots can't be read").view_of())
+}
+
+priv fn Snapshot.by_name(s: Snapshot, name: [u8]) -> u32 {
+    let i = s.names.index_of_slice(name) ?? NOWHERE
+    if i == NOWHERE { NONE } else { s.names.values_view()[i] }
+}
+
+/// The known directory with that device and number.
+priv fn Snapshot.by_number(s: Snapshot, o: btar.options.Options, dev: u64, ino: u64) -> u32 {
+    if o.check_device { if s.numbers.index_of_opt((dev, ino)) is .Some(i) { return s.numbers.values_view()[i] } }
+    if s.numbers.index_of_opt((0, ino)) is .Some(i) { s.numbers.values_view()[i] } else { NONE }
+}
+
+priv fn Known.is(k: Known, o: btar.options.Options, dev: u64, ino: u64) -> bool { k.ino == ino && (k.dev == dev || k.remote || !o.check_device) }
+
+/// A directory as it is now.
+priv struct Dir {
+    place: btar.board.Place
+    parent: u32
+    recursive: bool
+    found: btar.walk.Survey
+    /// The directories in it, in order.
+    kids: Vec<u32>
+    /// Which known directory it is, if those who have the old archives have it.
+    old: u32
+    /// Whether it was somewhere else then.
+    moved: bool
+    /// Whether its parent and itself are settled.
+    settled: bool
+}
+
+/// The name of the directory for the user.
+priv fn Dir.shown(d: Dir) -> [u8] from { d } { d.place.path[d.place.base..d.place.path.len()] }
+
+/// The last part of its name.
+priv fn Dir.own(d: Dir) -> [u8] from { d } {
+    let from = if std.bytes.rfind_byte(d.place.path, '/') is .Some(slash) { slash + 1 } else { 0 }
+    d.place.path[from..d.place.path.len()]
+}
+
+priv struct Scan {
+    dirs: Vec<Dir>
+    /// By number, if any seem to have moved.
+    numbers: Map<(u64, u64), u32>
+    /// Renames, as they stand in the archive.
+    renames: Vec<u8>
+}
+
+/// A directory from the command line.
+priv struct Root { item: u64, dir: u32, order: u64 }
+
+/// Work out what goes into the archive, and say what's new. The items of `job` have to be in the order
+/// of their names, and `order` tells what it was before.
+pub fn plan(job: btar.walk.Job, order: Vec<u64>, mut s: Snapshot, width: u64) -> Vec<btar.board.Part> needs { Looking } fails { btar.report.Stop } {
+    let w = btar.walk.Walker.new()
+    let scan = Scan { dirs: [], numbers: Map.new(), renames: [] }
+    // What to do about each item: nothing, a file, or a directory.
+    let roles: Vec<btar.walk.Role> = []
+    let roots: Vec<Root> = []
+    let recursive: Vec<bool> = []
+    for i in 0..job.options.items.len() {
+        let role: btar.walk.Role = .File
+        if job.options.items[i] is .Name { text, flags, patterns } {
+            let p = place_of(job, i, text, patterns)
+            role = w.role(job, p, s.since)
+            if role is .Directory {
+                roots.push(Root { item: i, dir: scan.dirs.len().to_u32(), order: order[i] })
+                scan.dirs.push(Dir { place: p, parent: NONE, recursive: flags.recursive, found: btar.walk.Survey {}, kids: [], old: NONE, moved: false, settled: false })
+            }
+        }
+        roles.push(role)
+    }
+    scan.look(job, mut w, mut roots, s.since, width)
+    scan.settle(job, mut s)
+    scan.finish_marks(s)
+    // Those who read along get to know in the order of the command line.
+    roots.sort_by { (a: Root, b: Root) -> std.Ordering => a.order.cmp(b.order) }
+    let below: Vec<Vec<u32>> = []
+    for r in roots { below.push(scan.visit(job, s, r.dir)?) }
+    let first = NONE
+    let parts: Vec<btar.board.Part> = []
+    let contents: Vec<btar.board.Part> = []
+    let i: u64 = 0
+    while i < roles.len() {
+        match roles[i] {
+            .Nothing => i += 1,
+            .File => {
+                let to = i
+                while to < roles.len() && to < i + 64 && roles[to] is .File { to += 1 }
+                parts.push(.Task { task: .Items { from: i, to } })
+                i = to
+            }
+            .Directory => {
+                for k in 0..roots.len() { if roots[k].item == i { scan.store(mut s, below[k], mut parts, mut contents) } }
+                i += 1
+            }
+        }
+    }
+    for part in move contents { parts.push(part) }
+    parts
+}
+
+/// Where item `i` is.
+priv fn place_of(job: btar.walk.Job, i: u64, text: Vec<u8>, patterns: u64) -> btar.board.Place {
+    let name: Vec<u8> = if text.len() == 0 { [46] } else { text[0..btar.names.trimmed(text)].to_vec() }
+    let path: Vec<u8> = if name[0] == '/' { [] } else { job.bases[job.base_of[i].to_u64()].clone() }
+    let base = path.len()
+    path.push_bytes(name)
+    btar.board.Place { path, base, cut: if job.options.absolute_names { 0 } else { btar.names.unsafe_prefix(name) }, dev: 0, ignore: [], patterns }
+}
+
+/// Look at all directories, starting with the roots. Those that are in others are dropped from `roots`.
+priv fn Scan.look(mut c: Scan, job: btar.walk.Job, mut w: btar.walk.Walker, mut roots: Vec<Root>, since: Option<btar.dates.Time>, width: u64) needs { Looking } {
+    let waiting = std.mem.take(mut roots)
+    // A root in another is looked at only if it isn't met on the way.
+    let seen: Map<Vec<u8>, u32> = Map.new()
+    let several = waiting.len() > 1
+    while waiting.len() > 0 {
+        let later: Vec<Root> = []
+        let level: Vec<u32> = []
+        let names: Vec<Vec<u8>> = []
+        for r in move waiting {
+            let p = c.dirs[r.dir.to_u64()].place
+            let name = p.path[0..p.base].to_vec()
+            name.push_bytes(key(p.path[p.base..p.path.len()]))
+            if several {
+                if (seen.index_of_slice(name) ?? NOWHERE) != NOWHERE { continue }
+                let inside = false
+                for n in names { if std.bytes.eq(n, name) || within(name, n) { inside = true; break } }
+                if inside { later.push(r); continue }
+                names.push(name)
+            }
+            level.push(r.dir)
+            roots.push(r)
+        }
+        while level.len() > 0 {
+            let found = survey(job, c.dirs, level, mut w, since, width)
+            let next: Vec<u32> = []
+            for i in 0..level.len() {
+                let d = level[i]
+                c.dirs[d.to_u64()].found = found[i].take() ?? btar.walk.Survey {}
+                if several {
+                    let p = c.dirs[d.to_u64()].place
+                    let name = p.path[0..p.base].to_vec()
+                    name.push_bytes(key(p.path[p.base..p.path.len()]))
+                    seen.insert(name, d)
+                }
+                c.descend(d, mut next)
+            }
+            level = next
+        }
+        waiting = later
+    }
+}
+
+/// Whether `name` is somewhere in directory `dir`, going by their names.
+priv fn within(name: [u8], dir: [u8]) -> bool {
+    dir.len() == 0 && !(name.len() > 0 && name[0] == '/') || std.bytes.starts_with(name, dir) && name.len() > dir.len() && (name[dir.len()] == '/' || dir[dir.len() - 1] == '/')
+}
+
+/// Add the directories in `d` to all, and to `next`.
+priv fn Scan.descend(mut c: Scan, d: u32, mut next: Vec<u32>) {
+    let at = d.to_u64()
+    if !c.dirs[at].found.fine { return }
+    let kids: Vec<u32> = []
+    for i in 0..c.dirs[at].found.marks.len() {
+        if c.dirs[at].found.marks[i] != 'D' { continue }
+        let p = c.dirs[at].place
+        let place = btar.board.Place { path: join(p.path, c.dirs[at].found.name(i)), base: p.base, cut: p.cut, dev: c.dirs[at].found.dev, ignore: c.dirs[at].found.ignore.clone(), patterns: p.patterns }
+        let kid = c.dirs.len().to_u32()
+        kids.push(kid)
+        next.push(kid)
+        c.dirs.push(Dir { place, parent: d, recursive: true, found: btar.walk.Survey {}, kids: [], old: NONE, moved: false, settled: false })
+    }
+    c.dirs[at].kids = kids
+}
+
+/// Look at each of the directories in `level`.
+priv fn survey(job: btar.walk.Job, dirs: Vec<Dir>, level: Vec<u32>, mut w: btar.walk.Walker, since: Option<btar.dates.Time>, width: u64) -> Vec<Option<btar.walk.Survey>> needs { Looking } {
+    let all: Vec<Option<btar.walk.Survey>> = Vec.with_capacity(level.len())
+    if width < 2 || level.len() < 8 {
+        for d in level { all.push(.Some(w.survey(job, dirs[d.to_u64()].place, dirs[d.to_u64()].recursive, since))) }
+        return all
+    }
+    for _ in level { all.push(.None) }
+    let next = std.sync.Atomic.new(0u64)
+    let found = std.tasks.run_workers(std.num.min<u64>(width, level.len() / 4)) { _ =>
+        let w = btar.walk.Walker.new()
+        let mine: Vec<(u64, btar.walk.Survey)> = []
+        loop {
+            let from = next.fetch_add(4, .Relaxed)
+            if from >= level.len() { break }
+            for i in from..std.num.min<u64>(from + 4, level.len()) {
+                let d = dirs[level[i].to_u64()]
+                mine.push((i, w.survey(job, d.place, d.recursive, since)))
+            }
+        }
+        mine
+    }
+    for some in move found { for one in move some { all[one.0] = .Some(one.1) } }
+    all
+}
+
+/// Find out which directories are known. They are in the order of their depth.
+priv fn Scan.settle(mut c: Scan, job: btar.walk.Job, mut s: Snapshot) needs { btar.transform.Regex } {
+    if s.known.len() == 0 { return }
+    let o = job.options
+    for i in 0..c.dirs.len() {
+        if !c.dirs[i].found.fine || c.dirs[i].settled { continue }
+        let k = c.in_place(o, s, i.to_u32())
+        if k != NONE {
+            c.dirs[i].old = k
+            c.dirs[i].settled = true
+            s.known[k.to_u64()].now = i.to_u32()
+            continue
+        }
+        if c.origin(o, s, i.to_u32()) != NONE { c.move_there(job, mut s, i.to_u32()) }
+        c.dirs[i].settled = true
+    }
+}
+
+/// Which known directory `d` is if it hasn't moved, or moved with its parent only.
+priv fn Scan.in_place(c: Scan, o: btar.options.Options, s: Snapshot, d: u32) -> u32 {
+    let dir = c.dirs[d.to_u64()]
+    let k: u32 = NONE
+    if dir.parent == NONE { k = s.by_name(key(dir.shown())) } else {
+        let above = c.dirs[dir.parent.to_u64()].old
+        if above == NONE || s.known[above.to_u64()].list.letter(dir.own()) != 'D' { return NONE }
+        k = s.by_name(key(join(s.known[above.to_u64()].name, dir.own())))
+    }
+    if k != NONE && s.known[k.to_u64()].is(o, dir.found.dev, dir.found.ino) { k } else { NONE }
+}
+
+/// Which known directory `d` is if it was moved.
+priv fn Scan.origin(c: Scan, o: btar.options.Options, s: Snapshot, d: u32) -> u32 {
+    let dir = c.dirs[d.to_u64()]
+    // With links in the way, there's no telling. Roots are where the user says.
+    if o.dereference || dir.parent == NONE { return NONE }
+    let k = s.by_number(o, dir.found.dev, dir.found.ino)
+    if k == NONE || s.known[k.to_u64()].now != NONE { return NONE }
+    // It has to be there where the old archives were extracted.
+    let i = k
+    while s.known[i.to_u64()].parent != NONE {
+        let above = s.known[i.to_u64()].parent
+        let name = s.known[i.to_u64()].name.view_of()
+        let from = if std.bytes.rfind_byte(name, '/') is .Some(slash) { slash + 1 } else { 0 }
+        if s.known[above.to_u64()].list.letter(name[from..name.len()]) != 'D' { return NONE }
+        i = above
+    }
+    // Something that others count from stays.
+    if i == k { NONE } else { k }
+}
+
+/// What has to go before a directory can be moved.
+priv enum Way { Free, Blocked, After { dir: u32 } }
+
+priv fn Scan.way(mut c: Scan, o: btar.options.Options, s: Snapshot, d: u32) -> Way {
+    let dir = c.dirs[d.to_u64()]
+    if !c.dirs[dir.parent.to_u64()].settled { return .Blocked }
+    let above = c.dirs[dir.parent.to_u64()].old
+    if above == NONE { return .Blocked }
+    let letter = s.known[above.to_u64()].list.letter(dir.own())
+    if letter == 0 { return .Free }
+    if letter != 'D' { return .Blocked }
+    let there = s.by_name(key(join(s.known[above.to_u64()].name, dir.own())))
+    if there == NONE { return .Blocked }
+    if s.known[there.to_u64()].now != NONE { return .Free }
+    if c.numbers.len() == 0 {
+        for i in 0..c.dirs.len() {
+            let f = c.dirs[i].found
+            if !f.fine { continue }
+            let own = (if o.check_device && !s.known[there.to_u64()].remote { f.dev } else { 0 }, f.ino)
+            if c.numbers.index_of_opt(own) is .Some(_) { c.numbers.insert(own, NONE) } else { c.numbers.insert(own, i.to_u32()) }
+        }
+    }
+    let k = s.known[there.to_u64()]
+    let own = (if o.check_device && !k.remote { k.dev } else { 0 }, k.ino)
+    let next = if c.numbers.index_of_opt(own) is .Some(i) { c.numbers.values_view()[i] } else { NONE }
+    if next == NONE || c.dirs[next.to_u64()].settled || c.origin(o, s, next) != there { .Blocked } else { .After { dir: next } }
+}
+
+/// Note that `d` was moved, after whatever is in its way. If that can't be done, it counts as new.
+priv fn Scan.move_there(mut c: Scan, job: btar.walk.Job, mut s: Snapshot, d: u32) needs { btar.transform.Regex } {
+    let o = job.options
+    let line: Vec<u32> = [d]
+    let circle = false
+    loop {
+        match c.way(o, s, line[line.len() - 1]) {
+            .Free => break,
+            .Blocked => { for x in line { c.dirs[x.to_u64()].settled = true }; return }
+            .After { dir } => {
+                if dir == d { circle = true; break }
+                line.push(dir)
+            }
+        }
+    }
+    let start = c.origin(o, s, d)
+    if circle {
+        let from = c.now_at(s, start)
+        let end = std.bytes.rfind_byte(from, '/') ?? 0
+        let above: Vec<u8> = if end == 0 { [46] } else { stored(job, from[0..end]) }
+        c.rename('X', above)
+        c.rename('R', stored(job, from))
+        c.rename('T', [])
+    }
+    let i = line.len()
+    while i > 0 {
+        i -= 1
+        let x = line[i]
+        let k = c.origin(o, s, x)
+        let old: Vec<u8> = if circle && i == 0 { [] } else { stored(job, c.now_at(s, k)) }
+        let new = stored(job, c.dirs[x.to_u64()].shown())
+        c.rename('R', old)
+        c.rename('T', new)
+        c.dirs[x.to_u64()].old = k
+        c.dirs[x.to_u64()].moved = true
+        c.dirs[x.to_u64()].settled = true
+        s.known[k.to_u64()].now = x
+    }
+}
+
+/// The name that known directory `k` has after the renames so far.
+priv fn Scan.now_at(c: Scan, s: Snapshot, k: u32) -> Vec<u8> {
+    let known = s.known[k.to_u64()]
+    if known.now != NONE { return c.dirs[known.now.to_u64()].shown().to_vec() }
+    if known.parent == NONE { return known.name.clone() }
+    let from = if std.bytes.rfind_byte(known.name, '/') is .Some(slash) { slash + 1 } else { 0 }
+    join(c.now_at(s, known.parent), known.name[from..known.name.len()])
+}
+
+/// `name` as it is in the archive.
+priv fn stored(job: btar.walk.Job, name: [u8]) -> Vec<u8> needs { btar.transform.Regex } {
+    let from = if job.options.absolute_names { 0 } else { btar.names.unsafe_prefix(name) }
+    let rest: Vec<u8> = if from == name.len() { [46] } else { name[from..name.len()].to_vec() }
+    if job.options.transforms.len() == 0 { rest } else { btar.transform.apply(job.options.transforms, rest) { r => r.members } }
+}
+
+priv fn Scan.rename(mut c: Scan, letter: u8, name: [u8]) {
+    c.renames.push(letter)
+    c.renames.push_bytes(name)
+    c.renames.push(0)
+}
+
+/// Decide about files, now that the directories are settled.
+priv fn Scan.finish_marks(mut c: Scan, s: Snapshot) {
+    for i in 0..c.dirs.len() {
+        let old = c.dirs[i].old
+        let kid: u64 = 0
+        for j in 0..c.dirs[i].found.marks.len() {
+            match c.dirs[i].found.marks[j] {
+                // It may have been left out so far.
+                'N' => if old == NONE || s.known[old.to_u64()].list.letter(c.dirs[i].found.name(j)) == 0 { c.dirs[i].found.marks[j] = 'Y' },
+                'D' => {
+                    if !c.dirs[c.dirs[i].kids[kid].to_u64()].found.fine { c.dirs[i].found.marks[j] = '-' }
+                    kid += 1
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Say what there is to say about `root` and all below it. Returns them in the order of the archive.
+priv fn Scan.visit(mut c: Scan, job: btar.walk.Job, s: Snapshot, root: u32) -> Vec<u32> needs { btar.report.Report } fails { btar.report.Stop } {
+    let order: Vec<u32> = []
+    c.say(job, s, root)?
+    let left: Vec<u32> = [root]
+    while left.len() > 0 {
+        let d = left.pop() ?? NONE
+        if !c.dirs[d.to_u64()].found.fine { continue }
+        order.push(d)
+        for k in c.dirs[d.to_u64()].kids { c.say(job, s, k)? }
+        let n = c.dirs[d.to_u64()].kids.len()
+        for i in 0..n { left.push(c.dirs[d.to_u64()].kids[n - 1 - i]) }
+    }
+    order
+}
+
+/// Say if directory `d` is new, and what came up when it was looked at.
+priv fn Scan.say(c: Scan, job: btar.walk.Job, s: Snapshot, d: u32) needs { btar.report.Report } fails { btar.report.Stop } {
+    let dir = c.dirs[d.to_u64()]
+    let o = job.options
+    if dir.found.met && o.verbose > 0 {
+        let there = s.by_name(key(dir.shown()))
+        let out = std.bytes.Bytes.new()
+        let which = btar.warnings.RENAME_DIRECTORY
+        btar.report.Report.push_subject(mut out, dir.shown())
+        if dir.moved {
+            out.push_str(": Directory has been renamed from ")
+            btar.report.Report.push_quoted(mut out, s.known[dir.old.to_u64()].name)
+        } else if dir.old != NONE { which = 0 } else if there != NONE {
+            if s.known[there.to_u64()].is(o, dir.found.dev, dir.found.ino) { which = 0 } else { out.push_str(": Directory has been renamed") }
+        } else {
+            which = btar.warnings.NEW_DIRECTORY
+            out.push_str(": Directory is new")
+        }
+        if o.warnings & which != 0 { btar.report.note(out.view_of()) }
+    }
+    for e in dir.found.events { match e {
+        .Say { kind, text } => btar.report.Report.say(kind, text),
+        .Stop => fail btar.report.Stop { code: 2 },
+        _ => {}
+    } }
+}
+
+/// Add the directories `all` to `parts`, the files in them to `contents`, and what they are to the snapshot.
+priv fn Scan.store(mut c: Scan, mut s: Snapshot, all: Vec<u32>, mut parts: Vec<btar.board.Part>, mut contents: Vec<btar.board.Part>) {
+    let lists: Vec<btar.board.Listed> = []
+    for d in all {
+        let i = d.to_u64()
+        let list: Vec<u8> = []
+        let found = std.mem.take(mut c.dirs[i].found.entries.list)
+        let marks = std.mem.take(mut c.dirs[i].found.marks)
+        s.start(c.dirs[i])
+        let files: Vec<btar.board.Entry> = []
+        for j in 0..found.len() {
+            let e = found[j]
+            let name = c.dirs[i].found.entries.text[e.at.to_u64()..(e.at + e.len).to_u64() + 1]
+            list.push(if marks[j] == '-' { 'N' } else { marks[j] })
+            list.push_bytes(name)
+            // What was left out may be asked for next time.
+            if marks[j] != '-' { s.next.push(marks[j]); s.next.push_bytes(name) }
+            if marks[j] == 'Y' { files.push(e) }
+        }
+        s.next.push(0)
+        s.next.push(0)
+        // They go to the first directory that is there already when they are to be done.
+        if c.renames.len() > 0 && s.by_name(key(c.dirs[i].shown())) != NONE { list.push_bytes(c.renames); c.renames.clear() }
+        list.push(0)
+        let p = c.dirs[i].place.clone()
+        lists.push(btar.board.Listed { path: p.path.clone(), base: p.base, cut: p.cut, list })
+        if lists.len() == 64 { parts.push(.Task { task: .Lists { all: std.mem.take(mut lists) } }) }
+        if files.len() > 0 {
+            p.patterns = 0
+            p.ignore = []
+            contents.push(.Task { task: .Entries { place: p, entries: btar.board.Entries { text: std.mem.take(mut c.dirs[i].found.entries.text), list: files } } })
+        }
+    }
+    if lists.len() > 0 { parts.push(.Task { task: .Lists { all: lists } }) }
+}
+
+/// Add what identifies `d` to what will be written.
+priv fn Snapshot.start(mut s: Snapshot, d: Dir) {
+    let m = d.found.mtime
+    s.next.push_bytes("0\0${m.sec}\0${m.nsec}\0${d.found.dev}\0${d.found.ino}\0")
+    s.next.push_bytes(d.shown())
+    s.next.push(0)
+}
+
+/// Write the snapshot, with `start` as the time from which on files count as changed.
+pub fn Snapshot.save(mut s: Snapshot, start: btar.dates.Time) needs { btar.walk.Files } {
+    if s.fd < 0 { return }
+    let what = "truncate"
+    try {
+        let _ = btar.sys.Sys.lseek(s.fd, 0, 0)?
+        let _ = btar.sys.Sys.ftruncate(s.fd, 0)?
+        what = "write"
+        // This way, GNU tar can go on with it.
+        btar.sys.write_all(s.fd, "GNU tar-1.35-2\n${start.sec}\0${start.nsec}\0")?
+        btar.sys.write_all(s.fd, s.next)?
+        what = "close"
+        let _ = btar.sys.Sys.close(s.fd)?
+    } catch { e => btar.report.cannot(what, s.name, e) }
+    s.fd = -1
+}

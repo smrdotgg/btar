@@ -49,9 +49,9 @@ That takes effect where `~/.local/bin` comes before `/usr/bin` in your `PATH`. T
 - Names with `..`, links that lead out of the directory, and archives that are damaged are handled
   with the same care as there.
 
-Not there yet, and refused with a message: incremental archives (`-g`, `-G`), several volumes (`-M`)
-and archives on other machines (`host:file`). On macOS btar doesn't keep extended attributes and access
-control lists, and says so if you ask for them.
+Not there yet, and refused with a message: several volumes (`-M`) and archives on other machines
+(`host:file`). On macOS btar doesn't keep extended attributes and access control lists, and says so if
+you ask for them.
 
 Some things are better on purpose:
 
@@ -59,6 +59,9 @@ Some things are better on purpose:
 - Damaged compressed archives are always reported, even if the damage comes after the last member.
 - `--concatenate` works with compressed archives and with several at once, and `--delete` with
   archives from a pipe. GNU tar loses members there.
+- Incremental archives (`-g`) restore the tree also after directories were moved into each other or
+  swapped, with btar as well as with GNU tar. Those that GNU tar makes then often don't. Files that
+  were left out of one archive, by `--exclude` for example, are in the next that wants them.
 
 ## Benchmarks
 

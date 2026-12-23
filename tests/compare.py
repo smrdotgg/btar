@@ -186,7 +186,7 @@ def difference(a, b):
 
 
 # GNU tar takes what a directory had in it for a header.
-BETTER = {("contents", "-d"): (b"f: Contents differ\n", b"", 1), ("contents", "-dv"): (b"d/\nf\nf: Contents differ\n", b"", 1)}
+BETTER = {("contents", "-d"): (b"d: Contents differ\nf: Contents differ\n", b"", 1), ("contents", "-dv"): (b"d/\nd: Contents differ\nf\nf: Contents differ\n", b"", 1)}
 
 
 def check(case):

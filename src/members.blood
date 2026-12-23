@@ -334,6 +334,23 @@ priv fn Reader.contents(mut r: Reader, size: u64) -> Vec<u8> needs { Reading } f
     out
 }
 
+/// Whether the archive says what's in directory `m`.
+pub fn Member.is_listed(m: Member) -> bool { m.meta.kind == 'D' && m.stored > 0 || m.meta.kind == '5' && m.dumpdir() < m.records.len() }
+
+/// Which of the records has the list.
+priv fn Member.dumpdir(m: Member) -> u64 {
+    for i in 0..m.records.len() { if std.bytes.eq(m.records[i].0, b"GNU.dumpdir") { return i } }
+    m.records.len()
+}
+
+/// That list. We are where its contents are.
+pub fn Reader.list_of(mut r: Reader, m: Member) -> Vec<u8> needs { Reading } fails { btar.report.Stop } {
+    let i = m.dumpdir()
+    if i < m.records.len() { return m.records[i].1.clone() }
+    if m.stored > 1 << 32 || !r.source.need((m.stored + BLOCK - 1) / BLOCK * BLOCK)? { fail cut_off() }
+    r.source.data[r.source.at..r.source.at + m.stored].to_vec()
+}
+
 /// Say that the archive ends too early.
 pub fn cut_off() -> btar.report.Stop needs { btar.report.Report } { btar.report.fatal(b"Unexpected EOF in archive") }
 
