@@ -18,6 +18,8 @@ pub enum Kind {
 pub shareable service Report {
     /// Say `text`, after the program's name. Without any, only the exit status changes.
     fn say(kind: Kind, text: [u8]);
+    /// Say what's wrong with something that's done in parts, `number`. It's said once for all of them.
+    fn once(number: u64, text: [u8]);
     /// How names are shown.
     fn style() -> btar.quote.Style;
     fn push_name(mut out: std.bytes.Bytes, name: [u8]);
@@ -52,19 +54,22 @@ priv fn Voice.flush(mut v: Voice) needs { std.os.Libc } {
     v.text.clear()
 }
 
+priv fn speak(program: Vec<u8>, status: Shared<Atomic<u8>>, voice: Shared<std.sync.Mutex<Voice>>, kind: Kind, text: [u8]) needs { std.os.Libc } {
+    status.with { s => raise(s, kind) }
+    if text.len() == 0 { return }
+    voice.with_mutex { mut v => v.flush() }
+    let line = std.bytes.Bytes.with_capacity(program.len() + text.len() + 3)
+    line.push_bytes(program)
+    line.push_str(": ")
+    line.push_bytes(text)
+    line.push_byte('\n')
+    btar.sys.write_all(2, line.view_of()) ?? ()
+}
+
 /// Says things at once.
 pub layer Report.Terminal(move program: Vec<u8>, move quoting: btar.quote.Quoting, move status: Shared<Atomic<u8>>, move voice: Shared<std.sync.Mutex<Voice>>): Report needs { std.os.Libc, btar.sys.Sys } {
-    fn say(kind: Kind, text: [u8]) {
-        status.with { s => raise(s, kind) }
-        if text.len() == 0 { return }
-        voice.with_mutex { mut v => v.flush() }
-        let line = std.bytes.Bytes.with_capacity(program.len() + text.len() + 3)
-        line.push_bytes(program)
-        line.push_str(": ")
-        line.push_bytes(text)
-        line.push_byte('\n')
-        btar.sys.write_all(2, line.view_of()) ?? ()
-    }
+    fn say(kind: Kind, text: [u8]) { speak(program, status, voice, kind, text) }
+    fn once(number: u64, text: [u8]) { speak(program, status, voice, .Failure, text) }
     fn style() -> btar.quote.Style { quoting.style }
     fn push_name(mut out: std.bytes.Bytes, name: [u8]) { quoting.push(mut out, name) }
     fn push_quoted(mut out: std.bytes.Bytes, text: [u8]) { btar.quote.Quoting { style: .Locale, utf8: quoting.utf8 }.push(mut out, text) }
@@ -86,6 +91,7 @@ pub layer Report.Terminal(move program: Vec<u8>, move quoting: btar.quote.Quotin
 /// Something that was said while others were still to be heard.
 pub enum Event {
     Say { kind: Kind, text: Vec<u8> }
+    Once { number: u64, text: Vec<u8> }
     Tell { text: str }
     Print { text: Vec<u8> }
 }
@@ -93,6 +99,7 @@ pub enum Event {
 /// Writes down what is said, to be said later.
 pub layer Report.Recorder(move into: Shared<std.sync.Mutex<Vec<Event>>>): Report needs { Report } {
     fn say(kind: Kind, text: [u8]) { into.with_mutex { mut v => v.push(.Say { kind, text: text.to_vec() }) } }
+    fn once(number: u64, text: [u8]) { into.with_mutex { mut v => v.push(.Once { number, text: text.to_vec() }) } }
     fn style() -> btar.quote.Style { Report.style() }
     fn push_name(mut out: std.bytes.Bytes, name: [u8]) { Report.push_name(mut out, name) }
     fn push_quoted(mut out: std.bytes.Bytes, text: [u8]) { Report.push_quoted(mut out, text) }
@@ -114,10 +121,12 @@ priv fn add_text(mut v: Vec<Event>, text: [u8]) {
     v.push(.Print { text: text.to_vec() })
 }
 
-/// Say what was written down.
-pub fn replay(events: Vec<Event>) needs { Report } {
+/// Say what was written down. `last` is the number of what was last found wrong with something that's
+/// done in parts.
+pub fn replay(events: Vec<Event>, mut last: u64) needs { Report } {
     for e in events { match e {
         .Say { kind, text } => Report.say(kind, text),
+        .Once { number, text } => if number != last { last = number; Report.say(.Failure, text) },
         .Tell { text } => Report.tell(text),
         .Print { text } => Report.print(text),
     } }
@@ -149,9 +158,10 @@ pub fn note(text: [u8]) needs { Report } { Report.say(.Note, text) }
 pub fn failure(text: [u8]) needs { Report } { Report.say(.Failure, text) }
 
 /// `NAME: Cannot WHAT: REASON`.
-pub fn cannot(what: str, name: [u8], e: std.os.Errno) needs { Report, btar.sys.Sys } {
-    failure(about("", name, ": Cannot $what: ${btar.sys.message(e.code)}").view_of())
-}
+pub fn cannot(what: str, name: [u8], e: std.os.Errno) needs { Report, btar.sys.Sys } { failure(failing(what, name, e).view_of()) }
+
+/// That text.
+pub fn failing(what: str, name: [u8], e: std.os.Errno) -> std.bytes.Bytes needs { Report, btar.sys.Sys } { about("", name, ": Cannot $what: ${btar.sys.message(e.code)}") }
 
 /// Say why, and that this is the end.
 pub fn fatal(text: [u8]) -> Stop needs { Report } {

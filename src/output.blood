@@ -21,9 +21,16 @@ pub struct Sink {
     priv packer: Vec<btar.pack.Packer> = []
     /// The program that compresses it, or 0.
     priv child: i32 = 0
+    /// How much there is in the file, and up to where room is set aside for more.
+    priv filled: u64 = 0
+    priv room: u64 = 0
     /// Contents on their way from a file to an archive that isn't compressed.
     priv copy: Vec<u8> = []
 }
+
+/// From this size on, room for `AHEAD` more bytes is set aside.
+const RESERVE: u64 = 16 << 20
+const AHEAD: u64 = 64 << 20
 
 /// Open the archive called `name` for writing.
 pub fn open(name: Vec<u8>, o: btar.options.Options, width: u64) -> Sink needs { Writing, btar.child.Spawn, std.sys.Env } fails { btar.report.Stop } {
@@ -52,7 +59,7 @@ pub fn on(fd: i32, name: Vec<u8>, o: btar.options.Options, from: u64) -> Sink ne
     let _ = std.os.Libc.fstat(fd, mut st) ?? 0
     let regular = std.sys.stat_mode(st) & 0o170000 == 0o100000
     Sink {
-        fd, name: name.clone(), record: o.blocking * 512, nowhere: is_null(fd), open: fd == 1, total: from, from,
+        fd, name: name.clone(), record: o.blocking * 512, nowhere: is_null(fd), open: fd == 1, total: from, from, filled: from,
         identity: if regular { .Some((std.sys.stat_dev(st), std.sys.stat_ino(st))) } else { .None },
     }
 }
@@ -86,8 +93,26 @@ pub fn Sink.heavy(s: Sink, next: btar.board.Next) -> bool {
     bytes >= btar.pack.LOAD
 }
 
+/// Get ready to write `n` bytes.
+priv fn Sink.expect(mut s: Sink, n: u64) needs { btar.sys.Sys } {
+    s.filled += n
+    if s.filled < RESERVE || s.filled + AHEAD / 2 < s.room || s.identity is .None || s.open || s.child != 0 { return }
+    let from = std.num.max<u64>(s.room, s.filled)
+    btar.sys.reserve(s.fd, from, AHEAD)
+    s.room = from + AHEAD
+}
+
+/// Give back room that wasn't needed. The file keeps its size.
+priv fn Sink.release_room(s: Sink) needs { Writing } {
+    if s.room == 0 { return }
+    let st = std.sys.zero_stat()
+    let ok = (std.os.Libc.fstat(s.fd, mut st) ?? -1) == 0
+    if ok { let _ = btar.sys.Sys.ftruncate(s.fd, std.sys.stat_size(st)) ?? 0 }
+}
+
 /// Give up on the archive because it can't be written.
 priv fn Sink.stuck(s: Sink, e: std.os.Errno) -> btar.report.Stop needs { Writing, btar.child.Spawn } {
+    s.release_room()
     btar.report.cannot("write", s.name, e)
     if s.child != 0 {
         btar.sys.close(s.fd)
@@ -111,6 +136,7 @@ pub fn Sink.write(mut s: Sink, b: btar.board.Board, bytes: [u8]) needs { Writing
     s.total += bytes.len()
     if s.nowhere { return }
     if s.packer.len() == 0 {
+        s.expect(bytes.len())
         try { btar.sys.write_all(s.fd, bytes)? } catch { e => fail s.stuck(e) }
         return
     }
@@ -130,8 +156,11 @@ pub fn Sink.write_pieces(mut s: Sink, b: btar.board.Board, pieces: Vec<btar.boar
         for p in pieces { s.write(b, p.data.view_of())? }
         return
     }
-    for p in pieces { s.total += p.data.len }
+    let n: u64 = 0
+    for p in pieces { n += p.data.len }
+    s.total += n
     if s.nowhere { return }
+    s.expect(n)
     try { write_all(s.fd, pieces)? } catch { e => fail s.stuck(e) }
 }
 
@@ -153,6 +182,7 @@ pub fn Sink.keep(mut s: Sink, b: btar.board.Board, n: u64) needs { Writing, btar
     if s.packer.len() > 0 {
         if s.packer[0].add(n) { s.send_off(b, false)? }
     } else if !s.nowhere {
+        s.expect(n)
         try { btar.sys.write_all(s.fd, s.copy[0..n])? } catch { e => fail s.stuck(e) }
     }
 }
@@ -179,6 +209,7 @@ pub fn Sink.catch_up(mut s: Sink, b: btar.board.Board) needs { Writing, btar.chi
         let head = s.packer[0].head(l)
         let tail = s.packer[0].tail(l)
         let why: Option<std.os.Errno> = .None
+        s.expect(head.len() + l.size + tail.len())
         try {
             btar.sys.write_all(s.fd, head)?
             btar.sys.write_all(s.fd, l.out[0..l.size])?
@@ -226,6 +257,7 @@ pub fn Sink.finish(mut s: Sink, b: btar.board.Board) needs { Writing, btar.child
         s.send_off(b, true)?
         while !s.packer[0].idle() { s.wait(b)? }
     }
+    s.release_room()
     if s.fd != 1 {
         try { let _ = btar.sys.Sys.close(s.fd)? } catch { e => { btar.report.cannot("close", s.name, e); fail btar.report.gone() } }
     }

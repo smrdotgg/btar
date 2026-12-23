@@ -48,9 +48,37 @@ priv struct Doubt {
     old: Seen
 }
 
+/// A file that's open, and gets its contents from several jobs.
+priv struct Flowing {
+    fd: i32
+    number: u64
+    path: Vec<u8>
+    base: u32
+    own: u64
+    wanted: btar.place.Wanted
+    flow: btar.members.Flow
+    /// Whether its contents are far ahead in the archive. If so, `at` is where the rest of them
+    /// start, `left` how much that is, and `to` where in the file it belongs.
+    far: bool
+    at: u64
+    left: u64
+    to: u64 = 0
+    /// Up to where room is set aside.
+    room: u64 = 0
+    /// The first job it's in, and the last so far.
+    first: u64
+    last: Option<u64> = .None
+}
+
 /// Whether the directory that a name is in can be used.
 @derive(Copy, Eq)
-priv enum Lead { Fine, After { job: u64 }, Refused }
+priv enum Lead {
+    Fine
+    After { job: u64 }
+    Refused
+    /// It has to be made, but that could change what jobs find that aren't done yet.
+    Wait
+}
 
 /// Why the planner stops for now.
 @derive(Copy, Eq)
@@ -103,6 +131,11 @@ pub struct Planner {
     priv said_contiguous: bool = false
     /// Whether that was said about the member at hand.
     priv told: bool = false
+    /// The file that's being written, if there is one, and how many there were.
+    priv flowing: Vec<Flowing> = []
+    priv flowed: u64 = 0
+    /// The last one of them that couldn't be written to.
+    pub troubled: u64 = 0
     /// Whether names that differ in case only are the same to the file system.
     priv folds: bool = false
 }
@@ -110,6 +143,13 @@ pub struct Planner {
 const BLOCK: u64 = 512
 /// Files up to this size are written from the window that they were read in.
 const SMALL: u64 = 256 << 10
+/// Those that are far ahead and not smaller than `BIG` are written in parts of size `UNIT`.
+const BIG: u64 = 16 << 20
+const UNIT: u64 = 8 << 20
+/// For those from `RESERVE` on, room is set aside. It's `AHEAD` at a time if we have only the
+/// archive's word that there is so much.
+const RESERVE: u64 = 4 << 20
+const AHEAD: u64 = 64 << 20
 
 pub fn Planner.new(move reader: btar.members.Reader, o: btar.options.Options, rules: btar.place.Rules) -> Planner needs { btar.sys.Sys } {
     let picker = btar.select.Picker.new(o)
@@ -126,6 +166,7 @@ pub fn Planner.new(move reader: btar.members.Reader, o: btar.options.Options, ru
 pub fn Planner.step(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.Event>>>) -> Step needs { Planning } fails { btar.report.Stop } {
     loop {
         if p.ready.len() > 0 { return .Jobs }
+        if p.flowing.len() > 0 { p.flow(log)?; continue }
         if p.doubt.is_some() {
             if !p.idle() { p.give_away(); return .Drain }
             if p.doubt.take() is .Some(d) { p.look_again(d) }
@@ -153,6 +194,7 @@ pub fn Planner.step(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.E
         p.hear(log)
         p.have = false
         if p.over { return .End }
+        if p.flowing.len() > 0 { continue }
         p.reader.pass(p.m)?
         p.turn()
     }
@@ -170,7 +212,7 @@ pub fn Planner.hear(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.E
     for e in all { match e {
         .Say { kind, text } => p.job.tasks.push(btar.crew.Task { what: .Say, say: kind, path: add(mut p.job.text, text) }),
         .Print { text } => p.job.tasks.push(btar.crew.Task { what: .Print, path: add(mut p.job.text, text) }),
-        .Tell { .. } => {}
+        .Once { .. } | .Tell { .. } => {}
     } }
 }
 
@@ -366,9 +408,12 @@ priv fn key_of(path: [u8], folds: bool) -> Key {
 priv fn Planner.deal(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.Event>>>) -> bool needs { Planning } fails { btar.report.Stop } {
     let kind = p.m.meta.kind
     let (far, stream) = p.fetch()?
-    if stream && !p.idle() { return false }
     if p.m.is_file() { p.cast(); p.hear(log) }
-    if p.o.mode is .Compare { p.check(far, stream)?; return true }
+    if p.o.mode is .Compare {
+        if stream && !p.idle() { return false }
+        p.check(far, stream)?
+        return true
+    }
     let path = p.picker.bases[p.at.to_u64()].clone()
     let base = path.len().to_u32()
     path.push_bytes(p.name)
@@ -376,6 +421,7 @@ priv fn Planner.deal(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
     let k = key_of(path, p.folds)
     if k.odd { p.alias = true }
     let lead = p.lead_to(path, k.parent, true)
+    if lead is .Wait { return false }
     p.hear(log)
     let before: Option<Seen> = if p.seen.index_of_opt(k.own) is .Some(i) { .Some(p.seen.values_view()[i]) } else { .None }
     path.push(0)
@@ -384,9 +430,11 @@ priv fn Planner.deal(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
         p.directory(path, base, k.own, lead, before)
         return true
     }
+    // If nothing that's still to be done can be in its way, a large file is made right now.
+    let clear = lead is .Fine && before is .None && !p.alias && !(p.rules.existing is .Overwrite) && (stream || far && p.m.stored >= BIG && !p.m.sparse)
     // Whether a directory gives way can't be told in advance.
     let over = before is .Some(b) && b.is is .Directory
-    if (stream || over) && !p.idle() { return false }
+    if (stream && !clear || over) && !p.idle() { return false }
     if before is .Some(b) { if b.is is .Held && p.rules.existing is .Keep | .Skip {
         if p.rules.existing is .Keep { p.refuse(path, base.to_u64(), std.os.EEXIST) } else { btar.place.skipping(p.rules, path, base.to_u64()) }
         return true
@@ -405,6 +453,7 @@ priv fn Planner.deal(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
                 btar.report.failure(btar.report.about("", p.m.name, ": malformed sparse archive member").view_of())
                 return true
             }
+            if clear { p.begin(path, base, k.own, wanted, far); return true }
             if stream { p.stream(path, base.to_u64(), wanted)? } else {
                 t.path = add(mut p.job.text, path)
                 p.put(t, far)
@@ -624,6 +673,7 @@ priv fn Planner.lead_to(mut p: Planner, path: Vec<u8>, parent: u64, make: bool) 
             if p.seen.index_of_opt(k.own) is .Some(i) { lead = leading(p.seen.values_view()[i]); continue }
             // One that this run didn't make is as good as any.
             if !make { return .Fine }
+            if p.alias && !p.idle() { return .Wait }
             p.look_at(btar.sys.cpath(path[0..end]))
             let _ = p.seen.put(k.own, Seen { is: .Directory })
         }
@@ -729,6 +779,69 @@ pub fn Planner.cast(mut p: Planner) needs { btar.report.Report } {
         // GNU tar takes this for an error when it compares.
         btar.report.Report.say(if compare { .Failure } else { .Note }, btar.report.about("", p.name, ": Unknown file type '${std.text.from_utf8_lossy([kind])}', ${if compare { "diffed" } else { "extracted" }} as normal file").view_of())
     }
+}
+
+/// Create a file that others are to write.
+priv fn Planner.begin(mut p: Planner, path: Vec<u8>, base: u32, own: u64, wanted: btar.place.Wanted, far: bool) needs { Planning } {
+    if !btar.place.prepare(p.rules, path, base.to_u64(), wanted) { return }
+    let .Some(fd) = btar.place.create(p.rules, path, base.to_u64(), wanted) else { return }
+    if far { btar.sys.reserve(fd, 0, p.m.stored) }
+    let f = Flowing { fd, number: p.flowed + 1, path: path.clone(), base, own, wanted, flow: btar.members.Flow.new(), far, at: p.m.data_at, left: p.m.stored, first: 0 }
+    p.flowed += 1
+    if far {
+        // What's left of the window is in the middle of this file.
+        p.reader.source.jump(p.m.data_at + (p.m.stored + BLOCK - 1) / BLOCK * BLOCK)
+        p.turn()
+        p.cut()
+        f.first = p.job.id
+    }
+    p.flowing.push(f)
+}
+
+/// Have the next part of the file at hand written.
+priv fn Planner.flow(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.Event>>>) needs { Planning } fails { btar.report.Stop } {
+    let t = btar.crew.Task { what: .Part, fd: p.flowing[0].fd, number: p.flowing[0].number, base: p.flowing[0].base, wanted: p.flowing[0].wanted, far: p.flowing[0].far }
+    if t.far {
+        t.len = std.num.min<u64>(p.flowing[0].left, UNIT)
+        t.at = p.flowing[0].at
+        t.to = p.flowing[0].to
+        p.flowing[0].at += t.len
+        p.flowing[0].to += t.len
+        p.flowing[0].left -= t.len
+    } else {
+        let next = p.reader.piece(p.m, mut p.flowing[0].flow)?
+        p.turn()
+        p.hear(log)
+        // One after the other: only one can write to a file at a time.
+        if p.flowing[0].last is .Some(job) { p.need(job) }
+        p.flowing[0].last = .Some(p.job.id)
+        if next is .Some(s) {
+            t.at = s.from
+            t.len = s.to - s.from
+            t.to = s.at
+            let room = p.flowing[0].room
+            if s.at + AHEAD / 2 > room && s.at >= RESERVE && room < p.m.stored && !p.m.sparse {
+                let more = std.num.min<u64>(AHEAD, p.m.stored - room)
+                btar.sys.reserve(t.fd, room, more)
+                p.flowing[0].room = room + more
+            }
+        }
+    }
+    t.path = add(mut p.job.text, p.flowing[0].path)
+    if t.len > 0 {
+        p.job.tasks.push(t)
+        if t.far { p.cut() }
+        return
+    }
+    t.what = if p.flowing[0].flow.cut { .Close } else { .Finish }
+    if p.m.sparse { t.size = p.m.meta.size }
+    p.job.tasks.push(t)
+    if t.far { p.job.since = .Some(p.flowing[0].first) }
+    let _ = p.seen.put(p.flowing[0].own, Seen { is: .File, job: p.job.id })
+    if t.far { p.cut() }
+    p.flowing.clear()
+    p.reader.pass(p.m)?
+    p.turn()
 }
 
 /// Write a file while reading it. Everything before it is done.

@@ -46,6 +46,8 @@ pub shareable extern service Sys {
     fn localtime_r(@ptr seconds: [i64], mut into: Tm) -> std.ffi.Ptr<Tm> = "localtime_r";
     fn gmtime_r(@ptr seconds: [i64], mut into: Tm) -> std.ffi.Ptr<Tm> = "gmtime_r";
     fn mktime(mut from: Tm) -> i64 = "mktime";
+    @target(os: "linux") fn fallocate(fd: i32, mode: i32, offset: i64, count: i64) -> i32 = "fallocate";
+    @target(os: "linux") fn fstatfs(fd: i32, @ptr mut into: [u64]) -> i32 = "fstatfs";
     @target(os: "linux") fn fadvise(fd: i32, offset: i64, count: i64, advice: i32) -> i32 = "posix_fadvise";
 }
 
@@ -149,6 +151,19 @@ pub fn id_of(name: [u8], group: bool) -> Option<u32> needs { Sys } {
     let path = cpath(name)
     let code = if group { Sys.getgrnam_r(path, mut e, mut text, mut found) } else { Sys.getpwnam_r(path, mut e, mut text, mut found) }
     if code == 0 && found.at != 0 { .Some(e.id) } else { .None }
+}
+
+/// Have the file system set aside room for `count` bytes from `at` on, which makes writing them
+/// faster. It's only done where that's known to be so: others may not compress them then, or fill
+/// them with zeros first.
+pub fn reserve(fd: i32, at: u64, count: u64) needs { Sys } {
+    if !std.os.linux() { return }
+    let about: [u64; 32] = [0; 32]
+    if Sys.fstatfs(fd, mut about) != 0 { return }
+    // ext4, XFS and overlays, which tend to be on one of these.
+    if !(about[0] is 0xef53 | 0x5846_5342 | 0x794c_7630) { return }
+    // The size stays what it is.
+    let _ = Sys.fallocate(fd, 1, at.to_i64(), count.to_i64())
 }
 
 /// The name of the locale's character encoding, once `setlocale` has read the environment.

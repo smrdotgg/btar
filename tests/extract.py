@@ -2,7 +2,7 @@
 """Extract archives with btar and GNU tar, and compare the files, what both say, and how they exit.
 
 usage: extract.py BTAR [GNU_TAR] [-k TEXT]"""
-import concurrent.futures, hashlib, os, random, re, shutil, stat, subprocess, sys, tempfile, time
+import concurrent.futures, gzip, hashlib, os, random, re, resource, shutil, signal, stat, subprocess, sys, tempfile, time
 
 from craft import CRAFTED, END, GNU, data, hdr, pax
 from trees import TREES
@@ -118,6 +118,11 @@ MADE = {
 }
 # The same files to macOS, two at a time. The second of them has to win.
 MADE["case"] = b"".join(f(b"%s/%s%d" % (d, n, i), n * (i * 97)) for i in range(150) for d, n in ((b"dir", b"name"), (b"Dir", b"NAME"))) + END
+# Files that are written in parts, by several threads.
+LINES = b"".join(b"%015d\n" % i for i in range(20 << 16))
+MADE["vast"] = f(b"a") + f(b"v1", LINES) + h(b"v2", b"v1") + f(b"v1", b"again") + f(b"d/v3", LINES[5:17_000_000]) + d(b"d/", 0o711) + f(b"v4", LINES[1:5_000_000]) + l(b"v4", b"x") + d(b"v5/") + f(b"v5", LINES[7:]) + f(b"v6", LINES[:4_500_001]) + f(b"v6", LINES[9:]) + h(b"v7", b"v6") + f(b"z", mode=b"0000600\0") + END
+MADE["vast2"] = l(b"out", b"/nowhere") + f(b"out/v1", LINES) + l(b"in", b"d") + f(b"in/v2", LINES[3:]) + f(b"d/v2", LINES[4:]) + f(b"no/v3", LINES[2:], mode=b"0004755\0") + f(b"e") + END
+MADE["cutvast"] = f(b"a") + f(b"v1", LINES)[:-3_000_000]
 ALONE = {}
 for i in range(12):
     MADE[f"jumble{i}"] = jumble(i)
@@ -146,6 +151,11 @@ CASES += [("closed", "tree-small", ["-xv"]), ("closed", "implied", ["-xv"]), ("c
 CASES += [(b, n, ["-xv"] + a) for b in ("", "<") for n in ALONE for a in ([], ["-P"], ["-k"])]
 CASES += [("<", n, ["-xv"]) for n in list(MADE) + ["tree-gnu", "tree-many", "short3", "cutdata", "cutdata2", "sparse", "sparse2", "sparsepax1"]]
 MADE["aliased"] = b"".join(f(b"%s/%d" % (r, i % 40), bytes([i % 256]) * 9000) for i in range(600) for r in ((b"one", b"two")[i % 2],)) + END
+# Compressed archives, and files that can't be written to the end.
+PACKED = ["vast", "vast2", "cutvast", "big", "cutbig", "cutbig2", "over", "dups", "hard", "sparse", "sparse2", "tree-gnu"]
+CASES += [("", n + "." + z, ["-xv"]) for n in PACKED for z in ("gz", "zst")] + [("occupied", "over.gz", ["-xv", "-k"])]
+CASES += [("", n, ["-xv", o]) for n in ("vast", "vast.gz") for o in ("-k", "--overwrite", "-U")]
+CASES += [("limit", n, ["-x"]) for n in ("vast", "vast.gz", "big", "big.gz")]
 if sys.platform == "darwin":
     # GNU tar has no fixes there that Ubuntu made for directories, and loses its way in archives with empty names.
     CASES = [c for c in CASES if "--no-overwrite-dir" not in c[2] and c[1] != "blanks" and not any(a.startswith("--one-top-level") for a in c[2]) and "oldgnu" not in c[1]]
@@ -177,6 +187,12 @@ def prepare(name, top):
             os.symlink("real", f"{top}/{n}")
     elif name == "closed":
         os.chmod(top, 0o500)
+
+
+def little():
+    """Let no file become larger than this."""
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (4 << 20, 4 << 20))
 
 
 def snapshot(top):
@@ -212,6 +228,7 @@ def run(tool, case, n, which):
     before, name, argv = case
     top = f"{work}/{n}.{which}"
     os.mkdir(top)
+    limit = before == "limit"
     env = {"PATH": os.environ["PATH"], "LC_ALL": "C.UTF-8", "TZ": "Europe/Berlin", "HOME": "/"}
     prepare(before, top)
     try:
@@ -221,7 +238,7 @@ def run(tool, case, n, which):
                 cat.stdout.close()
         else:
             # Options for names come after the archive.
-            r = subprocess.run(["tar", argv[0] + "f", f"../{name}.tar"] + argv[1:], executable=tool, cwd=top, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+            r = subprocess.run(["tar", argv[0] + "f", f"../{name}.tar"] + argv[1:], executable=tool, cwd=top, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30, restore_signals=not limit, preexec_fn=little if limit else None)
         said = r.stdout, r.stderr, r.returncode
     except subprocess.TimeoutExpired:
         said = b"", b"timed out", -1
@@ -230,6 +247,8 @@ def run(tool, case, n, which):
     subprocess.run(["chmod", "-R", "u+rwx", top], stderr=subprocess.DEVNULL)
     shutil.rmtree(top)
     err = re.sub(rb", [0-9.]+[KMGT]?i?B/s", b", SPEED", said[1])
+    # GNU tar has this for writes that are done in part. The numbers depend on its buffer.
+    err = re.sub(rb"Wrote only [0-9]+ of [0-9]+ bytes", b"Cannot write: " + os.strerror(27).encode(), err)
     err = re.sub(rb"tar: [0-9]+: Child", b"tar: PID: Child", err)
     return files, said[0], re.sub(rb"[0-9]+\.[0-9]+ s in the future", b"N s in the future", err), said[2]
 
@@ -302,6 +321,13 @@ def main():
     tar("many", "many")
     tar("small", "tags", "mixed/links")
     os.chdir(work)
+    for name in PACKED:
+        with open(name + ".tar", "rb") as body:
+            body = body.read()
+        with open(name + ".gz.tar", "wb") as out:
+            out.write(gzip.compress(body, 1))
+        if shutil.which("zstd"):
+            subprocess.run(["zstd", "-q", name + ".tar", "-o", name + ".zst.tar"], check=True)
     jobs = [(n, c) for n, c in enumerate(CASES) if only in " ".join([c[0], c[1]] + c[2])]
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(8) as pool:

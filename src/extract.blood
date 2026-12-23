@@ -72,7 +72,7 @@ priv fn do_job(mut w: btar.crew.Worker, rules: btar.place.Rules, move job: btar.
 
 /// Say what came of a job, and use its window again.
 priv fn take_in(mut p: btar.plan.Planner, move d: btar.crew.Done) needs { btar.report.Report } {
-    btar.report.replay(d.events)
+    btar.report.replay(d.events, mut p.troubled)
     p.done = d.id + 1
     if d.window.len() > 0 { p.reader.source.spare.push(d.window) }
 }

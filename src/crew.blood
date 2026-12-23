@@ -3,7 +3,13 @@
 namespace btar.crew
 
 @derive(Copy, Eq)
-pub enum What { File, Link, Symlink, Node, Compare, Say, Print }
+pub enum What {
+    File, Link, Symlink, Node, Compare, Say, Print
+    /// Write some of a file that's open.
+    Part
+    /// Nothing more comes for that file. With `Close`, that's because the archive has ended.
+    Finish, Close
+}
 
 /// Bytes `from..to` of some text.
 @derive(Copy)
@@ -38,6 +44,10 @@ pub struct Task {
     pub look: bool = false
     /// Whether a file has to have the time that it's compared with to the nanosecond.
     pub exact: bool = false
+    /// The file that's open, how many there were before it, and where in it the contents belong.
+    pub fd: i32 = -1
+    pub number: u64 = 0
+    pub to: u64 = 0
 }
 
 pub struct Job {
@@ -48,8 +58,9 @@ pub struct Job {
     pub runs: Vec<btar.board.Run> = []
     /// Jobs that have to be done before.
     pub needs: Vec<u64> = []
-    /// Whether all earlier jobs have to be.
+    /// Whether all earlier jobs have to be, and otherwise from which one on.
     pub alone: bool = false
+    pub since: Option<u64> = .None
     /// See `btar.place.Rules`.
     pub indent: u64 = INDENT
 }
@@ -122,6 +133,7 @@ priv fn Slots.take(mut s: Slots) -> Option<Job> {
         if s.slots[i].job is .Some(j) {
             if j.alone && id > s.open { able = false }
             for n in j.needs { if !s.is_done(n) { able = false; break } }
+            if j.since is .Some(from) { for n in std.num.max<u64>(from, s.open)..id { if !s.is_done(n) { able = false; break } } }
         }
         if able {
             s.slots[i].state = .Running
@@ -238,7 +250,10 @@ pub struct Worker {
     priv eye: btar.compare.Eye = btar.compare.Eye.new()
 }
 
+/// How much is copied at a time: what fits into the cache, or more when others work on the same
+/// file, since only one can write to it.
 const PART: u64 = 256 << 10
+const LARGE: u64 = 1 << 20
 
 /// Do all that `job` says. Reports are to be collected by whoever calls this.
 pub fn Worker.run(mut w: Worker, r: btar.place.Rules, job: Job) needs { btar.place.Placing } {
@@ -250,6 +265,12 @@ pub fn Worker.run(mut w: Worker, r: btar.place.Rules, job: Job) needs { btar.pla
             .Print => btar.report.Report.print(path),
             .Say => btar.report.Report.say(t.say, path),
             .File => w.file(r, job, t, path),
+            .Part => w.part_of(r, job, t, path),
+            .Finish => {
+                if t.size > 0 { try { let _ = btar.sys.Sys.ftruncate(t.fd, t.size.to_i64())? } catch { e => btar.report.cannot("truncate", path[base..path.len() - 1], e) } }
+                btar.place.finish(r, t.fd, path, base, t.wanted)
+            }
+            .Close => btar.sys.close(t.fd),
             .Compare => btar.compare.compare(mut w.eye, r, job, t, path),
             .Symlink => if btar.place.prepare(r, path, base, t.wanted) { btar.place.symlink(r, path, base, t.target.of(job.text), t.wanted) },
             .Link => if btar.place.prepare(r, path, base, t.wanted) { btar.place.link(r, path, base, t.target.of(job.text), t.look) },
@@ -267,27 +288,34 @@ priv fn Worker.file(mut w: Worker, r: btar.place.Rules, job: Job, t: Task, path:
     btar.place.finish(r, fd, path, base, t.wanted)
 }
 
+/// Write some of the contents of a file.
+priv fn Worker.part_of(mut w: Worker, r: btar.place.Rules, job: Job, t: Task, path: [u8]) needs { btar.place.Placing } {
+    try { if t.far { w.carry(r.archive, t.at, t.fd, t.to, t.len, true, LARGE)? } else { btar.sys.write_at(t.fd, job.window[t.at..t.at + t.len], t.to)? } } catch {
+        e => btar.report.Report.once(t.number, btar.report.failing("write", path[t.base.to_u64()..path.len() - 1], e).view_of()),
+    }
+}
+
 /// Write the contents of a file.
 priv fn Worker.fill(mut w: Worker, r: btar.place.Rules, job: Job, t: Task, fd: i32) needs { btar.place.Placing } fails { std.os.Errno } {
     if t.runs.to == 0 {
-        if t.far { w.carry(r.archive, t.at, fd, 0, t.len, false)? } else if t.len > 0 { btar.sys.write_all(fd, job.window[t.at..t.at + t.len])? }
+        if t.far { w.carry(r.archive, t.at, fd, 0, t.len, false, PART)? } else if t.len > 0 { btar.sys.write_all(fd, job.window[t.at..t.at + t.len])? }
         return
     }
     let at = t.at
     for i in t.runs.from..t.runs.to {
         let run = job.runs[i.to_u64()]
-        if t.far { w.carry(r.archive, at, fd, run.at, run.len, true)? } else { btar.sys.write_at(fd, job.window[at..at + run.len], run.at)? }
+        if t.far { w.carry(r.archive, at, fd, run.at, run.len, true, PART)? } else { btar.sys.write_at(fd, job.window[at..at + run.len], run.at)? }
         at += (run.len + 511) / 512 * 512
     }
     let _ = btar.sys.Sys.ftruncate(fd, t.size.to_i64())?
 }
 
-/// Copy `len` bytes from one file to another.
-priv fn Worker.carry(mut w: Worker, from: i32, from_at: u64, to: i32, to_at: u64, len: u64, seek: bool) needs { btar.place.Placing } fails { std.os.Errno } {
-    if w.part.len() == 0 { w.part = std.Vec.zeroed_u8(PART) }
+/// Copy `len` bytes from one file to another, up to `most` at a time.
+priv fn Worker.carry(mut w: Worker, from: i32, from_at: u64, to: i32, to_at: u64, len: u64, seek: bool, most: u64) needs { btar.place.Placing } fails { std.os.Errno } {
+    if w.part.len() < most { w.part = std.Vec.zeroed_u8(most) }
     let done: u64 = 0
     while done < len {
-        let want = std.num.min<u64>(PART, len - done)
+        let want = std.num.min<u64>(most, len - done)
         let got = try { std.os.Libc.pread(from, mut w.part[0..want], (from_at + done).to_i64())?.to_u64() } catch { e => if e.code == std.os.EINTR { continue } else { fail e } }
         if got == 0 { fail std.os.Errno { code: std.os.EIO } }
         if seek { btar.sys.write_at(to, w.part[0..got], to_at + done)? } else { btar.sys.write_all(to, w.part[0..got])? }
