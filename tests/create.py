@@ -133,7 +133,7 @@ def run(tool, case, n, which):
             os.unlink(extra)
     if "--atime-preserve" in case and "../holes" in case:
         top = f"{work}/holes/{case[-1].split('/')[0]}"
-        data += b"".join(b"%d\n" % os.stat(f"{top}/{name}").st_atime_ns for name in sorted(os.listdir(top)))
+        data += b"".join(b"%d\n" % os.stat(f"{top}/{name}").st_atime_ns for name in sorted(os.listdir(top)) if os.path.isfile(f"{top}/{name}"))
     if "-clf" in case:
         # GNU tar names these in no particular order.
         r.stderr = b"\n".join(sorted(r.stderr.split(b"\n")))

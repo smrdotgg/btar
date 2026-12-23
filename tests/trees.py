@@ -109,7 +109,9 @@ def make_sparse(t):
     make("five", 1 << 20, *((i << 16, 4096) for i in range(4)), ((1 << 20) - 10, 10))
     make("many", 8 << 20, *((i << 16, 1000) for i in range(100)))
     make("large", 30 << 20, (0, 300_000), (10 << 20, 3 << 20), (20 << 20, 1_000_001))
-    make("vast", 20 << 30, (12345, 1), (9 << 30, 5000))
+    if sys.platform != "darwin":
+        # There, GNU tar reads all of it.
+        make("vast", 20 << 30, (12345, 1), (9 << 30, 5000))
     make("full", 100_000, (0, 100_000))
     make("empty", 0)
     make("caf\u00e9", 100_000, (50_000, 10))
