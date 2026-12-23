@@ -34,6 +34,7 @@
   archive was read twice.
 - The last record of an archive from a pipe is read to its end. Before, the program that writes it could be killed for
   writing to nobody, which `set -o pipefail` takes for a failure.
+- The environment variable `TAPE` names the archive if there's no `-f`.
 - If standard output or error is closed (`2>&-`), messages can't end up in the archive.
 - A file that others make links to while it is read hasn't changed. What counts is what the archive tells of it.
 - Directories that changed while they were archived are reported, with exit status 1, as files are. A new file in

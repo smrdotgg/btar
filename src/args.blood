@@ -1067,6 +1067,7 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys, s
         if p.o.starting_file.is_some() { fail usage("'--starting-file' cannot be used with '${letter(m)}'") }
         if p.o.same_order { fail usage("'--same-order' cannot be used with '${letter(m)}'") }
     }
+    if p.o.archives.len() == 0 { if std.sys.Env.var_bytes("TAPE") is .Some(v) { p.o.archives.push(v.view_of().to_vec()) } }
     if p.o.archives.len() > 1 && !p.o.multi_volume { fail usage(b"Multiple archive files require '-M' option") }
     if p.o.snapshot.is_some() && p.o.newer.is_some() { fail usage(b"Cannot combine --listed-incremental with --newer") }
     if p.o.level.is_some() && p.o.snapshot.is_none() { btar.report.note(b"--level is meaningless without --listed-incremental") }

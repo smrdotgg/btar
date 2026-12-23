@@ -172,6 +172,9 @@ STEPS["sharing"] = "$ mkdir e; head -c 30000 /dev/zero > z; tar -cf 1.tar a:b z 
     f"$ exec 2>&1; (head -c {n} 3.tar; sleep 0.1; tail -c +{n + 1} 3.tar || echo broken) | tar {o}; echo $?" for n in (1024, 1536, 2048) for o in (
         "-tf -", "-xvf - -C e", "-xOf -", "-df -", "-tMf -", "-xMf - -C e", "-tf - no:pe", "-tf - --occurrence=1 s:s", "--test-label -f -", "-Af 1.tar /dev/stdin"))
 
+STEPS["tape"] = "$ mkdir -p e v; exec 2>&1; TAPE=all.tar tar -cv a:b h:h; TAPE=all.tar tar -t -f- < /dev/null; ls all.tar\n" + "\n".join(f"$ exec 2>&1; TAPE={tape} tar {o}; echo $?; ls . e v" for tape in ("all.tar", "-", "nope.tar") for o in (
+    "-t < /dev/null", "-xC e < all.tar", "-r p:p", "-x --one-top-level -C v", "-cM -L 20 p:p | cksum", "--show-defaults", "-t -f all.tar"))
+
 
 def header(name, kind=b"0", size=0, link=b"", more=()):
     h = bytearray(512)
