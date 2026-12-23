@@ -4,6 +4,7 @@
 usage: usage.py BTAR [GNU_TAR]
 """
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -114,7 +115,13 @@ if sys.platform == "darwin":
     CASES = [c for c in CASES if c != "--show-defaults" and not ("--one-top-level" in c and c.startswith(("-c", "--delete")))]
 
 
-def run(program, line, cwd, locale):
+def run(program, line, given, locale):
+    """What a command does in a copy of the directory `given`, so that others at the same time don't matter."""
+    with tempfile.TemporaryDirectory() as d:
+        return run_in(shutil.copytree(given, d + "/w"), program, line, locale)
+
+
+def run_in(cwd, program, line, locale):
     words = [] if line == "|" else line.split(" ")
     env = {"PATH": os.environ["PATH"], "LC_ALL": locale, "TZ": "UTC", "HOME": "/"}
     r = subprocess.run(["tar"] + words, executable=program, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
