@@ -37,6 +37,8 @@ pub struct Sink {
 
 /// How much of a file is copied at once. More takes longer, as the CPU's caches don't hold it.
 const PART: u64 = 1 << 20
+/// The same for files smaller than `MUCH`, for which a new buffer of that size isn't worth its memory.
+const LITTLE: u64 = 256 << 10
 /// From this size on, contents are worth another thread.
 const MUCH: u64 = 4 << 20
 /// What a pipe takes at once when it's ready.
@@ -287,7 +289,8 @@ pub fn Sink.read(mut s: Sink, fd: i32, at: u64, most: u64) -> u64 needs { std.os
         let n = std.num.min<u64>(most, s.packer[0].room())
         return std.os.Libc.pread(fd, mut s.packer[0].load.data[from..from + n], at.to_i64())?.to_u64()
     }
-    if s.copy.len() == 0 { s.copy = std.Vec.zeroed_u8(PART) }
+    let part = if most < MUCH { LITTLE } else { PART }
+    if s.copy.len() < part { s.copy = std.Vec.zeroed_u8(part) }
     let n = std.num.min<u64>(most, s.copy.len())
     std.os.Libc.pread(fd, mut s.copy[0..n], at.to_i64())?.to_u64()
 }
