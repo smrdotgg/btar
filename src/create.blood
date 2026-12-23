@@ -22,7 +22,7 @@ priv struct Scribe {
     first: Option<btar.board.Next>
 }
 
-pub bundle Making = { btar.walk.Files, btar.child.Spawn }
+pub bundle Making = { btar.walk.Files, btar.child.Spawn, std.tasks.Tasks }
 
 /// As much as is written in one go.
 const MOST: u64 = 2 << 20
@@ -51,6 +51,7 @@ pub fn make(move o: btar.options.Options, move sink: btar.output.Sink, move know
     // Questions are asked one after the other.
     let files = std.os.nofile_soft_limit()
     let width: u64 = if o.interactive { 1 } else { std.num.min<u64>(wide(), std.num.max<u64>(files / 16, 1)) }
+    sink.helped = width > 1
     let lines = o.verbose > 1 || o.block_number
     let voice = btar.archive.voice(o, if sink.open { 2 } else { 1 })?
     btar.report.Report.redirect(voice)
@@ -348,6 +349,7 @@ priv fn Scribe.copy_contents(mut s: Scribe, job: btar.walk.Job, b: btar.board.Bo
         let at = r.at
         let end = r.at + r.len
         stored += r.len
+        if short == 0 { at += s.sink.copy_together(c.fd, at, r.len)? }
         while at < end {
             let got: u64 = 0
             if short == 0 {

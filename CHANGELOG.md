@@ -5,6 +5,11 @@
 - gzip archives from a pipe (`curl … | tar -xz`) are decompressed on all CPUs from the start, and
   archives go to pipes in larger pieces.
 - `--zstd -cf` takes 10 to 25% less time, for archives that are 0.1% larger.
+- Files from 4 MB on are copied into archives by two threads, one of which reads while the other
+  writes.
+- Replacing an existing archive no longer waits until the new one is on the disk, which ext4 and XFS
+  have programs do when they close the file. As with archives that are new, that happens within the
+  next half minute.
 - Any number of names to leave out (`--exclude`, `-X`) takes hardly longer than one. Before, each file was
   compared with each name.
 - Listing a small archive takes less time than before.

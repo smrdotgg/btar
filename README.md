@@ -156,7 +156,8 @@ them, run the [Bench workflow](.github/workflows/bench.yml) in a fork, or
 
 - **Creating**: Workers walk the tree together. Each makes pieces of the archive, headers and contents
   of many files at once, and hands directories that it has no time for to others. A board keeps the
-  pieces in order, and one thread writes them. Large files are copied by that thread.
+  pieces in order, and one thread writes them. Large files are copied by that thread too, which
+  gets help from a second one, so that one can read while the other writes.
 - **Extracting**: One thread reads headers and plans. It gives workers whole batches of files to make,
   each together with the part of the archive where they are, and keeps track of what depends on what:
   directories before files, files before links to them, an older file before a newer one of the same
