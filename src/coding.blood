@@ -16,6 +16,13 @@ pub fn guess(head: [u8]) -> btar.options.Coding {
     .None
 }
 
+/// What the usual program for `asked` does with data that starts with `head`: `gzip` knows what `compress`
+/// made, and `zstd` what `xz` did.
+pub fn taken_for(asked: btar.options.Coding, head: [u8]) -> btar.options.Coding {
+    let is = guess(head)
+    if asked is .Gzip && is is .Compress || asked is .Zstd && is is .Xz | .Lzma { is } else { asked }
+}
+
 /// The kind that an archive called `name` should have. The suffix `.taz` can mean two of them.
 pub fn by_name(name: [u8], taz: btar.options.Coding) -> btar.options.Coding {
     let dot = std.bytes.rfind_byte(name, '.') ?? return .None

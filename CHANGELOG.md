@@ -31,6 +31,7 @@
 - If standard output or error is closed (`2>&-`), messages can't end up in the archive.
 - Directories that changed while they were archived are reported, with exit status 1, as files are. A new file in
   them may not be in the archive.
+- `-xzf` takes archives made by `compress` (`.tar.Z`), and `--zstd` those made by `xz`, as GNU tar's helpers do.
 - Many small differences from GNU tar are gone, which random options and archives brought to light:
   - `--exclude-tag`, `--exclude-caches`, `--exclude-ignore`, `--exclude-vcs-ignores` and their variants are for
     the names that come after them. In incremental archives, all that says what to leave out is for all names.

@@ -103,7 +103,12 @@ pub fn on(fd: i32, move far: Option<btar.far.Passage>, name: Vec<u8>, o: btar.op
         s.regular = false
     }
     s.far = move far
-    if !(o.coding is .None) { s.unpack(o.coding, o.program, regular)?; return s }
+    if !(o.coding is .None) {
+        // What starts with something else goes to a program after all.
+        let coding = if regular && btar.coding.known(o.coding) { let _ = s.need(512)?; btar.coding.taken_for(o.coding, s.data[s.at..s.end]) } else { o.coding }
+        s.unpack(coding, o.program, regular)?
+        return s
+    }
     let whole = s.need(512)?
     let head = s.data[s.at..s.end]
     if whole && btar.members.sums_up(head[0..512]) { return s }

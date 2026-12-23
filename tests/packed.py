@@ -116,6 +116,9 @@ def make():
         add("void." + end, b"")
         add("nil." + end, bytes(10240))
     add("wrong.gz", pack(["zstd", "-q"], tiny))
+    # What `compress` makes: nine bits for each byte, and a fresh start before that isn't enough.
+    codes = [c for i in range(0, len(tiny), 200) for c in [*tiny[i:i + 200], 256, *[0] * (-(len(tiny[i:i + 200]) + 1) % 8)]]
+    add("tiny.Z", b"\x1f\x9d\x90" + b"".join(sum(c << 9 * k for k, c in enumerate(codes[i:i + 8])).to_bytes(9, "little") for i in range(0, len(codes), 8)))
     names.append("sly.tar")
     names.append("tiny.tar")
     return names
@@ -151,6 +154,9 @@ def read_cases(names):
     yield ["-tzf", "."]
     yield ["-tzf", "tiny.zst"]
     yield ["--zstd", "-tf", "tiny.gz"]
+    for option, end in ("-z", "Z"), ("--zstd", "xz"), ("--zstd", "lzma"):
+        yield [option, "-tf", f"tiny.{end}"]
+        yield [option, "-xf", f"tiny.{end}", "t/one"]
     yield ["--test-label", "-zf", "tiny.gz"]
     yield ["-tRzf", "tiny.gz"]
     yield ["--totals", "-tf", "tiny.gz"]
