@@ -1,5 +1,5 @@
 #!/bin/sh
-# Get trees to pack: fetch.sh kernel|node|big DIRECTORY
+# Get trees to pack: fetch.sh kernel|node|big|small DIRECTORY
 set -eu
 tree=$1
 mkdir -p "$2"
@@ -37,6 +37,14 @@ case $tree in
     mv linux.tar.xz big/packed
     head -c 300000000 big/source | openssl enc -aes-128-ctr -K 00000000000000000000000000000001 -iv 0 2>/dev/null > big/noise
     head -c 700000000 big/source > big/half
+    ;;
+  small)
+    # A single package.
+    curl -fsSL --retry 5 -o lodash.tgz https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz
+    echo "bf690311ee7b95e713ba568322e3533f2dd1cb880b189e99d4edef13592b81764daec43e2c54c61d5c558dc5cfb35ecb85b65519e74026ff17675b6f8f916f4a  lodash.tgz" | sha512sum -c
+    tar -xzf lodash.tgz
+    rm lodash.tgz
+    mv package small
     ;;
   *) echo "no tree $tree" >&2; exit 2 ;;
 esac

@@ -7,7 +7,7 @@ import glob, json, os, re, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = "smrdotgg/btar"
-TREES = {"kernel": "Linux 6.12", "node": "`node_modules`", "big": "Four large files"}
+TREES = {"kernel": "Linux 6.12", "node": "`node_modules`", "big": "Four large files", "small": "`lodash`"}
 TASKS = {"create": "`-cf`", "extract": "`-xf`", "list": "`-tf`", "create-gz": "`-czf`", "extract-gz": "`-xzf`", "create-zst": "`--zstd -cf`", "extract-zst": "`--zstd -xf`", "list-zst": "`--zstd -tf`"}
 
 
@@ -27,7 +27,7 @@ def cell(row, ours, least):
     """A time, in bold if it's the least of its line."""
     if not row:
         return ""
-    time = f"{row['median'] * 1000:.0f} ms" if row["median"] < 0.02 else f"{row['median']:.2f}"
+    time = f"{row['median'] * 1000:.1f} ms" if row["median"] < 0.02 else f"{row['median']:.2f}"
     return (f"**{time}**" if row["median"] == least else time) + (f" ({row['median'] / ours:.1f}×)" if row["tool"] != "btar" else "")
 
 

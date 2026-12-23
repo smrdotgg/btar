@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       trees:
-        default: kernel node big
+        default: kernel node big small
       tasks:
         default: create,extract,list,create-gz,extract-gz,create-zst,extract-zst
       rounds:

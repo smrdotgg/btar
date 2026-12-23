@@ -175,13 +175,14 @@ for path in args.trees:
         print(f"| {task} | seconds, median | best | against btar | CPU seconds | memory, MB |" + (" size, MB |" if sizes and coding else ""))
         print("|---|---:|---:|---:|---:|---:|" + ("---:|" if sizes and coding else ""))
         base = statistics.median(t[0] for t in times["btar"]) if "btar" in times else None
+        digits = 3 if max(t[0] for ts in times.values() for t in ts) >= 0.1 else 5
         for name in sorted(times, key=lambda n: statistics.median(t[0] for t in times[n])):
             middle = statistics.median(t[0] for t in times[name])
             row = dict(tree=tree, task=task, tool=name, median=middle, best=min(t[0] for t in times[name]), cpu=statistics.median(t[1] for t in times[name]),
                        memory=heavy.get(name, 0), size=sizes.get(name), result=fine[name], rounds=len(times[name]))
             results.append(row)
             note = " (result differs)" if fine[name] == "different" else ""
-            print(f"| {name}{note} | {middle:.3f} | {row['best']:.3f} | " + (f"{middle / base:.2f}×" if base else "") + f" | {row['cpu']:.2f} | {row['memory'] / 1e6:.0f} |" + (f" {sizes[name] / 1e6:.1f} |" if sizes and coding else ""))
+            print(f"| {name}{note} | {middle:.{digits}f} | {row['best']:.{digits}f} | " + (f"{middle / base:.2f}×" if base else "") + f" | {row['cpu']:.2f} | {row['memory'] / 1e6:.0f} |" + (f" {sizes[name] / 1e6:.1f} |" if sizes and coding else ""))
         for name, what in fine.items():
             if what == "failed":
                 print(f"| {name} | failed |")
