@@ -1,7 +1,7 @@
 /// What `--help`, `--usage` and `--version` print.
 namespace btar.help
 
-pub const NUMBER: str = "0.1.0"
+pub const NUMBER: str = "0.2.0"
 
 pub fn version() -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()

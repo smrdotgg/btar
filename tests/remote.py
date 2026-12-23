@@ -28,7 +28,11 @@ SAME = {
     "verify": [TREE, "tar --sort=name -cWf $H/a.tar t"],
     "trouble": [MAKE, "tar -tf $H/none", "tar -cf $H/no/a.tar t", "tar -cf $H/t t", "tar --rsh-command=/nonexistent -tf $H/a.tar", "tar --force-local -tf $H/a.tar", "tar -tf ./$H/a.tar", "tar -tf $PWD/a:b"],
 }
+if sys.platform == "darwin":
+    # Its gzip objects to the zeros with which GNU tar fills the last record.
+    del SAME["packed"]
 NEW = {
+    "packed files": [TREE, ("tar -czf $H/a.tgz t; gzip -t a.tgz; tar -tzf $H/a.tgz t/f1; tar -xzf $H/a.tgz -C x; diff -r t x/t; tar -zdf $H/a.tgz", "t/f1\n")],
     "a full disk": [TREE, ("RMT_FULL=50000 tar -cf $H/a.tar t; echo $?", "tar: localhost\\:$PWD/a.tar: Cannot write: No space left on device\n" + CLOSED + "2\n"), ("RMT_FULL=50000 tar -czf $H/a.tar t t t; RMT_FULL=9 tar -I gzip -cf $H/a.tar t; echo $?", "tar: localhost\\:$PWD/a.tar: Cannot write: No space left on device\n" + CLOSED + "2\n")],
     "a connection that breaks off": [MAKE, ("RMT_BREAK=50000 tar -tf $H/a.tar; echo $?", "t/\nt/big\ntar: localhost\\:$PWD/a.tar: Cannot read: Input/output error\n" + CLOSED + "2\n"), ("RMT_BREAK=50000 tar -cf $H/b.tar t; echo $?", "tar: localhost\\:$PWD/b.tar: Cannot write: Input/output error\n" + CLOSED + "2\n"), ("RMT_BREAK=0 tar -rf $H/a.tar t; echo $?", "tar: localhost\\:$PWD/a.tar: Cannot read: Input/output error\n" + CLOSED + "2\n")],
     "a longer file": [MAKE, ("seq 99999 > c.tar; tar -cf $H/c.tar t/f1; wc -c < c.tar | tr -d ' '", "10240\n"), ("tar -rf $H/no/new.tar t; echo $?", "tar: localhost\\:$PWD/no/new.tar: Cannot open: No such file or directory\n" + CLOSED + "2\n")],

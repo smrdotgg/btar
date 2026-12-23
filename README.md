@@ -25,7 +25,7 @@ The script checks the download against its SHA-256 sum and puts one file in `~/.
 choose another place or version:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/smrdotgg/btar/main/install.sh | BTAR_DIR=/usr/local/bin BTAR_VERSION=v0.1.0 sh
+curl -fsSL https://raw.githubusercontent.com/smrdotgg/btar/main/install.sh | BTAR_DIR=/usr/local/bin BTAR_VERSION=v0.2.0 sh
 ```
 
 You can also take an archive from the [releases page](https://github.com/smrdotgg/btar/releases).

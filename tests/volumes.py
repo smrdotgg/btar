@@ -80,6 +80,11 @@ SCENARIOS = {
 }
 
 
+if sys.platform == "darwin":
+    # There, GNU tar has the kind of file in the mode of this format.
+    SCENARIOS = {k: [l for l in v if "-H oldgnu" not in l] for k, v in SCENARIOS.items() if k != "oldgnu"}
+
+
 def clean(d):
     """An archive without the times at which its volumes were made."""
     d = bytearray(d)

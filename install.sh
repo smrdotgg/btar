@@ -3,7 +3,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/smrdotgg/btar/main/install.sh | sh
 #
 # BTAR_DIR      where to put it (default: ~/.local/bin)
-# BTAR_VERSION  a release such as v0.1.0 (default: the latest)
+# BTAR_VERSION  a release such as v0.2.0 (default: the latest)
 # BTAR_LINKS    yes: link tar to it, in the same place
 set -eu
 

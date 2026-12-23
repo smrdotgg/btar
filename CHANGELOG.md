@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - Archives of several volumes: `-M`, `-L`, `-F`, `--volno-file` and more than one `-f`.
 - Archives on other machines: `-f [user@]host:file`, `--rsh-command` and `--rmt-command`.
