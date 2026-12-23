@@ -61,8 +61,10 @@ def tools(task):
         yield "rargz", ["rargz", "--no-progress", "--extract", "-o", "D", "<A"]
 
 
-def start(command, names):
-    """Run a command and return its seconds, processor seconds and peak memory, or None if it failed."""
+def start(command, names, weigh=False):
+    """Run a command and return its seconds and processor seconds, or None if it failed. To weigh it
+    is to find its peak memory instead. For the system, a process is as large as the one that started
+    it was, so that has to be a small one."""
     words, stdin, stdout = [], subprocess.DEVNULL, subprocess.DEVNULL
     for w in command:
         if w in ("<A", ">A"):
@@ -72,6 +74,9 @@ def start(command, names):
                 stdout = open(names["A"], "wb")
         else:
             words.append(names.get(w, w))
+    weigh = weigh and os.path.exists("/usr/bin/time") and sys.platform == "linux"
+    if weigh:
+        words = ["/usr/bin/time", "-q", "-o", "weight", "-f", "%M"] + words
     begin = time.perf_counter()
     p = subprocess.Popen(words, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, env=ENV)
     said = p.stderr.read()
@@ -81,7 +86,11 @@ def start(command, names):
     if p.returncode != 0:
         print(f"{' '.join(words)[:200]}: exit status {p.returncode}: {said[-300:].decode(errors='replace')}", file=sys.stderr)
         return None
-    return took, use.ru_utime + use.ru_stime, use.ru_maxrss
+    if weigh:
+        with open("weight") as f:
+            memory[command[0]] = int(f.read()) * 1024
+        os.unlink("weight")
+    return took, use.ru_utime + use.ru_stime
 
 
 def listing(archive):
@@ -109,6 +118,7 @@ def version(command):
     return (out.stdout or out.stderr).splitlines()[0]
 
 
+memory = {}
 chosen = set(filter(None, args.only.split(",")))
 results = []
 print(f"{CPUS} CPUs; {version([GNU, '--version'])}" + (f", {version(['bsdtar', '--version'])}" if shutil.which("bsdtar") else ""), "\n")
@@ -127,7 +137,7 @@ for path in args.trees:
     original = contents(".", tree)
     for task in args.tasks.split(","):
         kind, _, coding = task.partition("-")
-        times, sizes, fine = {}, {}, {}
+        times, sizes, fine, heavy = {}, {}, {}, {}
         for round in range(args.rounds + 1):
             for name, command in tools(task):
                 if chosen and name not in chosen or not shutil.which(command[0]) or fine.get(name) == "failed":
@@ -139,7 +149,9 @@ for path in args.trees:
                     names["A"] = "made.tar"
                 if kind == "extract":
                     os.mkdir("into")
-                took = start(command, names)
+                memory.clear()
+                took = start(command, names, round == 0)
+                heavy.update({name: m for m in memory.values()})
                 if took is None:
                     fine[name] = "failed"
                 elif name not in fine:
@@ -163,7 +175,7 @@ for path in args.trees:
         for name in sorted(times, key=lambda n: statistics.median(t[0] for t in times[n])):
             middle = statistics.median(t[0] for t in times[name])
             row = dict(tree=tree, task=task, tool=name, median=middle, best=min(t[0] for t in times[name]), cpu=statistics.median(t[1] for t in times[name]),
-                       memory=max(t[2] for t in times[name]) * (1024 if sys.platform == "linux" else 1), size=sizes.get(name), result=fine[name], rounds=len(times[name]))
+                       memory=heavy.get(name, 0), size=sizes.get(name), result=fine[name], rounds=len(times[name]))
             results.append(row)
             note = " (result differs)" if fine[name] == "different" else ""
             print(f"| {name}{note} | {middle:.3f} | {row['best']:.3f} | " + (f"{middle / base:.2f}×" if base else "") + f" | {row['cpu']:.2f} | {row['memory'] / 1e6:.0f} |" + (f" {sizes[name] / 1e6:.1f} |" if sizes and coding else ""))

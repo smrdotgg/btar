@@ -427,12 +427,19 @@ priv fn Walker.directory(mut w: Walker, job: Job, b: btar.board.Board, dir: i32,
     all.sort(job.options.sort)
     let len = w.path.len()
     if w.path[len - 1] != '/' { w.path.push('/') }
+    let tag = if s.recursive { tag_in(fd, job.options.tags) } else { Option<u64>.None }
+    if tag is .Some(i) && job.options.tags[i].rule is .All {
+        w.say_tagged(job, s, job.options.tags[i].name, "directory")
+        w.path.truncate(len)
+        return
+    }
     let old = w.has(job, s, st)
     let ok = old || w.member(job, s, st, '5', 0, [])
     if ok && !old {
         w.out.push_bytes(w.head.view_of())
         w.announce(job, s, st, '5', 0, [], w.out.len - w.head.len)
     }
+    if tag is .Some(i) && ok { w.say_tagged(job, s, job.options.tags[i].name, "contents") }
     w.path.truncate(len)
     if !ok { return }
     let dev = std.sys.stat_dev(st)
@@ -444,8 +451,49 @@ priv fn Walker.directory(mut w: Walker, job: Job, b: btar.board.Board, dir: i32,
     s.dev = dev
     s.top = false
     w.depth += 1
-    w.entries(job, b, fd, all, s)
+    if tag is .Some(i) { if job.options.tags[i].rule is .Contents { w.only(job, b, fd, job.options.tags[i].name, s) } } else { w.entries(job, b, fd, all, s) }
     w.depth -= 1
+}
+
+/// Which of `tags` says how to treat directory `fd`. It's the last one that's there.
+priv fn tag_in(fd: i32, tags: Vec<btar.options.Tag>) -> Option<u64> needs { Files } {
+    for k in 0..tags.len() {
+        let i = tags.len() - 1 - k
+        let name = btar.sys.cpath(tags[i].name)
+        if !tags[i].cache {
+            if (btar.sys.Sys.faccessat(fd, name, 0, 0) ?? -1) == 0 { return .Some(i) }
+            continue
+        }
+        let start = std.Vec.zeroed_u8(SIGNATURE.len())
+        let same = try {
+            let f = btar.sys.Sys.openat(fd, name, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0)?
+            let got = read_some(f, mut start) ?? 0
+            btar.sys.close(f)
+            got == start.len() && std.bytes.eq(start, SIGNATURE)
+        } catch { std.os.Errno { .. } => false }
+        if same { return .Some(i) }
+    }
+    .None
+}
+
+/// How the tags of cache directories start.
+const SIGNATURE: [u8] = b"Signature: 8a477f597d28d172789f06886806bc55"
+
+priv fn Walker.say_tagged(mut w: Walker, job: Job, s: Spot, tag: Vec<u8>, what: str) needs { Files } {
+    if job.options.verbose == 0 || job.options.warnings & btar.warnings.CACHEDIR == 0 { return }
+    let text = w.about(s, "contains a cache directory tag ${std.text.from_utf8_lossy(tag)}; $what not dumped")
+    w.say(.Note, text)
+}
+
+/// Of a directory with a tag, only that is wanted.
+priv fn Walker.only(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, tag: Vec<u8>, s: Spot) needs { Files } {
+    // A name that leads back here would have no end.
+    if btar.plan.has_dots(tag) || std.bytes.eq(tag, b".") || tag.len() == 0 { return }
+    let len = w.path.len()
+    if w.path[len - 1] != '/' { w.path.push('/') }
+    w.path.push_bytes(tag)
+    w.other(job, b, dir, btar.sys.cpath(tag), s)
+    w.path.truncate(len)
 }
 
 /// A file with contents.

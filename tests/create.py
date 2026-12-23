@@ -60,6 +60,12 @@ CASES += [
 ]
 
 
+TAGS = (["--exclude-caches"], ["--exclude-caches-under"], ["--exclude-caches-all"], ["--exclude-tag=TAG"], ["--exclude-tag-under=TAG"], ["--exclude-tag-all=TAG"],
+        ["--exclude-tag=x", "--exclude-tag-under=TAG"], ["--exclude-tag-all=TAG", "--exclude-tag=x"], ["--exclude-tag=TAG", "--exclude-tag=nope", "--exclude=TAG"], ["--exclude-tag=sub/y"],
+        ["--exclude-tag=TAG", "--no-recursion"], ["--exclude-tag=TAG", "--warning=no-cachedir"], ["--exclude-tag=TAG", "--transform=s/TAG/tag/"], ["--exclude-caches", "--exclude-tag=x", "-C", "tags", "cache/"])
+CASES += [["-cvf", "A"] + t + ["tags"] for t in TAGS] + [["-cf", "A", "--exclude-tag=0", "many", "tags/plain"], ["-cvf", "A", "--exclude-caches-all", "tags/cache", "tags/plain"]]
+
+
 OPTIONS = [
     "foo:=bar,comment:=hi,delete=atime", "foo=bar,comment=hi,globexthdr.mtime=5,globexthdr.name=%d/%f.%n.%%q", "mtime:=77,path:=zz,size:=9,delete=?time",
     "exthdr.name=%d/X%n/%f.%%,exthdr.mtime=99", "a:=b, c:=d,e=f , g = h,i := j,globexthdr.mtime=7", "a:={@5},b:={d/a},mtime:={@5}", "a:=b,delete=*", "x:", "=",
