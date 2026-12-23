@@ -34,6 +34,7 @@
   archive was read twice.
 - The last record of an archive from a pipe is read to its end. Before, the program that writes it could be killed for
   writing to nobody, which `set -o pipefail` takes for a failure.
+- Devices are in the archive also with `fakeroot`. Before, they were left out without a word.
 - The environment variable `TAPE` names the archive if there's no `-f`.
 - If standard output or error is closed (`2>&-`), messages can't end up in the archive.
 - A file that others make links to while it is read hasn't changed. What counts is what the archive tells of it.
