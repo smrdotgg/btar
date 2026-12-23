@@ -90,6 +90,8 @@ priv fn Quoting.push_escaped(q: Quoting, mut out: std.bytes.Bytes, name: [u8], m
         } else if c == mark && mark != 0 {
             out.push_byte('\\')
             out.push_byte(c)
+        } else if c == 0 && !(i + 1 < name.len() && name[i + 1] >= '0' && name[i + 1] <= '9') {
+            out.push_str("\\0")
         } else if plain(c) {
             out.push_byte(c)
         } else {

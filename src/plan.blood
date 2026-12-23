@@ -191,7 +191,7 @@ pub fn Planner.cut(mut p: Planner) {
     if p.job.tasks.len() == 0 { return }
     let next = p.job.id + 1
     p.job.alone = p.job.alone || p.alias
-    p.ready.push(std.mem.replace(mut p.job, btar.crew.Job { id: next }))
+    p.ready.push(std.mem.replace(mut p.job, btar.crew.Job { id: next, indent: p.job.indent }))
 }
 
 /// Whether nothing is left to be done but the job at hand.
@@ -263,6 +263,11 @@ priv fn Planner.choose(mut p: Planner) -> bool needs { Planning } fails { btar.r
             link: p.link.clone(), block: p.m.header_at / BLOCK + 1, offset: p.m.offset,
         })
         btar.report.Report.print(out.view_of())
+        if p.lister.long && p.lister.indent() != p.job.indent {
+            p.give_away()
+            p.job.indent = p.lister.indent()
+            p.rules.indent = p.job.indent
+        }
     }
     if kind == 'V' { return false }
     if kind == 'M' {
@@ -566,7 +571,7 @@ priv fn Planner.look_at(mut p: Planner, path: Vec<u8>) needs { Planning } {
     } catch { e => if e.code == std.os.ENOENT {
         let base = std.num.min<u64>(p.picker.bases[p.at.to_u64()].len(), path.len() - 1)
         let made = try { btar.sys.Sys.mkdirat(btar.sys.AT_FDCWD, path, 0o777 & ~p.rules.umask)? == 0 } catch { std.os.Errno { .. } => false }
-        if made && p.o.verbose > 1 { btar.place.creating(path[base..path.len() - 1], p.rules.umask) }
+        if made && p.o.verbose > 1 { btar.place.creating(path[base..path.len() - 1], p.rules) }
     } }
 }
 
@@ -602,11 +607,23 @@ priv fn Planner.directory(mut p: Planner, path: Vec<u8>, base: u32, own: u64, le
 /// What the member at hand says about its file, for this system.
 priv fn Planner.wanted(mut p: Planner) -> btar.place.Wanted needs { btar.sys.Sys } {
     let w = btar.place.Wanted { mode: p.m.meta.mode, uid: (p.m.meta.uid & 0xffff_ffff).to_u32(), gid: (p.m.meta.gid & 0xffff_ffff).to_u32(), mtime: p.m.meta.mtime }
-    if p.rules.same_owner && !p.o.numeric_owner {
-        if p.m.user.len() > 0 { w.uid = known(mut p.users, p.m.user, w.uid, false) }
-        if p.m.group.len() > 0 { w.gid = known(mut p.groups, p.m.group, w.gid, true) }
+    if p.rules.same_owner {
+        let (uid, gid) = p.owner()
+        w.uid = uid
+        w.gid = gid
     }
     w
+}
+
+/// The user and the group of the member at hand. Those with names that are known here have the
+/// numbers they have here.
+pub fn Planner.owner(mut p: Planner) -> (u32, u32) needs { btar.sys.Sys } {
+    let uid = (p.m.meta.uid & 0xffff_ffff).to_u32()
+    let gid = (p.m.meta.gid & 0xffff_ffff).to_u32()
+    if p.o.numeric_owner { return (uid, gid) }
+    if p.m.user.len() > 0 { uid = known(mut p.users, p.m.user, uid, false) }
+    if p.m.group.len() > 0 { gid = known(mut p.groups, p.m.group, gid, true) }
+    (uid, gid)
 }
 
 /// The number of the user or group called `name`, or `other` if there is none here.

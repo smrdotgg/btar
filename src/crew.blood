@@ -47,7 +47,12 @@ pub struct Job {
     pub needs: Vec<u64> = []
     /// Whether all earlier jobs have to be.
     pub alone: bool = false
+    /// See `btar.place.Rules`.
+    pub indent: u64 = INDENT
 }
+
+/// What `indent` is until something wide is listed.
+pub const INDENT: u64 = 18
 
 /// What is left of a job.
 pub struct Done {
@@ -233,6 +238,7 @@ const PART: u64 = 256 << 10
 
 /// Do all that `job` says. Reports are to be collected by whoever calls this.
 pub fn Worker.run(mut w: Worker, r: btar.place.Rules, job: Job) needs { btar.place.Placing } {
+    if job.indent != r.indent { w.run(btar.place.Rules { indent: job.indent, suffix: r.suffix.clone(), ..r }, job); return }
     for t in job.tasks {
         let path = t.path.of(job.text)
         let base = t.base.to_u64()

@@ -29,6 +29,9 @@ pub fn Lister.of(o: btar.options.Options, long: bool) -> Lister {
     Lister { long, blocks: o.block_number, numeric: o.numeric_owner, full_time: o.full_time, utc: o.utc }
 }
 
+/// How many spaces come before the words of a line that has only a mode and a name.
+pub fn Lister.indent(s: Lister) -> u64 { s.width + std.num.max<u64>(s.time_width, 16) - 17 }
+
 /// Append the line for `m`.
 pub fn Lister.push(mut s: Lister, mut out: std.bytes.Bytes, m: Line) needs { btar.report.Report, btar.sys.Sys } {
     if s.blocks { out.push_str("block ${m.block}: ") }

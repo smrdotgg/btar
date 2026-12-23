@@ -2,13 +2,21 @@
 
 
 def hdr(name=b"f", mode=b"0000644\0", uid=b"0001751\0", gid=b"0001751\0", size=0, mtime=b"07000000000\0", kind=b"0", link=b"", magic=b"ustar\x0000",
-        uname=b"smr", gname=b"smr", maj=b"", minr=b"", prefix=b"", tail=(), sizef=None, checksum=None):
+        uname=b"daemon", gname=b"daemon", maj=b"", minr=b"", prefix=b"", tail=(), sizef=None, checksum=None):
     h = bytearray(512)
     for at, field in ((0, name[:100]), (100, mode), (108, uid), (116, gid), (124, sizef if sizef is not None else b"%011o\0" % size), (136, mtime), (156, kind),
                       (157, link), (257, magic), (265, uname), (297, gname), (329, maj), (337, minr), (345, prefix)) + tuple(tail) + ((148, b" " * 8),):
         h[at:at + len(field)] = field
     h[148:156] = checksum if checksum is not None else b"%06o\0 " % sum(h)
     return bytes(h)
+
+
+# What a number may look like. Not all of them are any use.
+NUMBERS = [
+    b" " * 8, b"       \0", bytes(8), b" 17\0    ", b"17 \0    ", b"17x\0    ", b"17 x    ", b"x\0      ", b" x\0     ", b"18\0     ", b"0000017x", b"00000017", b"  17    ", b"17\t\0    ",
+    b"-1\0     ", b"+B\0     ", b"+B x    ", b"+B?     ", b"\x80\0\0\0\0\0\0\x05", b"\xff\xff\xff\xff\xff\xff\xff\xfe", b"\xc0\0\0\0\0\0\0\5", b"\x80\0\0\7\0\0\0\0", b"\x80\0\0\0\xc0\0\0\0",
+    b"77777777", b"\t17\0    ", b"9\0      ", b"17\0x    ", b"\n\n\n\0    ", b" \0      ",
+]
 
 
 def data(b):
@@ -44,6 +52,10 @@ CRAFTED = {
     "cutdata": hdr(b"f", size=100000) + b"x" * 5000, "cutdata2": F + hdr(b"g", size=700) + b"x" * 512, "cutpax": F + hdr(b"p", kind=b"x", size=1500) + b"x" * 512,
     "noend": F + G, "halfend": F + G + bytes(512), "alone": F + bytes(512) + G + END, "after": F + END + b"rubbish" * 100, "after2": F + END + G + END,
     "slash": hdr(b"dir/", size=0) + hdr(b"dir2/", kind=b"\0", magic=b"", uname=b"", gname=b"") + hdr(b"dir3", kind=b"5") + hdr(b"dir4//", kind=b"5") + END,
+    **{f"field-{field}{i}": hdr(uname=b"", gname=b"", kind=b"3" if field in ("maj", "minr") else b"0", **{field: v if field not in ("mtime", "sizef") else v + (b"    " if v[7:] == b" " else bytes(4))})
+       + hdr(b"g") + END for field in ("uid", "gid", "mode", "mtime", "maj", "minr", "sizef") for i, v in enumerate(NUMBERS)},
+    "strangers": hdr(uid=b"17x", gid=b"18\0", uname=b"nosuchuser", gname=b"nosuchgroup") + hdr(b"g", uname=b"nosuchuser") + END,
+    "known": hdr(uid=b"17x", gid=b"18\0") + pax([(b"uid", b"77"), (b"uname", b"nosuchuser")]) + hdr(uid=b" " * 8) + END,
     "blank": hdr(b"f", mode=b"       \0", uid=b"        ", gid=b"1x34567\0") + G + END,
     "negative": hdr(b"f", mtime=b"\xff" * 11 + b"\xfe", uid=b"\x80\0\0\0\0\x30\0\0") + hdr(b"h", mtime=b"-1         \0") + G + END,
     "bigsize": hdr(b"f", sizef=b"\x80" + b"\0" * 6 + b"\x01\0\0\0\0") + G + END, "negsize": hdr(b"f", sizef=b"\xff" * 12) + G + END, "badsize": hdr(b"f", sizef=b"zzz\0") + G + END,

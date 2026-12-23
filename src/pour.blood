@@ -52,7 +52,7 @@ priv fn fill(fd: i32, n: u64) needs { std.os.Libc } fails { std.os.Errno } {
 /// Have a command read the file at hand.
 priv fn feed(mut p: btar.plan.Planner, o: btar.options.Options, command: Vec<u8>, environment: Vec<Vec<u8>>) needs { Pouring } fails { btar.report.Stop } {
     let all: Vec<Vec<u8>> = environment.clone()
-    describe(p, o, mut all)
+    describe(mut p, o, mut all)
     let (from, to) = btar.child.pipe() ?? { fail btar.report.fatal(b"Cannot create a pipe") }
     let failed: Option<std.os.Errno> = .None
     let pid = try { btar.child.start([b"/bin/sh\0".to_vec(), b"-c\0".to_vec(), btar.sys.cpath(command)], all, from, 1)? } catch { e => { failed = .Some(e); 0 } }
@@ -69,7 +69,8 @@ priv fn feed(mut p: btar.plan.Planner, o: btar.options.Options, command: Vec<u8>
 }
 
 /// Tell the command about the file at hand.
-priv fn describe(p: btar.plan.Planner, o: btar.options.Options, mut all: Vec<Vec<u8>>) needs { std.sys.Clock } {
+priv fn describe(mut p: btar.plan.Planner, o: btar.options.Options, mut all: Vec<Vec<u8>>) needs { std.sys.Clock, btar.sys.Sys } {
+    let (uid, gid) = p.owner()
     let m: view btar.members.Member = p.m
     let wall = std.time.wall_ns()
     let now = btar.dates.Time { sec: wall / 1_000_000_000, nsec: wall % 1_000_000_000 }
@@ -82,8 +83,8 @@ priv fn describe(p: btar.plan.Planner, o: btar.options.Options, mut all: Vec<Vec
     all.push(btar.child.variable(b"TAR_FILENAME", p.name))
     all.push(btar.child.variable(b"TAR_REALNAME", p.name))
     all.push(btar.child.variable(b"TAR_MODE", octal(m.meta.mode)))
-    all.push(btar.child.variable(b"TAR_UID", std.bytes.of_str("${m.meta.uid}")))
-    all.push(btar.child.variable(b"TAR_GID", std.bytes.of_str("${m.meta.gid}")))
+    all.push(btar.child.variable(b"TAR_UID", std.bytes.of_str("$uid")))
+    all.push(btar.child.variable(b"TAR_GID", std.bytes.of_str("$gid")))
     if m.user.len() > 0 { all.push(btar.child.variable(b"TAR_UNAME", m.user)) }
     if m.group.len() > 0 { all.push(btar.child.variable(b"TAR_GNAME", m.group)) }
     all.push(btar.child.variable(b"TAR_ATIME", moment(if m.has_atime { m.meta.atime } else { now })))

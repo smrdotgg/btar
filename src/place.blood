@@ -14,6 +14,8 @@ pub struct Rules {
     pub same_permissions: bool
     pub touch: bool
     pub verbose: u64
+    /// How far to the right it says that a directory is made.
+    pub indent: u64
     pub warnings: u64
     pub now: btar.dates.Time
     pub uid: u32
@@ -108,7 +110,7 @@ priv fn make_parents(r: Rules, path: [u8], base: u64, mut why: std.os.Errno) -> 
         p[i] = 0
         try {
             let _ = btar.sys.Sys.mkdirat(btar.sys.AT_FDCWD, p[0..i + 1], 0o777 & ~r.umask)?
-            if r.verbose > 1 { creating(p[std.num.min<u64>(base, i)..i], r.umask) }
+            if r.verbose > 1 { creating(p[std.num.min<u64>(base, i)..i], r) }
         } catch { e => {
             let st = std.sys.zero_stat()
             let seen: i32 = if e.code == std.os.EEXIST { try { btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, p[0..i + 1], mut st, 0)? } catch { x => x.code } } else { std.os.ENOENT }
@@ -125,10 +127,11 @@ priv fn make_parents(r: Rules, path: [u8], base: u64, mut why: std.os.Errno) -> 
 }
 
 /// List a directory that no member asked for.
-pub fn creating(name: [u8], umask: u32) needs { btar.report.Report } {
+pub fn creating(name: [u8], r: Rules) needs { btar.report.Report } {
     let out = std.bytes.Bytes.new()
-    btar.listing.push_mode(mut out, '5', 0o777 & ~umask)
-    out.push_str("                  Creating directory: ")
+    btar.listing.push_mode(mut out, '5', 0o777 & ~r.umask)
+    for _ in 0..r.indent { out.push_byte(' ') }
+    out.push_str("Creating directory: ")
     btar.report.Report.push_name(mut out, name)
     out.push_byte('\n')
     btar.report.Report.print(out.view_of())

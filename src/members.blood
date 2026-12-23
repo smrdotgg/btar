@@ -62,6 +62,8 @@ pub struct Reader {
     priv ignore_zeros: bool
     /// Whether block numbers are listed.
     priv blocks: bool
+    /// Whether names of users and groups don't count.
+    priv numeric: bool
     priv warnings: u64
     /// Records for every member from here on.
     priv global: Vec<(Vec<u8>, Vec<u8>)>
@@ -77,12 +79,15 @@ pub struct Reader {
 
 pub fn Reader.new(move source: btar.source.Source, o: btar.options.Options) -> Reader {
     Reader {
-        source, ignore_zeros: o.ignore_zeros, blocks: o.block_number, warnings: o.warnings, global: [], rules: o.pax.clone(),
+        source, ignore_zeros: o.ignore_zeros, blocks: o.block_number, numeric: o.numeric_owner, warnings: o.warnings, global: [], rules: o.pax.clone(),
         found: false, base64: false, zeros_at: 0, last: .Default,
     }
 }
 
 const BLOCK: u64 = 512
+/// The least and the greatest number there is.
+const FIRST: i64 = std.i64.MIN
+const LAST: i64 = std.i64.MAX
 
 /// Whether a block has nothing but zeros.
 @overflow(wrap)
@@ -99,67 +104,78 @@ priv fn text(h: [u8], at: u64, width: u64) -> [u8] from { h } { h[at..std.bytes.
 /// Why a number is no use.
 priv struct Useless {}
 
-/// The number in a field.
-priv fn Reader.number(mut r: Reader, f: [u8], what: str, most: u64, negative: bool) -> i64 needs { btar.report.Report } fails { Useless } {
-    let v: i64 = 0
-    if f[0] >= 0x80 {
-        // Base 256, with a sign in the second bit.
-        let big = (f[0] & 0x40) != 0
-        v = if big { -1 } else { 0 }
-        for i in 0..f.len() {
-            let c = (if i == 0 { if big { f[0] } else { f[0] & 0x3f } } else { f[i] }).to_i64()
-            if v > 0x7f_ffff_ffff_ffff || v < -0x80_0000_0000_0000 { btar.report.failure("Archive base-256 value is out of $what range"); fail Useless {} }
-            v = v * 256 + c
-            if i == 0 && big { v = -1 * 256 + c; v = c - 256 }
+/// Whether a number ends where it says `c`.
+priv fn ends(c: u8) -> bool { c == 0 || c == ' ' || (c >= 9 && c <= 13) }
+
+/// The number in a field, which has to be in `low..=high`.
+priv fn Reader.number(mut r: Reader, f: [u8], what: str, low: i64, high: i64) -> i64 needs { btar.report.Report } fails { Useless } {
+    // How far from zero it is, and on which side.
+    let v: u64 = 0
+    let minus = false
+    if f[0] == 0x80 || f[0] == 0xff {
+        // Base 256, the first byte being the sign.
+        minus = f[0] == 0xff
+        let flip: u8 = if minus { 0xff } else { 0 }
+        for i in 1..f.len() {
+            if v >> 56 != 0 { btar.report.failure("Archive base-256 value is out of $what range"); fail Useless {} }
+            v = v << 8 | (f[i] ^ flip).to_u64()
         }
+        if minus { v += 1 }
     } else {
         let i: u64 = 0
-        while i < f.len() && (f[i] == ' ' || (f[i] >= 9 && f[i] <= 13)) { i += 1 }
-        if i == f.len() || f[i] == 0 {
-            if i < f.len() || true { return 0 }
-        }
+        while i < f.len() && f[i] != 0 && ends(f[i]) { i += 1 }
+        if i == f.len() { btar.report.failure("Blanks in header where numeric $what value expected"); fail Useless {} }
+        if f[i] == 0 { return 0 }
         let from = i
         if f[i] >= '0' && f[i] <= '7' {
-            let u: u64 = 0
             while i < f.len() && f[i] >= '0' && f[i] <= '7' {
-                if u >> 60 != 0 { btar.report.failure("Archive octal value ${std.text.from_utf8_lossy(f[from..f.len()])} is out of $what range"); fail Useless {} }
-                u = u * 8 + (f[i] - '0').to_u64()
+                if v >> 60 != 0 { btar.report.failure("Archive octal value ${std.text.from_utf8_lossy(f[from..f.len()])} is out of $what range"); fail Useless {} }
+                v = v * 8 + (f[i] - '0').to_u64()
                 i += 1
             }
-            v = u.to_i64()
         } else if f[i] == '-' || f[i] == '+' {
             // Very old versions of GNU tar wrote base 64.
             if !r.base64 { r.base64 = true; btar.report.note(b"Archive contains obsolescent base-64 headers") }
-            let minus = f[i] == '-'
+            minus = f[i] == '-'
             i += 1
-            while i < f.len() && digit64(f[i]) < 64 { v = v * 64 + digit64(f[i]).to_i64(); i += 1 }
-            if minus { v = -v }
+            while i < f.len() && digit64(f[i]) < 64 { v = v * 64 + digit64(f[i]).to_u64(); i += 1 }
         }
-        if i == from {
-            let end = std.bytes.find_byte(f, 0, f.len(), 0)
+        if i == from || i < f.len() && !ends(f[i]) {
+            let end = f.len()
+            while end > 0 && f[end - 1] == 0 { end -= 1 }
             let out = std.bytes.Bytes.new()
             out.push_str("Archive contains ")
-            btar.report.Report.push_quoted(mut out, f[from..std.num.max<u64>(end, from)])
+            btar.report.Report.push_quoted(mut out, f[0..end])
             out.push_str(" where numeric $what value expected")
             btar.report.failure(out.view_of())
             fail Useless {}
         }
     }
-    if (v < 0 && !negative) || (v > 0 && v.to_u64() > most) {
-        btar.report.failure("Archive value $v is out of $what range ${if negative { "-9223372036854775808" } else { "0" }}..$most")
-        fail Useless {}
+    let far = v > 0x7fff_ffff_ffff_ffff
+    if !far {
+        let n = if minus { -v.to_i64() } else { v.to_i64() }
+        if n >= low && n <= high { return n }
     }
-    v
+    btar.report.failure("Archive value ${if minus { "-" } else { "" }}$v is out of $what range $low..$high")
+    fail Useless {}
 }
 
 /// A number that's just there, or -1.
-priv fn Reader.field(mut r: Reader, f: [u8], what: str, most: u64, negative: bool) -> i64 needs { btar.report.Report } {
+priv fn Reader.field(mut r: Reader, f: [u8], what: str, low: i64, high: i64) -> i64 needs { btar.report.Report } {
     // Most are digits and nothing else.
     let v: i64 = 0
     let i: u64 = 0
     while i < f.len() && i < 20 && f[i] >= '0' && f[i] <= '7' { v = v * 8 + (f[i] - '0').to_i64(); i += 1 }
-    if i > 0 && v.to_u64() <= most && i < 20 { return v }
-    r.number(f, what, most, negative) ?? -1
+    if i > 0 && v <= high && i < 20 && (i == f.len() || ends(f[i])) { return v }
+    r.number(f, what, low, high) ?? -1
+}
+
+/// The number of a user or group, which doesn't matter if the one called `name` is known here.
+priv fn Reader.owner(mut r: Reader, f: [u8], what: str, name: Vec<u8>, group: bool) -> u64 needs { Reading } {
+    if !r.numeric && name.len() > 0 && octal(f) is .None {
+        if btar.sys.id_of(name, group) is .Some(id) { return id.to_u64() }
+    }
+    (r.field(f, what, 0, 0xffff_ffff) & 0xffff_ffff).to_u64()
 }
 
 priv fn digit64(c: u8) -> u8 {
@@ -226,7 +242,7 @@ pub fn Reader.next(mut r: Reader, mut m: Member) -> Step needs { Reading } fails
         let good = sums_up(h)
         if good {
             let ok = kind != '1'
-            if ok { good = try { size = r.number(h[124..136], "off_t", 0x7fff_ffff_ffff_ffff, false)?; true } catch { Useless { .. } => false } }
+            if ok { good = try { size = r.number(h[124..136], "off_t", 0, LAST)?; true } catch { Useless { .. } => false } }
         }
         if !good {
             if !lost {
@@ -260,7 +276,7 @@ pub fn Reader.next(mut r: Reader, mut m: Member) -> Step needs { Reading } fails
                 if label is .Some(l) {
                     // This is what other formats have a member for.
                     m.name = l
-                    m.meta = btar.header.Meta { kind: 'V', mtime: btar.dates.Time { sec: r.field(h[136..148], "time_t", 0x7fff_ffff_ffff_ffff, true) } }
+                    m.meta = btar.header.Meta { kind: 'V', mtime: btar.dates.Time { sec: r.field(h[136..148], "time_t", FIRST, LAST) } }
                     m.stored = 0
                     m.data_at = r.source.place()
                     return .Member
@@ -313,10 +329,10 @@ priv fn Reader.decode(mut r: Reader, h: [u8], size: i64, mut m: Member, long_nam
         m.group.push_bytes(text(h, 297, 32))
     }
     let meta = btar.header.Meta { kind, size: size.to_u64() }
-    meta.mode = (r.field(h[100..108], "mode_t", 0xffff_ffff, true) & 0o7777).to_u32()
-    meta.uid = (r.field(h[108..116], "uid_t", 0xffff_ffff, false) & 0xffff_ffff).to_u64()
-    meta.gid = (r.field(h[116..124], "gid_t", 0xffff_ffff, false) & 0xffff_ffff).to_u64()
-    meta.mtime = btar.dates.Time { sec: r.field(h[136..148], "time_t", 0x7fff_ffff_ffff_ffff, true) }
+    meta.mode = (r.field(h[100..108], "mode_t", FIRST, LAST) & 0o7777).to_u32()
+    meta.uid = r.owner(h[108..116], "uid_t", m.user, false)
+    meta.gid = r.owner(h[116..124], "gid_t", m.group, true)
+    meta.mtime = btar.dates.Time { sec: r.field(h[136..148], "time_t", FIRST, LAST) }
     m.has_atime = false
     m.has_ctime = false
     if gnu {
@@ -326,8 +342,8 @@ priv fn Reader.decode(mut r: Reader, h: [u8], size: i64, mut m: Member, long_nam
         if kind == 'M' { m.offset = (octal(h[369..381]) ?? 0).to_u64() }
     }
     if kind == '3' || kind == '4' {
-        meta.major = (r.field(h[329..337], "major_t", 0xffff_ffff, false) & 0xffff_ffff).to_u64()
-        meta.minor = (r.field(h[337..345], "minor_t", 0xffff_ffff, false) & 0xffff_ffff).to_u64()
+        meta.major = (r.field(h[329..337], "major_t", -0x8000_0000, 0x7fff_ffff) & 0xffff_ffff).to_u64()
+        meta.minor = (r.field(h[337..345], "minor_t", -0x8000_0000, 0x7fff_ffff) & 0xffff_ffff).to_u64()
     }
     m.stored = meta.size
     m.meta = meta
@@ -370,23 +386,32 @@ priv fn Reader.apply(mut r: Reader, mut m: Member, extended: Vec<(Vec<u8>, Vec<u
     if r.global.len() == 0 && extended.len() == 0 && r.rules.each.len() == 0 && r.rules.global.len() == 0 { return }
     if extended.len() > 0 { m.format = .Pax }
     let maps: Vec<u64> = []
-    for g in r.rules.global { set(mut m, g.0, g.1, r.warnings, mut maps) }
-    for g in r.global { if !r.rules.drops(g.0) { set(mut m, g.0, g.1, r.warnings, mut maps) } }
-    for e in extended { if !r.rules.drops(e.0) { set(mut m, e.0, e.1, r.warnings, mut maps) } }
-    for e in r.rules.each { set(mut m, e.0, e.1, r.warnings, mut maps) }
+    for g in r.rules.global { set(mut m, g.0, g.1, r.warnings, r.numeric, mut maps) }
+    for g in r.global { if !r.rules.drops(g.0) { set(mut m, g.0, g.1, r.warnings, r.numeric, mut maps) } }
+    for e in extended { if !r.rules.drops(e.0) { set(mut m, e.0, e.1, r.warnings, r.numeric, mut maps) } }
+    for e in r.rules.each { set(mut m, e.0, e.1, r.warnings, r.numeric, mut maps) }
     if maps.len() > 1 {
         m.runs.clear()
         for i in 0..maps.len() / 2 { m.runs.push(btar.board.Run { at: maps[2 * i], len: maps[2 * i + 1] }) }
     }
 }
 
-priv fn set(mut m: Member, key: Vec<u8>, value: Vec<u8>, warnings: u64, mut maps: Vec<u64>) needs { btar.report.Report } {
+priv fn set(mut m: Member, key: Vec<u8>, value: Vec<u8>, warnings: u64, numeric: bool, mut maps: Vec<u64>) needs { btar.report.Report, btar.sys.Sys } {
     let k = std.text.from_utf8_lossy(key)
     match k {
         "path" | "GNU.sparse.name" => m.name = until_nul(value),
         "linkpath" => m.link = until_nul(value),
-        "uname" => m.user = until_nul(value),
-        "gname" => m.group = until_nul(value),
+        "uname" => {
+            let name = until_nul(value)
+            // Without a name, the number stands. That's the one of the header's user, if it's known.
+            if name.len() == 0 && !numeric && m.user.len() > 0 { if btar.sys.id_of(m.user, false) is .Some(id) { m.meta.uid = id.to_u64() } }
+            m.user = name
+        }
+        "gname" => {
+            let name = until_nul(value)
+            if name.len() == 0 && !numeric && m.group.len() > 0 { if btar.sys.id_of(m.group, true) is .Some(id) { m.meta.gid = id.to_u64() } }
+            m.group = name
+        }
         "size" => if decimal(k, value, 0x7fff_ffff_ffff_ffff) is .Some(v) { m.stored = v; if !m.sparse { m.meta.size = v } },
         "uid" => if decimal(k, value, 0xffff_ffff) is .Some(v) { m.meta.uid = v },
         "gid" => if decimal(k, value, 0xffff_ffff) is .Some(v) { m.meta.gid = v },
@@ -451,7 +476,7 @@ priv fn Reader.sparse_map(mut r: Reader, h: [u8], mut m: Member) needs { Reading
         m.meta.kind = '0'
         m.runs.clear()
         for i in 0..4u64 { r.add_run(h[386 + 24 * i..410 + 24 * i], mut m) }
-        m.meta.size = (r.number(h[483..495], "off_t", 0x7fff_ffff_ffff_ffff, false) ?? 0).to_u64()
+        m.meta.size = (r.number(h[483..495], "off_t", 0, LAST) ?? 0).to_u64()
         let more = h[482] != 0
         while more {
             if !r.source.need(BLOCK)? { fail cut_off() }
@@ -493,8 +518,8 @@ priv fn Reader.sparse_map(mut r: Reader, h: [u8], mut m: Member) needs { Reading
 
 priv fn Reader.add_run(mut r: Reader, f: [u8], mut m: Member) needs { btar.report.Report } {
     if f[12] == 0 { return }
-    let at = r.number(f[0..12], "off_t", 0x7fff_ffff_ffff_ffff, false) ?? 0
-    let len = r.number(f[12..24], "off_t", 0x7fff_ffff_ffff_ffff, false) ?? 0
+    let at = r.number(f[0..12], "off_t", 0, LAST) ?? 0
+    let len = r.number(f[12..24], "off_t", 0, LAST) ?? 0
     m.runs.push(btar.board.Run { at: at.to_u64(), len: len.to_u64() })
 }
 
@@ -506,7 +531,7 @@ pub fn Reader.label(mut r: Reader) -> Option<Vec<u8>> needs { Reading } fails { 
     if !sums_up(h) { return .None }
     if h[156] == 'V' { return .Some(text(h, 0, 100).to_vec()) }
     if h[156] != 'g' { return .None }
-    let size = (r.number(h[124..136], "off_t", 0x7fff_ffff_ffff_ffff, false) ?? 0).to_u64()
+    let size = (r.number(h[124..136], "off_t", 0, LAST) ?? 0).to_u64()
     if size > 1 << 20 || !r.source.need(BLOCK + size)? { return .None }
     let some: Vec<(Vec<u8>, Vec<u8>)> = []
     let data = r.source.data[r.source.at + BLOCK..r.source.at + BLOCK + size].to_vec()
@@ -518,7 +543,7 @@ pub fn Reader.label(mut r: Reader) -> Option<Vec<u8>> needs { Reading } fails { 
 /// When the archive got its label. GNU tar has no eye for that if the label is a member of its own.
 pub fn Reader.labelled_at(mut r: Reader) -> btar.dates.Time needs { btar.report.Report } {
     let h = r.source.data[r.source.at..r.source.at + BLOCK].to_vec()
-    btar.dates.Time { sec: if h[156] == 'g' { r.field(h[136..148], "time_t", 0x7fff_ffff_ffff_ffff, true) } else { 0 } }
+    btar.dates.Time { sec: if h[156] == 'g' { r.field(h[136..148], "time_t", FIRST, LAST) } else { 0 } }
 }
 
 /// End here unless the archive has a label that matches `--label`.

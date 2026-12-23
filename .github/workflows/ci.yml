@@ -24,6 +24,9 @@ jobs:
       - run: blood build -o build/btar
       - if: runner.os == 'macOS'
         run: brew install --quiet gnu-tar
+      # The runner's own may lack fixes that Ubuntu made since.
+      - if: runner.os == 'Linux'
+        run: sudo apt-get install -yq tar pigz zstd && tar --version | head -1 && dpkg -s tar | grep ^Version
       - name: Compare with GNU tar
         run: |
           gnu=$(command -v gtar || echo /usr/bin/tar)

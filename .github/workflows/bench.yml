@@ -69,18 +69,18 @@ jobs:
           key: tree-${{ matrix.tree }}-${{ hashFiles('bench/fetch.sh') }}
       - name: Get the tree
         run: |
-          mkdir ~/work
-          if [ -f ~/tree-$TREE.tar ]; then /usr/bin/tar -xf ~/tree-$TREE.tar -C ~/work; else bench/fetch.sh "$TREE" ~/work && /usr/bin/tar -cf ~/tree-$TREE.tar -C ~/work "$TREE"; fi
+          mkdir ~/trees
+          if [ -f ~/tree-$TREE.tar ]; then /usr/bin/tar -xf ~/tree-$TREE.tar -C ~/trees; else bench/fetch.sh "$TREE" ~/trees && /usr/bin/tar -cf ~/tree-$TREE.tar -C ~/trees "$TREE"; fi
           # Time the programs, not the disk: what they write stays in memory meanwhile.
           sync
           sudo sysctl -q vm.dirty_ratio=80 vm.dirty_background_ratio=70 vm.dirty_expire_centisecs=360000 vm.dirty_writeback_centisecs=360000
-          df -hT ~/work; free -m
+          df -hT ~/trees; free -m
       - name: Time
         run: |
           also=()
           for ref in $BASE; do also+=(--also "$ref=build/btar-$ref"); done
           { echo "### $TREE on $(uname -m), $(lscpu | sed -n 's/^Model name: *//p' | head -1)"; echo
-            python3 bench/bench.py --rounds "$ROUNDS" --tasks "$TASKS" --only "$ONLY" "${also[@]}" ~/work/"$TREE"; } | tee result.md
+            python3 bench/bench.py --rounds "$ROUNDS" --tasks "$TASKS" --only "$ONLY" "${also[@]}" ~/trees/"$TREE"; } | tee result.md
           cat result.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
