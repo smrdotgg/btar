@@ -1,7 +1,8 @@
-/// Taking files out of archives.
+/// Taking files out of archives, or comparing them with what's there.
 namespace btar.extract
 
 pub fn extract(o: btar.options.Options) needs { btar.pour.Pouring, std.tasks.Tasks } fails { btar.report.Stop } {
+    let compare = o.mode is .Compare
     if o.to_stdout { btar.report.Report.redirect(2) }
     let started = std.time.wall_ns()
     let source = btar.source.open(btar.list.archive_of(o), o)?
@@ -9,14 +10,14 @@ pub fn extract(o: btar.options.Options) needs { btar.pour.Pouring, std.tasks.Tas
     let root = btar.sys.Sys.geteuid() == 0
     let rules = btar.place.Rules {
         existing: o.existing, recursive_unlink: o.recursive_unlink, keep_directory_symlink: o.keep_directory_symlink, umask: btar.sys.Sys.umask(0),
-        same_owner: o.same_owner ?? root, same_permissions: o.same_permissions ?? root, touch: o.touch, verbose: o.verbose, indent: btar.crew.INDENT, warnings: o.warnings,
+        same_owner: o.same_owner ?? root, same_permissions: o.same_permissions ?? root, touch: o.touch, verbose: o.verbose, indent: btar.crew.INDENT, warnings: o.warnings, follow: o.dereference, access_time: o.access_time,
         now: btar.dates.Time { sec: started / 1_000_000_000, nsec: started % 1_000_000_000 }, uid: btar.sys.Sys.geteuid(), gid: btar.sys.Sys.getegid(),
         archive: source.fd, backup: o.backup, suffix: o.suffix.clone(),
     }
     let r = btar.members.Reader.new(source, o)
     r.check_label(o)?
     let p = btar.plan.Planner.new(r, o, rules)
-    if o.to_stdout || o.to_command.is_some() {
+    if !compare && (o.to_stdout || o.to_command.is_some()) {
         p.reader.source.keep = false
         btar.pour.pour(mut p, o)?
     } else {

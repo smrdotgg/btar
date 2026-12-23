@@ -74,7 +74,9 @@ def make():
             for cut in (1, 9, 20, 700, len(packed) // 2, len(packed) - 9, len(packed) - 1):
                 add(f"{name}-cut{cut}.{end}", packed[:cut])
             add(f"{name}-garbage.{end}", packed + b"garbage")
-            add(f"{name}-zeros.{end}", packed + bytes(3000))
+            if end != "gz" or sys.platform != "darwin":
+                # The gzip there doesn't mind.
+                add(f"{name}-zeros.{end}", packed + bytes(3000))
             for at in (3, len(packed) // 3, len(packed) - 6):
                 add(f"{name}-bad{at}.{end}", packed[:at] + bytes([packed[at] ^ 0x55]) + packed[at + 1:])
     half = len(tiny) // 1024 * 512

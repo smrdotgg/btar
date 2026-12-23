@@ -98,6 +98,9 @@ xbf
 -cf /dev/null --to-command=a --to-command=b a
 --show-defaults
 """.strip().split("\n")
+if sys.platform == "darwin":
+    # GNU tar as released has other defaults there, and lacks what Ubuntu fixed about this option.
+    CASES = [c for c in CASES if c != "--show-defaults" and not ("--one-top-level" in c and c.startswith(("-c", "--delete")))]
 
 
 def run(program, line, cwd, locale):

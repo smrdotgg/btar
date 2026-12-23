@@ -3,7 +3,7 @@
 namespace btar.crew
 
 @derive(Copy, Eq)
-pub enum What { File, Link, Symlink, Node, Say, Print }
+pub enum What { File, Link, Symlink, Node, Compare, Say, Print }
 
 /// Bytes `from..to` of some text.
 @derive(Copy)
@@ -29,12 +29,15 @@ pub struct Task {
     pub at: u64 = 0
     pub len: u64 = 0
     pub far: bool = false
-    /// For a sparse file, which of the job's `runs` say where contents go, and its size.
+    /// For a sparse file, which of the job's `runs` say where contents go.
     pub runs: Part = Part {}
+    /// The size of a file that's sparse or compared.
     pub size: u64 = 0
     pub say: btar.report.Kind = .Note
     /// Whether the target of a hard link has to be looked at first.
     pub look: bool = false
+    /// Whether a file has to have the time that it's compared with to the nanosecond.
+    pub exact: bool = false
 }
 
 pub struct Job {
@@ -232,6 +235,7 @@ pub fn Crew.close(c: Crew) {
 /// Does jobs, one after the other.
 pub struct Worker {
     priv part: Vec<u8> = []
+    priv eye: btar.compare.Eye = btar.compare.Eye.new()
 }
 
 const PART: u64 = 256 << 10
@@ -246,6 +250,7 @@ pub fn Worker.run(mut w: Worker, r: btar.place.Rules, job: Job) needs { btar.pla
             .Print => btar.report.Report.print(path),
             .Say => btar.report.Report.say(t.say, path),
             .File => w.file(r, job, t, path),
+            .Compare => btar.compare.compare(mut w.eye, r, job, t, path),
             .Symlink => if btar.place.prepare(r, path, base, t.wanted) { btar.place.symlink(r, path, base, t.target.of(job.text), t.wanted) },
             .Link => if btar.place.prepare(r, path, base, t.wanted) { btar.place.link(r, path, base, t.target.of(job.text), t.look) },
             .Node => if btar.place.prepare(r, path, base, t.wanted) { btar.place.node(r, path, base, t.kind, t.major.to_u64(), t.minor.to_u64(), t.wanted) },

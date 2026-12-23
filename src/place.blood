@@ -17,6 +17,9 @@ pub struct Rules {
     /// How far to the right it says that a directory is made.
     pub indent: u64
     pub warnings: u64
+    /// Whether files are compared with what a link leads to.
+    pub follow: bool
+    pub access_time: btar.options.AccessTime
     pub now: btar.dates.Time
     pub uid: u32
     pub gid: u32

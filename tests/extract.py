@@ -17,7 +17,7 @@ btar = os.path.abspath(args[0])
 gnu = shutil.which(args[1] if len(args) > 1 else "tar")
 work = tempfile.mkdtemp(prefix="btar-extract.")
 began = time.time()
-cores = os.sched_getaffinity(0)
+cores = os.sched_getaffinity(0) if sys.platform == "linux" else None
 os.umask(0o022)
 
 
@@ -243,11 +243,13 @@ def check(job):
         return case, [] if set(got[0]) - {"."} == files and got[2:] == (err, status) else [f"  {got}"]
     if case[1] in ALONE and "-P" not in case[2]:
         # On one core, all is done in order.
-        os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+        if cores:
+            os.sched_setaffinity(0, {min(cores)})
         try:
             want = run(btar, case, n, "gnu")
         finally:
-            os.sched_setaffinity(0, cores)
+            if cores:
+                os.sched_setaffinity(0, cores)
     else:
         want = run(gnu, case, n, "gnu")
     wrong = []

@@ -82,6 +82,8 @@ pub struct Planner {
     pub ready: Vec<btar.crew.Job> = []
     /// Whether all is done before the archive ends.
     pub early: bool = false
+    /// Whether the archive ended before a file that was compared with it.
+    priv over: bool = false
     /// Whether all jobs are done that were handed out, and up to which one they are.
     pub clear: bool = true
     pub done: u64 = 0
@@ -150,6 +152,7 @@ pub fn Planner.step(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.E
         if !p.deal(log)? { p.give_away(); return .Drain }
         p.hear(log)
         p.have = false
+        if p.over { return .End }
         p.reader.pass(p.m)?
         p.turn()
     }
@@ -245,7 +248,7 @@ priv fn Planner.choose(mut p: Planner) -> bool needs { Planning } fails { btar.r
         base = b
         if !p.entered[b.to_u64()] { p.picker.check(b)?; p.entered[b.to_u64()] = true; p.alias = p.alias || p.at != b && p.at != 0 }
         p.namer.member(p.m.name, mut p.name)
-        if !p.o.absolute_names && has_dots(p.m.name) {
+        if !p.o.absolute_names && !(p.o.mode is .Compare) && has_dots(p.m.name) {
             btar.report.failure(btar.report.about("", p.m.name, ": Member name contains '..'").view_of())
             return false
         }
@@ -270,13 +273,14 @@ priv fn Planner.choose(mut p: Planner) -> bool needs { Planning } fails { btar.r
         }
     }
     if kind == 'V' { return false }
-    if kind == 'M' {
+    if kind == 'M' && !(p.o.mode is .Compare) {
         btar.report.failure(btar.report.about("", p.m.name, ": Cannot extract -- file is continued from another volume").view_of())
         return false
     }
     if p.o.top_level is .Some(top) {
-        p.name = below(top, p.name)
-        if kind == '1' { p.link = below(top, p.link) }
+        let compare = p.o.mode is .Compare
+        p.name = if compare { within(top, p.name) } else { below(top, p.name) }
+        if kind == '1' { p.link = if compare { within(top, p.link) } else { below(top, p.link) } }
     }
     true
 }
@@ -295,6 +299,17 @@ priv fn below(top: Vec<u8>, name: Vec<u8>) -> Vec<u8> {
     out.push('/')
     out.push_bytes(name)
     out
+}
+
+/// What `name` is called in directory `top`, where all is that isn't said to be there.
+priv fn within(top: Vec<u8>, name: Vec<u8>) -> Vec<u8> {
+    let from: u64 = if std.bytes.starts_with(top, b"./") { 2 } else { 0 }
+    let n = btar.names.trimmed(top)
+    if n < from || name.len() < n - from || !std.bytes.starts_with(name, top[from..n]) { return name.clone() }
+    let rest = name[n - from..name.len()].to_vec()
+    if rest.len() > 0 && rest[0] != '/' { return name.clone() }
+    let left = after_slashes(rest)
+    if left.len() == 0 { b".".to_vec() } else { left }
 }
 
 /// Whether one of the parts of `name` is `..`.
@@ -350,19 +365,10 @@ priv fn key_of(path: [u8], folds: bool) -> Key {
 /// jobs are done.
 priv fn Planner.deal(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.Event>>>) -> bool needs { Planning } fails { btar.report.Stop } {
     let kind = p.m.meta.kind
-    let file = p.m.is_file()
-    let whole = (p.m.stored + BLOCK - 1) / BLOCK * BLOCK
-    let far = false
-    let stream = false
-    if file {
-        if p.m.stored <= SMALL { stream = !p.reader.source.need(whole)?; p.turn() } else {
-            far = p.reader.source.reaches(p.m.data_at + whole)
-            stream = !far
-        }
-        if stream && !p.idle() { return false }
-        p.cast()
-        p.hear(log)
-    }
+    let (far, stream) = p.fetch()?
+    if stream && !p.idle() { return false }
+    if p.m.is_file() { p.cast(); p.hear(log) }
+    if p.o.mode is .Compare { p.check(far, stream)?; return true }
     let path = p.picker.bases[p.at.to_u64()].clone()
     let base = path.len().to_u32()
     path.push_bytes(p.name)
@@ -401,28 +407,97 @@ priv fn Planner.deal(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
             }
             if stream { p.stream(path, base.to_u64(), wanted)? } else {
                 t.path = add(mut p.job.text, path)
-                t.len = p.m.stored
-                t.far = far
-                t.at = if far { p.m.data_at } else { p.m.data_at - p.reader.source.base }
-                if p.m.sparse {
-                    let from = p.job.runs.len().to_u32()
-                    for r in p.m.runs { p.job.runs.push(r) }
-                    if p.m.runs.len() == 0 { p.job.runs.push(btar.board.Run { at: 0, len: 0 }) }
-                    t.runs = btar.crew.Part { from, to: p.job.runs.len().to_u32() }
-                    t.size = p.m.meta.size
-                }
-                p.job.tasks.push(t)
-                if far {
-                    // What's left of the window is in the middle of this file.
-                    p.reader.source.jump(p.m.data_at + whole)
-                    p.turn()
-                    p.cut()
-                }
+                p.put(t, far)
             }
         }
     }
     let _ = p.seen.put(k.own, Seen { is: .File, job: if far { p.job.id - 1 } else { p.job.id } })
     true
+}
+
+/// See where the contents of the member at hand are: far away in the archive, or only to be had bit
+/// by bit. Without either, they are in the window.
+priv fn Planner.fetch(mut p: Planner) -> (bool, bool) needs { Planning } fails { btar.report.Stop } {
+    if !p.m.is_file() { return (false, false) }
+    let whole = (p.m.stored + BLOCK - 1) / BLOCK * BLOCK
+    if p.m.stored > SMALL { let far = p.reader.source.reaches(p.m.data_at + whole); return (far, !far) }
+    let here = p.reader.source.need(whole)?
+    p.turn()
+    (false, !here)
+}
+
+/// Put a task that needs the contents of the member at hand on the list.
+priv fn Planner.put(mut p: Planner, task: btar.crew.Task, far: bool) {
+    let t = task
+    t.len = p.m.stored
+    t.far = far
+    t.at = if far { p.m.data_at } else { p.m.data_at - p.reader.source.base }
+    if p.m.sparse {
+        let from = p.job.runs.len().to_u32()
+        for r in p.m.runs { p.job.runs.push(r) }
+        if p.m.runs.len() == 0 { p.job.runs.push(btar.board.Run { at: 0, len: 0 }) }
+        t.runs = btar.crew.Part { from, to: p.job.runs.len().to_u32() }
+        t.size = p.m.meta.size
+    }
+    p.job.tasks.push(t)
+    if far {
+        // What's left of the window is in the middle of this file.
+        p.reader.source.jump(p.m.data_at + (p.m.stored + BLOCK - 1) / BLOCK * BLOCK)
+        p.turn()
+        p.cut()
+    }
+}
+
+/// Have a file compared with the member at hand.
+priv fn Planner.check(mut p: Planner, far: bool, stream: bool) needs { Planning } fails { btar.report.Stop } {
+    let kind = p.m.meta.kind
+    let path = p.picker.bases[p.at.to_u64()].clone()
+    if p.o.top_level is .Some(top) { path.push_bytes(top); path.push('/') }
+    let (uid, gid) = p.owner()
+    let t = btar.crew.Task {
+        what: .Compare, kind, base: path.len().to_u32(), wanted: btar.place.Wanted { mode: p.m.meta.mode, uid, gid, mtime: p.m.meta.mtime }, exact: p.m.format is .Pax,
+        size: if p.m.sparse { p.m.meta.size } else { p.m.offset + p.m.stored }, major: (p.m.meta.major & 0xffff_ffff).to_u32(), minor: (p.m.meta.minor & 0xffff_ffff).to_u32(),
+    }
+    if kind == '1' {
+        let target = path.clone()
+        target.push_bytes(p.link)
+        target.push(0)
+        t.target = add(mut p.job.text, target)
+    } else if kind == '2' { t.target = add(mut p.job.text, btar.sys.cpath(p.link)) }
+    path.push_bytes(p.name)
+    if kind == '5' || kind == 'D' { path.truncate(btar.names.trimmed(path)) }
+    path.push(0)
+    if p.m.sparse && !p.sparse_fits() {
+        btar.report.failure(btar.report.about("", p.m.name, ": malformed sparse archive member").view_of())
+        return
+    }
+    if stream { p.watch(path, t)?; return }
+    t.path = add(mut p.job.text, path)
+    if p.m.is_file() { p.put(t, far) } else { p.job.tasks.push(t) }
+}
+
+/// Compare a file while reading what it should have. Everything before it is done.
+priv fn Planner.watch(mut p: Planner, path: Vec<u8>, t: btar.crew.Task) needs { Planning } fails { btar.report.Stop } {
+    let base = t.base.to_u64()
+    let .Some(o) = btar.compare.open(p.rules, path, base, t) else { return }
+    let eye = btar.compare.Eye.new()
+    let f = btar.members.Flow.new()
+    let verdict: btar.compare.Verdict = .Same
+    let failed: Option<std.os.Errno> = .None
+    let at: u64 = 0
+    p.reader.source.keep = false
+    while verdict is .Same && failed is .None {
+        let next = p.reader.piece(p.m, mut f)?
+        if f.cut { break }
+        let s = next ?? btar.members.Piece { at: t.size - p.m.offset, from: 0, to: 0 }
+        try { verdict = eye.follows(o.fd, if p.m.sparse { at } else { s.at }, s.at + p.m.offset, p.reader.source.data[s.from..s.to])? } catch { e => { failed = .Some(e) } }
+        at = s.at + s.to - s.from
+        if next is .None { break }
+    }
+    p.reader.source.keep = true
+    p.over = f.cut
+    o.close(p.rules)
+    if failed is .Some(e) { btar.report.cannot("read", path[base..path.len() - 1], e) } else { verdict.say(path, base) }
 }
 
 /// Have the job at hand wait for what's needed to make a file that isn't a directory.
@@ -644,13 +719,15 @@ priv fn depth_of(path: [u8]) -> u32 {
 /// Say what kinds of files are treated as regular ones.
 pub fn Planner.cast(mut p: Planner) needs { btar.report.Report } {
     let kind = p.m.meta.kind
-    if p.told || kind is '0' | 'S' { return }
+    let compare = p.o.mode is .Compare
+    if p.told || kind is '0' | 'S' || compare && kind is '7' | 'M' { return }
     p.told = true
     if kind == '7' {
         if !p.said_contiguous && !p.o.to_stdout && p.o.to_command.is_none() && p.o.warnings & btar.warnings.CONTIGUOUS_CAST != 0 { btar.report.note(b"Extracting contiguous files as regular files") }
         p.said_contiguous = true
     } else if p.o.warnings & btar.warnings.UNKNOWN_CAST != 0 {
-        btar.report.note(btar.report.about("", p.name, ": Unknown file type '${std.text.from_utf8_lossy([kind])}', extracted as normal file").view_of())
+        // GNU tar takes this for an error when it compares.
+        btar.report.Report.say(if compare { .Failure } else { .Note }, btar.report.about("", p.name, ": Unknown file type '${std.text.from_utf8_lossy([kind])}', ${if compare { "diffed" } else { "extracted" }} as normal file").view_of())
     }
 }
 

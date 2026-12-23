@@ -29,7 +29,7 @@ priv fn run(name: Vec<u8>, utf8: bool, status: Shared<Atomic<u8>>, voice: Shared
                 match options.mode {
                     .Create => btar.create.create(options)?,
                     .List => btar.list.list(options)?,
-                    .Extract => btar.extract.extract(options)?,
+                    .Extract | .Compare => btar.extract.extract(options)?,
                     .TestLabel => btar.list.test_label(options)?,
                     _ => fail btar.report.fatal(b"This isn't implemented yet"),
                 }

@@ -46,7 +46,11 @@ pub fn Lister.push(mut s: Lister, mut out: std.bytes.Bytes, m: Line) needs { bta
     if m.user.len() > 0 && !s.numeric { out.push_bytes(m.user) } else { out.push_str("${m.meta.uid}") }
     out.push_byte('/')
     if m.group.len() > 0 && !s.numeric { out.push_bytes(m.group) } else { out.push_str("${m.meta.gid}") }
-    let size = if m.meta.kind == '3' || m.meta.kind == '4' { "${m.meta.major},${m.meta.minor}" } else { "${m.meta.size}" }
+    let size = if m.meta.kind == '3' || m.meta.kind == '4' {
+        // As this system has them, which may have fewer bits for them.
+        let d = btar.sys.device(m.meta.major, m.meta.minor)
+        "${btar.sys.major(d)},${btar.sys.minor(d)}"
+    } else { "${m.meta.size}" }
     let used = out.len() - from + 1 + size.len()
     s.width = std.num.max<u64>(s.width, used)
     for _ in 0..s.width - used + 1 { out.push_byte(' ') }

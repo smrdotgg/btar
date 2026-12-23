@@ -202,7 +202,12 @@ pub fn close(fd: i32) needs { Sys } { let _ = Sys.close(fd) ?? 0 }
 
 /// Make a device or a FIFO at `path`. `mode` has its type too.
 pub fn make_node(path: [u8], mode: u32, major: u64, minor: u64) needs { Sys } fails { std.os.Errno } {
-    let _ = Sys.mknodat(AT_FDCWD, path, mode, if std.os.linux() { (major & 0xffff_f000) << 32 | (major & 0xfff) << 8 | (minor & 0xffff_ff00) << 12 | minor & 0xff } else { (major & 0xff) << 24 | minor & 0xff_ffff })?
+    let _ = Sys.mknodat(AT_FDCWD, path, mode, device(major, minor))?
+}
+
+/// A device number.
+pub fn device(major: u64, minor: u64) -> u64 {
+    if std.os.linux() { (major & 0xffff_f000) << 32 | (major & 0xfff) << 8 | (minor & 0xffff_ff00) << 12 | minor & 0xff } else { (major << 24 | minor) & 0xffff_ffff }
 }
 
 /// The parts of a device number.

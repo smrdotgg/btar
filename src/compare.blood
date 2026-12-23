@@ -1,0 +1,200 @@
+/// Holding files against what an archive says about them.
+namespace btar.compare
+
+const BLOCK: u64 = 512
+const PART: u64 = 256 << 10
+
+/// What came of looking at contents.
+@derive(Copy, Eq)
+pub enum Verdict {
+    Same
+    Different
+    /// Something is at this place of a sparse file, where nothing should be.
+    Filled { at: u64 }
+}
+
+/// A file that is being read, and when it was the last time.
+@derive(Copy)
+pub struct Open { pub fd: i32, priv accessed: std.os.Timespec }
+
+/// Leave the file as it was.
+pub fn Open.close(o: Open, r: btar.place.Rules) needs { btar.sys.Sys } {
+    if r.access_time is .Replace { let _ = btar.sys.Sys.futimens(o.fd, std.os.FileTimes { access: o.accessed, modified: std.os.Timespec { sec: 0, nsec: std.os.UTIME_OMIT } }) ?? 0 }
+    btar.sys.close(o.fd)
+}
+
+/// Reads files, to see if they have the bytes they should have.
+pub struct Eye {
+    priv file: Vec<u8> = []
+    priv archive: Vec<u8> = []
+}
+
+pub fn Eye.new() -> Eye { Eye {} }
+
+/// Fill `into` from place `at` of a file, or up to its end.
+priv fn read(fd: i32, mut into: [u8], at: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    loop { return try { std.os.Libc.pread(fd, mut into, at.to_i64())?.to_u64() } catch { e => if e.code == std.os.EINTR { continue } else { fail e } } }
+}
+
+/// Whether the file has `bytes` at `at`.
+pub fn Eye.holds(mut e: Eye, fd: i32, at: u64, bytes: [u8]) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    if e.file.len() == 0 { e.file = std.Vec.zeroed_u8(PART) }
+    let done: u64 = 0
+    while done < bytes.len() {
+        let got = read(fd, mut e.file[0..std.num.min<u64>(PART, bytes.len() - done)], at + done)?
+        if got == 0 || !std.bytes.eq(e.file[0..got], bytes[done..done + got]) { return false }
+        done += got
+    }
+    true
+}
+
+/// The first block of a file that isn't empty from `from` to `to`.
+pub fn Eye.filled(mut e: Eye, fd: i32, from: u64, to: u64) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno } {
+    if e.file.len() == 0 { e.file = std.Vec.zeroed_u8(PART) }
+    let at = from
+    while at < to {
+        let got = read(fd, mut e.file[0..std.num.min<u64>(PART, to - at)], at)?
+        if got == 0 { return .Some(at) }
+        if !empty(e.file[0..got]) {
+            let i: u64 = 0
+            while empty(e.file[i..std.num.min<u64>(i + BLOCK, got)]) { i += BLOCK }
+            return .Some(at + i)
+        }
+        at += got
+    }
+    .None
+}
+
+/// Whether there are only zeros.
+priv fn empty(b: [u8]) -> bool { b[0] == 0 && std.bytes.eq(b[0..b.len() - 1], b[1..b.len()]) }
+
+/// Whether `len` bytes of the file are those at `there` in the archive.
+priv fn Eye.agrees(mut e: Eye, fd: i32, at: u64, archive: i32, there: u64, len: u64) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let part = if e.archive.len() > 0 { std.mem.take(mut e.archive) } else { std.Vec.zeroed_u8(PART) }
+    let done: u64 = 0
+    let same = true
+    while same && done < len {
+        let got = read(archive, mut part[0..std.num.min<u64>(PART, len - done)], there + done)?
+        if got == 0 { fail std.os.Errno { code: std.os.EIO } }
+        same = e.holds(fd, at + done, part[0..got])?
+        done += got
+    }
+    e.archive = part
+    same
+}
+
+/// See if nothing is in the file from `from` to `at`, and then `bytes`.
+pub fn Eye.follows(mut e: Eye, fd: i32, from: u64, at: u64, bytes: [u8]) -> Verdict needs { std.os.Libc } fails { std.os.Errno } {
+    if e.filled(fd, from, at)? is .Some(x) { return .Filled { at: x } }
+    if e.holds(fd, at, bytes)? { .Same } else { .Different }
+}
+
+/// Compare the contents of a file with those of the member that `t` is about.
+priv fn Eye.contents(mut e: Eye, r: btar.place.Rules, job: btar.crew.Job, t: btar.crew.Task, fd: i32) -> Verdict needs { std.os.Libc } fails { std.os.Errno } {
+    if t.runs.to == 0 {
+        // What a volume goes on with isn't the start of the file.
+        let at = t.size - t.len
+        let same = if t.far { e.agrees(fd, at, r.archive, t.at, t.len)? } else { e.holds(fd, at, job.window[t.at..t.at + t.len])? }
+        return if same { .Same } else { .Different }
+    }
+    let from = t.at
+    let at: u64 = 0
+    for i in t.runs.from..t.runs.to {
+        let run = job.runs[i.to_u64()]
+        if e.filled(fd, at, run.at)? is .Some(x) { return .Filled { at: x } }
+        if !(if t.far { e.agrees(fd, run.at, r.archive, from, run.len)? } else { e.holds(fd, run.at, job.window[from..from + run.len])? }) { return .Different }
+        from += (run.len + BLOCK - 1) / BLOCK * BLOCK
+        at = run.at + run.len
+    }
+    if e.filled(fd, at, t.size)? is .Some(x) { .Filled { at: x } } else { .Same }
+}
+
+/// Say what's different about a file.
+priv fn differs(path: [u8], base: u64, what: str) needs { btar.report.Report } {
+    btar.report.Report.print(btar.report.about("", path[base..path.len() - 1], ": $what\n").view_of())
+    btar.report.Report.say(.Differs, b"")
+}
+
+pub fn Verdict.say(v: Verdict, path: [u8], base: u64) needs { btar.report.Report } {
+    match v {
+        .Same => {}
+        .Different => differs(path, base, "Contents differ"),
+        .Filled { at } => differs(path, base, "File fragment at $at is not a hole"),
+    }
+}
+
+/// Say that a file can't be looked at. One that is missing is only different.
+priv fn unknown(path: [u8], base: u64, what: str, e: std.os.Errno) needs { btar.report.Report, btar.sys.Sys } {
+    let name = path[base..path.len() - 1]
+    if e.code == std.os.ENOENT { btar.report.Report.say(.Differs, btar.report.about("", name, ": Warning: Cannot $what: ${btar.sys.message(e.code)}").view_of()) } else { btar.report.cannot(what, name, e) }
+}
+
+priv fn look(r: btar.place.Rules, path: [u8], base: u64, mut st: std.sys.CStat) -> bool needs { btar.place.Placing } {
+    let failed = try { let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, path, mut st, if r.follow { 0 } else { std.os.AT_SYMLINK_NOFOLLOW })?; return true } catch { e => e }
+    unknown(path, base, "stat", failed)
+    false
+}
+
+/// Compare a file with the member that `t` is about.
+pub fn compare(mut e: Eye, r: btar.place.Rules, job: btar.crew.Job, t: btar.crew.Task, path: [u8]) needs { btar.place.Placing } {
+    let base = t.base.to_u64()
+    let st = std.sys.zero_stat()
+    match t.kind {
+        '1' => {
+            let target = t.target.of(job.text)
+            let other = std.sys.zero_stat()
+            if !look(r, path, base, mut st) || !look(r, target, base, mut other) { return }
+            if std.sys.stat_dev(st) != std.sys.stat_dev(other) || std.sys.stat_ino(st) != std.sys.stat_ino(other) {
+                let text = btar.report.about("", path[base..path.len() - 1], ": Not linked to ")
+                btar.report.Report.push_name(mut text, target[base..target.len() - 1])
+                text.push_byte('\n')
+                btar.report.Report.print(text.view_of())
+                btar.report.Report.say(.Differs, b"")
+            }
+        }
+        '2' => {
+            let target = t.target.of(job.text)
+            // One more byte would show that it's longer.
+            let is = std.Vec.zeroed_u8(target.len())
+            let failed = try {
+                let n = btar.sys.Sys.readlinkat(btar.sys.AT_FDCWD, path, mut is)?.to_u64()
+                if n + 1 != target.len() || !std.bytes.eq(is[0..n], target[0..n]) { differs(path, base, "Symlink differs") }
+                return
+            } catch { x => x }
+            unknown(path, base, "readlink", failed)
+        }
+        '3' | '4' | '5' | '6' | 'D' => {
+            if !look(r, path, base, mut st) { return }
+            let kind: u32 = match t.kind { '3' => 0o020000, '4' => 0o060000, '6' => 0o010000, _ => 0o040000 }
+            if std.sys.stat_mode(st) & 0o170000 != kind { differs(path, base, "File type differs"); return }
+            if t.kind is '3' | '4' {
+                let d = std.sys.stat_rdev(st)
+                if d != btar.sys.device(t.major.to_u64(), t.minor.to_u64()) { differs(path, base, "Device number differs"); return }
+            }
+            if (std.sys.stat_mode(st).to_u32() ^ t.wanted.mode) & 0o7777 != 0 { differs(path, base, "Mode differs") }
+        }
+        _ => {
+            let .Some(o) = open(r, path, base, t) else { return }
+            let verdict = try { e.contents(r, job, t, o.fd)? } catch { x => { btar.report.cannot("read", path[base..path.len() - 1], x); .Same } }
+            o.close(r)
+            verdict.say(path, base)
+        }
+    }
+}
+
+/// Compare all but the contents of a regular file. If they are worth looking at, it's opened.
+pub fn open(r: btar.place.Rules, path: [u8], base: u64, t: btar.crew.Task) -> Option<Open> needs { btar.place.Placing } {
+    let st = std.sys.zero_stat()
+    if !look(r, path, base, mut st) { return .None }
+    if std.sys.stat_mode(st) & 0o170000 != 0o100000 { differs(path, base, "File type differs"); return .None }
+    if (std.sys.stat_mode(st).to_u32() ^ t.wanted.mode) & 0o7777 != 0 { differs(path, base, "Mode differs") }
+    if std.sys.stat_uid(st) != t.wanted.uid { differs(path, base, "Uid differs") }
+    if std.sys.stat_gid(st) != t.wanted.gid { differs(path, base, "Gid differs") }
+    let time = btar.sys.mtime(st)
+    if time.sec != t.wanted.mtime.sec || t.exact && time.nsec != t.wanted.mtime.nsec { differs(path, base, "Mod time differs") }
+    if std.sys.stat_size(st).to_u64() != t.size { differs(path, base, "Size differs"); return .None }
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | (if r.follow { 0 } else { std.os.o_nofollow() })
+    let failed = try { return .Some(Open { fd: btar.sys.Sys.openat(btar.sys.AT_FDCWD, path, flags, 0)?, accessed: std.sys.stat_atime(st) }) } catch { x => x }
+    btar.report.cannot("open", path[base..path.len() - 1], failed)
+    .None
+}

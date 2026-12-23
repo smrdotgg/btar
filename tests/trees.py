@@ -1,5 +1,5 @@
 """Trees of files to make archives of."""
-import os, random, socket, time
+import os, random, socket, sys, time
 
 random.seed(5)
 
@@ -36,7 +36,8 @@ def make_mixed(t):
             write(f"{t}/names/{'d' * n}/{'e' * (n - 40)}/f", b"deep")
     for name in ("tab\there", "new\nline", "quo'te", 'dou"ble', "back\\slash", "sp ace", "caf\u00e9", "\u65e5\u672c", "col:on", "*", "?", "[a]", "-dash", "~", "#", "$HOME"):
         write(f"{t}/odd/{name}", name.encode())
-    write(f"{t}/odd/" + os.fsdecode(b"bad\xff\xfe"), b"not text")
+    if sys.platform != "darwin":
+        write(f"{t}/odd/" + os.fsdecode(b"bad\xff\xfe"), b"not text")
     write(f"{t}/links/a", b"first")
     for name in ("b", "c", "sub/d"):
         os.makedirs(os.path.dirname(f"{t}/links/{name}"), exist_ok=True)

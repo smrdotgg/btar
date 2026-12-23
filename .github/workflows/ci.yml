@@ -31,7 +31,7 @@ jobs:
         run: |
           gnu=$(command -v gtar || echo /usr/bin/tar)
           failed=0
-          for t in usage create read extract packed; do
+          for t in usage create read extract packed compare; do
             python3 tests/$t.py build/btar "$gnu" > $t.out 2>&1 || failed=1
             echo "$t: $(tail -1 $t.out)"
           done
