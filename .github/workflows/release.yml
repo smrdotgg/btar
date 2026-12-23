@@ -17,14 +17,12 @@ jobs:
     timeout-minutes: 20
     env:
       BLOOD_CACHE_DIR: ${{ github.workspace }}/build/cache
-      BLOOD_PKG_CACHE: ${{ github.workspace }}/build/packages
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/blood
-      # Against an old C library, so that the program runs on anything newer. Blood can't fetch
-      # packages with one as old as that.
+      # Against an old C library, so that the program runs on anything newer.
       - run: |
-          docker run --rm -v "$PWD:$PWD" -v "$RUNNER_TEMP:$RUNNER_TEMP:ro" -w "$PWD" -e BLOOD_CACHE_DIR -e BLOOD_PKG_CACHE -e BLOOD="$(dirname "$(command -v blood)")" ${{ matrix.image }} \
+          docker run --rm -v "$PWD:$PWD" -v "$RUNNER_TEMP:$RUNNER_TEMP:ro" -w "$PWD" -e BLOOD_CACHE_DIR -e BLOOD="$(dirname "$(command -v blood)")" ${{ matrix.image }} \
             sh -ec 'dnf install -yq clang; PATH=$BLOOD:$PATH .github/package.sh ${{ matrix.name }}'
       - uses: actions/upload-artifact@v4
         with: { name: "${{ matrix.name }}", path: dist, if-no-files-found: error }

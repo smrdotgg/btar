@@ -1,0 +1,228 @@
+/// Finite State Entropy: choosing distributions, describing them and encoding with them.
+namespace bgzip.zstd
+
+/// log2(i) in 1/65536 of a bit.
+priv const LOG2: [u32; 513] = make_log2()
+
+@overflow(wrap)
+priv fn make_log2() -> [u32; 513] {
+    let t = [0u32; 513]
+    for i in 1..513u64 {
+        let top = 63 - i.leading_zeros()
+        // `m` is i scaled into [1, 2) with 31 fraction bits; squaring it doubles its log.
+        let m = i << (31 - top)
+        let log = top
+        for _ in 0..16u64 {
+            m = (m * m) >> 31
+            log <<= 1
+            if m >= 1u64 << 32 { m >>= 1; log |= 1 }
+        }
+        t[i] = log.to_u32()
+    }
+    t
+}
+
+/// How many times each of a block's codes occurs. `symbols` is one past the largest.
+@derive(Copy)
+pub struct Freqs { of: [u32; 64], symbols: u64, total: u64 }
+
+pub fn Freqs.new() -> Freqs { Freqs { of: [0; 64], symbols: 0, total: 0 } }
+
+/// Set `symbols` and `total` from the counts. Returns how many symbols occur.
+@overflow(wrap)
+pub fn Freqs.seal(mut f: Freqs) -> u64 {
+    let kinds: u64 = 0
+    f.symbols = 0
+    f.total = 0
+    for s in 0..64u64 {
+        if f.of[s] != 0 {
+            kinds += 1
+            f.symbols = s + 1
+            f.total += f.of[s].to_u64()
+        }
+    }
+    kinds
+}
+
+/// Bits to code `f` with distribution `n`, or `NEVER` if `n` lacks one of its symbols.
+@overflow(wrap)
+priv fn coded_bits(f: Freqs, n: Norm) -> u64 {
+    if f.symbols > n.symbols { return NEVER }
+    let sum: u64 = 0
+    for s in 0..f.symbols {
+        let count = f.of[s & 63].to_u64()
+        if count == 0 { continue }
+        let p = n.counts[s & 255]
+        if p == 0 { return NEVER }
+        let share = if p < 0 { 1 } else { p.to_u64() }
+        sum += count * ((n.log << 16) - LOG2[share % 513].to_u64())
+    }
+    (sum >> 16) + 1
+}
+
+priv const NEVER: u64 = 1 << 60
+
+/// The table size worth using: big enough for every symbol, small enough to describe cheaply.
+@overflow(wrap)
+priv fn table_log(f: Freqs, max: u64) -> u64 {
+    let log = 61 - (std.num.max<u64>(f.total, 9) - 1).leading_zeros()
+    let floor = std.num.min<u64>(64 - f.total.leading_zeros(), 65 - f.symbols.leading_zeros())
+    std.num.min<u64>(std.num.max<u64>(std.num.max<u64>(log, floor), 5), max)
+}
+
+/// Share the `1 << log` states out in proportion to `f`, at least one to each symbol that occurs.
+@overflow(wrap)
+priv fn normalize(f: Freqs, log: u64) -> Norm {
+    let n = Norm { counts: [0; 256], symbols: f.symbols, log, len: 0 }
+    let size = 1u64 << log
+    // Rare symbols go out of the way at the table's end once there's enough data to notice.
+    let rare: i16 = if f.total >= 2_048 { -1 } else { 1 }
+    let share = [0u64; 64]
+    let sum: u64 = 0
+    for s in 0..f.symbols {
+        let count = f.of[s & 63].to_u64()
+        if count == 0 { continue }
+        share[s & 63] = std.num.max<u64>((count * size + f.total / 2) / f.total, 1)
+        sum += share[s & 63]
+    }
+    // Rounding rarely adds up. Move one state at a time where it changes the cost least.
+    while sum != size {
+        let best: u64 = 0
+        let best_cost: u64 = if sum > size { std.u64.MAX } else { 0 }
+        for s in 0..f.symbols {
+            let have = share[s & 63]
+            let count = f.of[s & 63].to_u64()
+            if sum > size {
+                if have < 2 { continue }
+                let loss = count * (LOG2[have % 513] - LOG2[(have - 1) % 513]).to_u64()
+                if loss < best_cost { best_cost = loss; best = s }
+            } else if have > 0 && have < 512 {
+                let gain = count * (LOG2[(have + 1) % 513] - LOG2[have % 513]).to_u64()
+                if gain >= best_cost { best_cost = gain; best = s }
+            }
+        }
+        if sum > size {
+            share[best & 63] -= 1
+            sum -= 1
+        } else {
+            share[best & 63] += 1
+            sum += 1
+        }
+    }
+    for s in 0..f.symbols {
+        let have = share[s & 63]
+        let tiny = f.of[s & 63].to_u64() * size < f.total
+        n.counts[s & 255] = if have == 1 && tiny { rare } else { have.to_i16() }
+    }
+    n
+}
+
+/// Write `n`'s description at `out[at..]`. Returns its length.
+@overflow(wrap)
+priv fn write_norm(n: Norm, mut out: [u8], at: u64) -> u64 {
+    let b = bgzip.bits.Writer { acc: 0, count: 0, at }
+    b.put(n.log - 5, 4)
+    let left: u64 = (1u64 << n.log) + 1
+    let threshold = 1u64 << n.log
+    let nbits = n.log + 1
+    let s: u64 = 0
+    while s < n.symbols && left > 1 {
+        let count = n.counts[s & 255]
+        s += 1
+        let limit = 2 * threshold - 1 - left
+        left -= if count < 0 { 1 } else { count.to_u64() }
+        let value = (count + 1).to_u64()
+        if value >= threshold { value += limit }
+        b.put(value, if value < limit { nbits - 1 } else { nbits })
+        if count == 0 {
+            // How many more zeros follow, in twos bits: 3 means at least three.
+            let run: u64 = 0
+            while s < n.symbols && n.counts[s & 255] == 0 { run += 1; s += 1 }
+            while run >= 3 {
+                b.put(3, 2)
+                b.flush(mut out)
+                run -= 3
+            }
+            b.put(run, 2)
+        }
+        b.flush(mut out)
+        while left < threshold { nbits -= 1; threshold >>= 1 }
+    }
+    b.count = (b.count + 7) & ~7
+    b.flush(mut out)
+    b.at - at
+}
+
+/// Tables that encode symbols of one distribution. A state is a number in `size..2 * size`.
+pub struct FseEncoder {
+    priv states: [u16; 512]
+    /// For each symbol: how many bits its states give out (high half, as a sum that carries into
+    /// bit 16 when it's one more) and where its states start in `states` (low half, signed).
+    priv moves: [u64; 64]
+    priv norm: Norm
+    /// Whether the decoder has this distribution, so a block may ask for it again.
+    priv shared: bool
+}
+
+pub fn FseEncoder.new() -> FseEncoder {
+    FseEncoder {
+        states: [0; 512], moves: [0; 64], norm: Norm { counts: [0; 256], symbols: 0, log: 0, len: 0 }, shared: false,
+    }
+}
+
+@overflow(wrap)
+pub fn FseEncoder.build(mut e: FseEncoder, move n: Norm) {
+    let symbols = [0u8; 512]
+    spread(n, mut symbols)
+    let size = 1u64 << n.log
+    let starts = [0u64; 64]
+    let sum: u64 = 0
+    for s in 0..std.num.min<u64>(n.symbols, 64) {
+        starts[s] = sum
+        let p = n.counts[s]
+        let share: u64 = if p < 0 { 1 } else { p.to_u64() }
+        let (bits, find): (u64, u64) = if share == 0 {
+            (((n.log + 1) << 16) - size, 0)
+        } else if share == 1 {
+            ((n.log << 16) - size, sum - 1)
+        } else {
+            let most = n.log - (63 - (share - 1).leading_zeros())
+            ((most << 16) - (share << most), sum - share)
+        }
+        e.moves[s] = (bits << 32) | (find & 0xffff_ffff)
+        sum += share
+    }
+    for i in 0..size {
+        let s = (symbols[i & 511] & 63).to_u64()
+        e.states[starts[s] & 511] = (size + i).to_u16()
+        starts[s] += 1
+    }
+    e.norm = n
+}
+
+/// Encode a single repeated symbol: no bits at all.
+pub fn FseEncoder.build_single(mut e: FseEncoder) {
+    e.moves = [0; 64]
+    e.states[0] = 0
+    e.norm.log = 0
+}
+
+/// The cheapest state that stands for `s`, for the end of a stream (which is coded first).
+@inline(always)
+@overflow(wrap)
+pub fn FseEncoder.first(e: FseEncoder, s: u64) -> u64 {
+    let m = e.moves[s & 63]
+    let bits = ((m >> 32) + 32_768) >> 16
+    let value = (bits << 16) - (m >> 32)
+    e.states[((value >> (bits & 63)) + m) & 511].to_u64()
+}
+
+/// Write the bits that lead from the state for `s` to `state`, and move there.
+@inline(always)
+@overflow(wrap)
+pub fn FseEncoder.step(e: FseEncoder, mut state: u64, s: u64, mut b: bgzip.bits.Writer) {
+    let m = e.moves[s & 63]
+    let bits = (state + (m >> 32)) >> 16
+    b.put(state & ((1u64 << (bits & 63)) - 1), bits)
+    state = e.states[((state >> (bits & 63)) + m) & 511].to_u64()
+}

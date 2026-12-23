@@ -1,0 +1,91 @@
+namespace bgzip.inflate
+
+/// Compress in jobs of `job` bytes, as one stream.
+priv fn deflated(data: [u8], level: u64, job: u64) -> Vec<u8> {
+    let e = bgzip.deflate.Encoder.new(level)
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min<u64>(at + job, data.len())
+        let from = at - std.num.min<u64>(at, WINDOW)
+        let room = std.Vec.zeroed_u8(bgzip.deflate.bound(end - at))
+        let n = e.compress(data[from..end], at - from, end - from, end == data.len(), mut room)
+        out.append_copy(room[0..n].to_vec())
+        at = end
+    }
+    out
+}
+
+/// Explore every piece of `share` bytes of `input` and check what is found against `data`. Returns
+/// how many bytes of it were.
+priv fn explored(input: [u8], data: [u8], share: u64) -> u64 {
+    let d = Decoder.new()
+    let c = Chunk.new(share)
+    let player = Decoder.new()
+    let found: u64 = 0
+    // Where each block starts, in bits of `input` and bytes of `data`.
+    let bits: Vec<u64> = []
+    let bytes: Vec<u64> = []
+    let whole = Decoder.new()
+    let at: u64 = 0
+    let made: u64 = 0
+    loop {
+        bits.push(whole.used(at))
+        bytes.push(made)
+        let status = try { whole.run(input, mut at, true, whole.used(at) + 1)? } catch { _ => .Done }
+        made += whole.fresh().len()
+        while status is .NeedOutput {
+            status = try { whole.run(input, mut at, true, 0)? } catch { _ => .Done }
+            made += whole.fresh().len()
+        }
+        if status is .Done { break }
+    }
+    let from: u64 = 0
+    while from < input.len() {
+        let to = std.num.min<u64>(from + share, input.len())
+        let start = from - std.num.min<u64>(from, 2_000)
+        let end = std.num.min<u64>(to + 100_000, input.len())
+        c.data = input[start..end].to_vec()
+        c.len = end - start
+        c.from = from - start
+        c.to = to - start
+        c.base = start
+        c.final = end == input.len()
+        d.explore(mut c)
+        if c.found is .Some((first, last)) {
+            let i = std.slice.partition_point(bits.view_of(), |b| b < start * 8 + first)
+            assert bits[i] == start * 8 + first
+            let place = bytes[i]
+            if place >= WINDOW {
+                // Give the player what comes before.
+                let _ = std.slice.copy_bytes(mut player.out[0][0..WINDOW], data[place - WINDOW..place])
+                player.pos = WINDOW
+                let size: u64 = 0
+                loop {
+                    let all = player.play(mut c)
+                    let made = player.fresh()
+                    assert made == data[place + size..place + size + made.len()]
+                    size += made.len()
+                    if all { break }
+                }
+                let k = std.slice.partition_point(bits.view_of(), |b| b < start * 8 + last)
+                assert bits[k] == start * 8 + last && bytes[k] == place + size
+                found += size
+            }
+        }
+        from = to
+    }
+    found
+}
+
+test "pieces of a stream decode without what comes before" {
+    let text = bgzip.samples.text(3, 3_000_000)
+    let mixed = bgzip.samples.sparse(4, 200_000)
+    mixed.append_copy(text.view_of()[0..1_500_000].to_vec())
+    mixed.append_copy(std.rand.stream_bytes(1, 300_000))
+    mixed.append_copy(text.view_of()[1_000_000..2_500_000].to_vec())
+    for level in [1u64, 4, 6, 9] {
+        assert explored(deflated(text, level, 1 << 20), text, 100_000) > text.len() / 2
+        assert explored(deflated(mixed, level, 300_001), mixed, 60_000) > mixed.len() / 2
+    }
+}

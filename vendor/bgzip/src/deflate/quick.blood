@@ -1,0 +1,184 @@
+/// Level 1: one candidate per position, two positions at a time.
+///
+/// What decides the speed here is how often the processor guesses a branch wrong, so the only
+/// one that depends on much of the data is whether either position has a match. A block is a list
+/// of tokens, each of them two literals, one literal or a match. All have the same form, so that
+/// writing them takes no branches at all.
+namespace bgzip.deflate
+
+/// A token's first symbol is in bits 0-8: a literal, or `MATCHES` plus the length less 3. The second
+/// is in bits 9-17: a literal, `MATCHES` plus the distance's slot, or `NONE`. The rest is what the
+/// distance adds to its slot's first.
+priv struct Tokens {
+    list: [u32; 66_048]
+    count: u64
+    /// How often each first and second symbol comes up.
+    first: [u32; 512]
+    second: [u32; 512]
+}
+
+priv const MATCHES: u64 = 256
+priv const NONE: u64 = 511
+/// Tokens cover at least a byte each. The last may go past the block's end by a match or a stride.
+priv const MOST_TOKENS: u64 = 66_040
+priv const QUICK_MAX_BLOCK: u64 = 65_535
+/// Input that must be left for the fast loop to go on.
+priv const QUICK_TAIL: u64 = 32
+/// After so many steps in a row without a match, look at fewer positions.
+priv const PATIENCE: u64 = 32
+
+@overflow(wrap)
+priv fn compress_quick(
+    mut table: [u16; 98_304], mut t: Tokens, mut codes: Codes, data: [u8], start: u64, last: bool, mut b: bgzip.bits.Writer, mut out: [u8],
+) {
+    let end = data.len()
+    // Every other position of the history will do.
+    let at = start - std.num.min<u64>(start, WINDOW)
+    while at + 8 <= start {
+        table[hash5_of(std.bytes.load_u64_le(data, at)) & (FAST_SIZE - 1)] = at.to_u16()
+        at += 2
+    }
+    let pos = start
+    while pos < end {
+        let begin = pos
+        pos = quick_block(data, begin, block_end(begin, end, QUICK_MAX_BLOCK), mut table, mut t)
+        gather(t.first, t.second, mut codes)
+        if begin_block(mut codes, data, begin, pos, last && pos == end, mut b, mut out) { write_tokens(t, codes, mut b, mut out) }
+    }
+}
+
+/// Parse from `start` to `stop`, or a little past it. Returns where parsing stopped.
+///
+/// `table` has the low 16 bits of the last position for each hash. Whatever it leads to is only a
+/// guess, moved into the window if need be: if the bytes are the same, it's a match.
+@inline(never)
+@overflow(wrap)
+priv fn quick_block(data: [u8], start: u64, stop: u64, mut table: [u16; 98_304], mut t: Tokens) -> u64 {
+    t.first = [0; 512]
+    t.second = [0; 512]
+    let pos = start
+    let n: u64 = 0
+    if pos == 0 && stop > 0 {
+        n = 1
+        t.list[0] = data[0].to_u32() | (NONE << 9).to_u32()
+        t.first[data[0].to_u64()] = 1
+        pos = 1
+    }
+    let safe = data.len() - std.num.min<u64>(data.len(), QUICK_TAIL)
+    let misses: u64 = 0
+    while pos < stop && pos < safe && n < MOST_TOKENS {
+        let word = std.bytes.load_u64_le(data, pos)
+        let next = std.bytes.load_u64_le(data, pos + 1)
+        let h0 = hash5_of(word) & (FAST_SIZE - 1)
+        let h1 = hash5_of(next) & (FAST_SIZE - 1)
+        let far = std.num.min<u64>(pos, WINDOW)
+        let d0 = std.num.min<u64>(((pos - 1 - table[h0].to_u64()) & 0xffff) + 1, far)
+        let d1 = std.num.min<u64>(((pos - table[h1].to_u64()) & 0xffff) + 1, far)
+        table[h0] = pos.to_u16()
+        table[h1] = (pos + 1).to_u16()
+        let x0 = std.bytes.load_u64_le(data, pos - d0) ^ word
+        let x1 = std.bytes.load_u64_le(data, pos + 1 - d1) ^ next
+        let byte = word & 255
+        // One branch for both.
+        if std.num.min<u64>(x0 << 32, x1 << 32) != 0 {
+            let byte1 = next & 255
+            t.list[n] = (byte | (byte1 << 9)).to_u32()
+            t.first[byte] += 1
+            t.second[byte1] += 1
+            n += 1
+            pos += 2
+            misses += 1
+            if misses > PATIENCE {
+                let more = pos + std.num.min<u64>((misses - PATIENCE + 15) & ~15, 64)
+                while pos < more && pos < safe && n < MOST_TOKENS {
+                    let (a, b) = (data[pos].to_u64(), data[pos + 1].to_u64())
+                    t.list[n] = (a | (b << 9)).to_u32()
+                    t.first[a] += 1
+                    t.second[b] += 1
+                    n += 1
+                    pos += 2
+                }
+            }
+            continue
+        }
+        misses = 0
+        // If the match is at the second position, the first is a literal.
+        let late: u64 = if (x0 << 32) != 0 { 1 } else { 0 }
+        let x = if late == 1 { x1 } else { x0 }
+        let distance = if late == 1 { d1 } else { d0 }
+        t.list[n] = (byte | (NONE << 9)).to_u32()
+        t.first[byte] += late.to_u32()
+        n += late
+        pos += late
+        let y = std.bytes.load_u64_le(data, pos + 8) ^ std.bytes.load_u64_le(data, pos + 8 - distance)
+        let length = if x != 0 { x.trailing_zeros() >> 3 } else { 8 + (y.trailing_zeros() >> 3) }
+        if (x | y) == 0 { length = bgzip.copy.match_end(data, pos + 16, distance, pos + MAX_MATCH) - pos }
+        let far1 = distance - 1
+        let extra = 62 - (far1 | 2).leading_zeros()
+        let slot = extra * 2 + (far1 >> extra)
+        let symbol = (MATCHES + length - MIN_MATCH) & 511
+        t.list[n] = (symbol | ((MATCHES + slot) << 9) | ((far1 & ((1u64 << extra) - 1)) << 18)).to_u32()
+        t.first[symbol] += 1
+        t.second[(MATCHES + slot) & 511] += 1
+        n += 1
+        table[hash5_of(std.bytes.load_u64_le(data, pos + 2)) & (FAST_SIZE - 1)] = (pos + 2).to_u16()
+        pos += length
+        if pos < safe { table[hash5_of(std.bytes.load_u64_le(data, pos - 2)) & (FAST_SIZE - 1)] = (pos - 2).to_u16() }
+    }
+    while pos < stop && n < MOST_TOKENS {
+        let byte = data[pos].to_u64()
+        t.list[n] = (byte | (NONE << 9)).to_u32()
+        t.first[byte] += 1
+        n += 1
+        pos += 1
+    }
+    t.count = n
+    pos
+}
+
+/// Turn the counts of tokens' symbols into those of the format's.
+@overflow(wrap)
+priv fn gather(first: [u32; 512], second: [u32; 512], mut codes: Codes) {
+    codes.lit_freq = [0; 288]
+    codes.dist_freq = [0; 32]
+    for i in 0..256u64 { codes.lit_freq[i] = first[i] + second[i] }
+    codes.lit_freq[END_OF_BLOCK] = 1
+    for n in MIN_MATCH..MAX_MATCH + 1 {
+        codes.lit_freq[(257 + LEN_SLOT[n].to_u64()) % 288] += first[(MATCHES + n - MIN_MATCH) & 511]
+    }
+    for i in 0..30u64 { codes.dist_freq[i] = second[MATCHES + i] }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn write_tokens(t: Tokens, codes: Codes, mut b_io: bgzip.bits.Writer, mut out: [u8]) {
+    // The bits to write are in bits 0-23, and how many there are above. For second symbols, where
+    // the rest of a distance goes among them is in bits 16-23.
+    let first = [0u32; 512]
+    let second = [0u32; 512]
+    for i in 0..256u64 {
+        let (code, n) = (codes.lit_codes[i].to_u32(), codes.lit_lens[i].to_u32())
+        first[i] = code | (n << 24)
+        second[i] = code | (n << 16) | (n << 24)
+    }
+    for n in MIN_MATCH..MAX_MATCH + 1 { first[(MATCHES + n - MIN_MATCH) & 511] = length_bits(codes, n) }
+    for i in 0..30u64 {
+        let n = codes.dist_lens[i].to_u32()
+        second[MATCHES + i] = codes.dist_codes[i].to_u32() | (n << 16) | ((n + DIST_EXTRA[i].to_u32()) << 24)
+    }
+
+    let b = b_io
+    let count = std.num.min<u64>(t.count, MOST_TOKENS)
+    for i in 0..count {
+        let token = t.list[i].to_u64()
+        let one = first[token & 511].to_u64()
+        let two = second[(token >> 9) & 511].to_u64()
+        let bits = (two & 0xffff) | ((token >> 18) << ((two >> 16) & 31))
+        // At most 14 + 5 and 15 + 13 bits.
+        b.put((one & 0xff_ffff) | (bits << (one >> 24)), (one >> 24) + (two >> 24))
+        b.flush(mut out)
+    }
+    b.put(codes.lit_codes[END_OF_BLOCK].to_u64(), codes.lit_lens[END_OF_BLOCK].to_u64())
+    b.flush(mut out)
+    b_io = b
+}

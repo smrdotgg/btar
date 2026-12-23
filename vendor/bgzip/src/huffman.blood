@@ -1,0 +1,114 @@
+/// Length-limited canonical Huffman codes, for DEFLATE and for Zstandard literals.
+namespace bgzip.huffman
+
+pub const MAX_SYMBOLS: u64 = 288
+
+/// Give each symbol with a non-zero frequency a code length of at most `max_len` bits, and every
+/// other symbol 0. Returns how many symbols have codes.
+///
+/// The tree is built in place (Moffat and Katajainen): `node` starts as the leaves sorted by
+/// frequency, and each merge overwrites slots both queues have passed. Depths past `max_len` are
+/// cut back while they are counted, by splitting the deepest leaf that still has room.
+///
+/// A lone symbol gets one bit. Callers whose format needs a complete code handle that case.
+@overflow(wrap)
+pub fn build_lengths(freqs: [u32], max_len: u64, mut lens: [u8]) -> u64 {
+    let node = [0u64; 288]
+    let n: u64 = 0
+    let symbols = std.num.min(freqs.len(), lens.len())
+    for s in 0..symbols {
+        lens[s] = 0
+        if freqs[s] != 0 && n < MAX_SYMBOLS {
+            node[n] = (freqs[s].to_u64() << 16) | s
+            n += 1
+        }
+    }
+    if n == 0 { return 0 }
+    if n == 1 {
+        lens[node[0] & 0xffff] = 1
+        return 1
+    }
+    std.slice.sort_unstable(mut node[0..n])
+
+    let order = [0u16; 288]
+    for i in 0..n {
+        order[i] = (node[i] & 0xffff).to_u16()
+        node[i] >>= 16
+    }
+
+    // Merge the two lightest nodes n - 1 times. `leaf` is the next unmerged leaf, `inner` the
+    // next unmerged internal node; a consumed internal node's slot keeps its parent's index.
+    let leaf: u64 = 0
+    let inner: u64 = 0
+    for next in 0..n - 1 {
+        let sum: u64 = 0
+        for _ in 0..2u64 {
+            if leaf < n && (inner >= next || node[leaf] <= node[inner % 288]) {
+                sum += node[leaf]
+                leaf += 1
+            } else {
+                sum += node[inner % 288]
+                node[inner % 288] = next
+                inner += 1
+            }
+        }
+        node[next] = sum
+    }
+
+    // Walk internal nodes from the root down, turning one leaf at depth d into two at d + 1.
+    let count = [0u64; 33]
+    let limit = max_len & 31
+    count[1] = 2
+    node[n - 2] = 0
+    if n >= 3 {
+        for back in 0..n - 2 {
+            let i = n - 3 - back
+            let depth = node[node[i] % 288] + 1
+            node[i] = depth
+            let d = std.num.min(depth, limit)
+            if d >= limit {
+                d = limit - 1
+                while count[d & 31] == 0 { d -= 1 }
+            }
+            count[d & 31] -= 1
+            count[(d & 31) + 1] += 2
+        }
+    }
+
+    // The rarest symbols take the longest codes.
+    let i: u64 = 0
+    let len = limit
+    while len > 0 && i < n {
+        for _ in 0..count[len & 31] {
+            if i < n {
+                lens[order[i].to_u64()] = len.to_u8()
+                i += 1
+            }
+        }
+        len -= 1
+    }
+    n
+}
+
+/// The canonical codewords for `lens`, bit-reversed so they can be written low bit first.
+@overflow(wrap)
+pub fn reversed_codes(lens: [u8], mut codes: [u16]) {
+    let count = [0u32; 17]
+    for l in lens { count[(l & 15).to_u64()] += 1 }
+    count[0] = 0
+    let next = [0u32; 17]
+    let code: u32 = 0
+    for l in 1..16u64 {
+        code = (code + count[l - 1]) << 1
+        next[l] = code
+    }
+    for s in 0..std.num.min(lens.len(), codes.len()) {
+        let l = (lens[s] & 15).to_u64()
+        if l == 0 {
+            codes[s] = 0
+        } else {
+            codes[s] = next[l].to_u16().reverse_bits() >> (16 - l).to_u16()
+            next[l] += 1
+        }
+    }
+}

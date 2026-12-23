@@ -163,7 +163,8 @@ them, run the [Bench workflow](.github/workflows/bench.yml) in a fork, or
   name. If the archive is a file, workers read large members from it themselves.
 - **Compressing**: The archive is cut into parts that are compressed separately and still make one
   stream, as with `pigz` and `zstd -T0`. The codecs are those of
-  [bgzip](https://github.com/smrdotgg/bgzip), also in Blood.
+  [bgzip](https://github.com/smrdotgg/bgzip), also in Blood, with
+  [a few changes](vendor/bgzip/README.md) to make Zstandard faster.
 - **Decompressing** happens on a thread of its own, ahead of whoever reads the archive, and checksums
   on others.
 - **Other machines**: The archive is a pipe for everything above. At its other end, a second process talks
@@ -191,7 +192,6 @@ You need [Blood](https://blood-lang.org) 0.0.19.
 
 ```sh
 git clone https://github.com/smrdotgg/btar && cd btar
-blood pkg fetch
 blood build -o build/btar
 ```
 

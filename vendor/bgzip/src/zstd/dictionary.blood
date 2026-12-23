@@ -1,0 +1,70 @@
+/// Dictionaries: data both sides have beforehand, which helps most with small files.
+///
+/// A trained one, as `zstd --train` makes them, also holds tables for the first block, the offsets
+/// to start with and an identifier. Any other file is all content.
+namespace bgzip.zstd
+
+pub struct Dictionary {
+    /// 0 for one that isn't trained.
+    pub id: u32 = 0
+    /// What matches can refer to, as if it came right before the data.
+    pub content: Vec<u8>
+    priv tables: Option<DictTables> = .None
+}
+
+/// The tables as a decoder needs them, and what an encoder makes its own from.
+priv struct DictTables { huf: HufTable, seq: SeqTables, reps: Reps, of: Norm, ml: Norm, ll: Norm }
+
+priv const DICT_MAGIC: u32 = 0xEC30_A437
+
+/// Take `data` for a dictionary of either kind, or for `plain` content whatever it looks like.
+pub fn Dictionary.read(data: [u8], plain: bool) -> Dictionary fails { Error } {
+    if plain || data.len() < 8 || std.bytes.load_u32_le(data, 0) != DICT_MAGIC { return Dictionary { content: data.to_vec() } }
+    let huf = HufTable.new()
+    let seq = SeqTables.new()
+    let at = 8 + read_tree(data[8..data.len()], mut huf)?
+    let of = read_norm(data[at..data.len()], MAX_OF_LOG, MAX_OF_CODE)?
+    at += of.len
+    let ml = read_norm(data[at..data.len()], MAX_ML_LOG, MAX_ML_CODE)?
+    at += ml.len
+    let ll = read_norm(data[at..data.len()], MAX_LL_LOG, MAX_LL_CODE)?
+    at += ll.len
+    if at + 12 > data.len() { fail .Truncated }
+    build_sequence_table(of, .Offset, mut seq.of)
+    build_sequence_table(ml, .Match, mut seq.ml)
+    build_sequence_table(ll, .Literals, mut seq.ll)
+    seq.of_log = of.log
+    seq.ml_log = ml.log
+    seq.ll_log = ll.log
+    let reps = Reps {
+        a: std.bytes.load_u32_le(data, at).to_u64(), b: std.bytes.load_u32_le(data, at + 4).to_u64(),
+        c: std.bytes.load_u32_le(data, at + 8).to_u64(),
+    }
+    let content = data[at + 12..data.len()].to_vec()
+    for r in [reps.a, reps.b, reps.c] { if r == 0 || r > content.len() { fail .Corrupt } }
+    Dictionary { id: std.bytes.load_u32_le(data, 4), content, tables: .Some(DictTables { huf, seq, reps, of, ml, ll }) }
+}
+
+/// Start a frame from what the dictionary has.
+priv fn decode_from(mut t: Tables, d: Dictionary) {
+    if d.tables is .Some(from) {
+        t.huf = from.huf.clone()
+        t.seq = from.seq.clone()
+        t.reps = Reps { a: from.reps.a, b: from.reps.b, c: from.reps.c }
+    }
+}
+
+/// Let the first block of a frame use the dictionary's codes.
+priv fn encode_from(mut e: Encoder, d: Dictionary) {
+    let .Some(from) = d.tables else { return }
+    e.huf.lens = [0; 256]
+    for entry in from.huf.entries { e.huf.lens[(entry >> 8).to_u64()] = (entry & 255).to_u8() }
+    set_codes(mut e.huf)
+    e.huf.shared = true
+    e.seq.of.build(from.of.clone())
+    e.seq.ml.build(from.ml.clone())
+    e.seq.ll.build(from.ll.clone())
+    e.seq.of.shared = true
+    e.seq.ml.shared = true
+    e.seq.ll.shared = true
+}

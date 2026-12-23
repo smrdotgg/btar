@@ -384,14 +384,14 @@ pub fn Source.skip(mut s: Source, n: u64) -> bool needs { btar.unpack.Unpacking 
             return true
         }
         // The last block shows whether the archive goes that far.
-        if s.far is .Some(_) && left > LEAP && s.unpacker.len() == 0 && s.leap(left - 512)? { left = 512; continue }
+        if s.far is .Some(_) && left > LEAP && s.unpacker.len() == 0 && s.leap(left - 512) { left = 512; continue }
         if !s.fill(1)? { return s.lacks(start, n)? }
     }
 }
 
 /// Move `n` bytes on without having them brought from another machine. The window has to be used up.
 /// False if they are on their way anyway.
-priv fn Source.leap(mut s: Source, n: u64) -> bool needs { btar.unpack.Unpacking } fails { btar.report.Stop } {
+priv fn Source.leap(mut s: Source, n: u64) -> bool needs { btar.unpack.Unpacking } {
     let gone: Option<u64> = if s.far is .Some(p) { p.leap(s.ahead, s.ahead + n) } else { .None }
     let .Some(before) = gone else { return false }
     s.move_on(WINDOW)

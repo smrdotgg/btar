@@ -1,0 +1,122 @@
+namespace bgzip.deflate
+
+priv fn inflate_all(input: [u8], size: u64) -> Vec<u8> fails { bgzip.inflate.Error } {
+    let out: Vec<u8> = []
+    let d = bgzip.inflate.Decoder.new()
+    let at: u64 = 0
+    loop {
+        let status = d.run(input, mut at, true)?
+        out.append_copy(d.fresh().to_vec())
+        if status is .Done { break }
+        assert status is .NeedOutput
+    }
+    assert at == input.len()
+    assert out.len() == size
+    out
+}
+
+test "every level round trips" {
+    for size in [0u64, 1, 2, 3, 15, 16, 17, 300, 5_000, 70_000, 400_000] {
+        let data = bgzip.samples.text(size, size)
+        for level in 0..10u64 {
+            let e = Encoder.new(level)
+            let out = std.Vec.zeroed_u8(bound(size))
+            let n = e.compress(data, 0, size, true, mut out)
+            assert n <= bound(size)
+            assert inflate_all(out[0..n], size)? == data
+        }
+    }
+}
+
+test "joined jobs decode as one stream and reuse the encoder" {
+    let data = bgzip.samples.text(9, 300_000)
+    for level in 0..10u64 {
+        let e = Encoder.new(level)
+        let whole: Vec<u8> = []
+        let at: u64 = 0
+        while at < data.len() {
+            let end = std.num.min<u64>(at + 70_001, data.len())
+            let out = std.Vec.zeroed_u8(bound(end - at))
+            let n = e.compress(data, at, end, end == data.len(), mut out)
+            whole.append_copy(out[0..n].to_vec())
+            at = end
+        }
+        assert inflate_all(whole, data.len())? == data
+    }
+}
+
+test "matches after long strides" {
+    let data = bgzip.samples.sparse(3, 400_000)
+    for level in 1..10u64 {
+        let e = Encoder.new(level)
+        let out = std.Vec.zeroed_u8(bound(data.len()))
+        let n = e.compress(data, 0, data.len(), true, mut out)
+        assert inflate_all(out[0..n], data.len())? == data
+    }
+}
+
+/// Decode with input arriving in small pieces, dropping what was read, and a sliding window.
+priv fn inflate_in_pieces(input: [u8], seed: u64) -> Vec<u8> fails { bgzip.inflate.Error } {
+    let rng = std.rand.seeded(seed)
+    let d = bgzip.inflate.Decoder.new()
+    let out: Vec<u8> = []
+    let held: Vec<u8> = []
+    let taken: u64 = 0
+    loop {
+        let at: u64 = 0
+        let status = d.run(held, mut at, taken == input.len())?
+        out.append_copy(d.fresh().to_vec())
+        held = held.view_of()[at..held.len()].to_vec()
+        match status {
+            .Done => { assert held.len() == 0 && taken == input.len(); return out }
+            .NeedInput => {
+                assert taken < input.len()
+                let end = std.num.min<u64>(taken + 1 + rng.below(3_000), input.len())
+                held.append_copy(input[taken..end].to_vec())
+                taken = end
+            }
+            .NeedOutput | .Between => {}
+        }
+    }
+}
+
+test "input may arrive in pieces of any size" {
+    let data = bgzip.samples.text(12, 150_000)
+    for b in std.rand.stream_bytes(2, 50_000) { data.push(b) }
+    for b in bgzip.samples.sparse(4, 150_000) { data.push(b) }
+    for level in [0u64, 1, 6] {
+        for job in [3_000u64, 40_000, 1_000_000] {
+            let e = Encoder.new(level)
+            let whole: Vec<u8> = []
+            let at: u64 = 0
+            while at < data.len() {
+                let end = std.num.min<u64>(at + job, data.len())
+                let out = std.Vec.zeroed_u8(bound(end - at))
+                let n = e.compress(data, at, end, end == data.len(), mut out)
+                whole.append_copy(out[0..n].to_vec())
+                at = end
+            }
+            for seed in 0..4u64 { assert inflate_in_pieces(whole, seed)? == data }
+        }
+    }
+}
+
+test "random bytes are stored, not expanded" {
+    let data = std.rand.stream_bytes(1, 200_000)
+    for level in 1..10u64 {
+        let e = Encoder.new(level)
+        let out = std.Vec.zeroed_u8(bound(data.len()))
+        let n = e.compress(data, 0, data.len(), true, mut out)
+        assert n < data.len() + 100
+        assert inflate_all(out[0..n], data.len())? == data
+    }
+}
+
+test "distance slots cover every distance" {
+    for d in 1..32_769u64 {
+        let slot = dist_slot(d)
+        assert slot < 30
+        let base = DIST_BASE[slot].to_u64()
+        assert d >= base && d - base < (1u64 << DIST_EXTRA[slot].to_u64())
+    }
+}

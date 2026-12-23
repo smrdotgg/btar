@@ -1,0 +1,210 @@
+namespace bgzip.zstd
+
+/// Compress in jobs of `job` bytes, as one frame.
+priv fn pack(data: [u8], level: u64, job: u64) -> Vec<u8> {
+    let p = Params.for_level(level).fit(data.len())
+    let e = Encoder.new(p)
+    let out = std.Vec.zeroed_u8(32)
+    let size: Option<u64> = .Some(data.len())
+    out.truncate(write_frame_header(mut out, p.window_log, size, true))
+    let at: u64 = 0
+    loop {
+        let end = std.num.min<u64>(at + job, data.len())
+        let room = std.Vec.zeroed_u8(bound(end - at))
+        let n = e.compress(data, at, end, end == data.len(), mut room, .None, [])
+        out.append_copy(room[0..n].to_vec())
+        at = end
+        if at == data.len() { break }
+    }
+    let h = std.hash.Xxh64.new(0)
+    h.update(data)
+    let sum = h.finish()
+    for i in 0..4u64 { out.push(((sum >> (8 * i)) & 255).to_u8()) }
+    out
+}
+
+priv fn unpack(input: [u8], most: u64) -> Vec<u8> fails { Error } {
+    let .Frame(h) = parse_frame(input)? else { fail .Truncated }
+    let d = Decoder.new()
+    d.start(h, true)
+    let out = std.Vec.zeroed_u8(most + OUT_ROOM)
+    let at = h.len
+    let pos: u64 = 0
+    if d.run(input, mut at, mut out, mut pos, 0, std.u64.MAX)? is .NeedInput { fail .Truncated }
+    out.truncate(pos)
+    out
+}
+
+test "every level round trips" {
+    for size in [0u64, 1, 2, 7, 8, 9, 31, 300, 5_000, 70_000, 131_072, 400_000] {
+        let data = bgzip.samples.text(size, size)
+        for level in 1..MAX_LEVEL + 1 {
+            assert unpack(pack(data, level, 1 << 20), size)? == data
+        }
+    }
+}
+
+test "joined jobs decode as one frame" {
+    let data = bgzip.samples.text(9, 500_000)
+    for level in 1..MAX_LEVEL + 1 {
+        assert unpack(pack(data, level, 140_001), data.len())? == data
+    }
+}
+
+test "matches after long strides" {
+    let data = bgzip.samples.sparse(3, 700_000)
+    for level in 1..MAX_LEVEL + 1 {
+        assert unpack(pack(data, level, 1 << 20), data.len())? == data
+    }
+}
+
+/// Decode through a ring just large enough for the window, a little input at a time.
+priv fn unpack_ring(input: [u8]) -> Vec<u8> fails { Error } {
+    let .Frame(h) = parse_frame(input)? else { fail .Truncated }
+    let d = Decoder.new()
+    d.start(h, true)
+    let ring = std.Vec.zeroed_u8(ring_size(h.window))
+    let out: Vec<u8> = []
+    let at = h.len
+    let end = at
+    let pos: u64 = 0
+    let wrapped: u64 = 0
+    loop {
+        let from = pos
+        let status = d.run(input[0..end], mut at, mut ring, mut pos, wrapped, pos + 300_000)?
+        out.append_copy(ring.view_of()[from..pos].to_vec())
+        match status {
+            .Done => { return out }
+            .NeedInput => {
+                if end == input.len() { fail .Truncated }
+                end = std.num.min<u64>(end + 10_007, input.len())
+            }
+            .NeedOutput => { if ring.len() - pos < OUT_ROOM { wrapped = pos; pos = 0 } }
+        }
+    }
+}
+
+test "a ring the size of the window is enough" {
+    let data = bgzip.samples.text(4, 900_000)
+    let noisy = bgzip.samples.sparse(8, 900_000)
+    for d in noisy.view_of()[0..300_000] { data.push(d) }
+    for d in noisy { data.push(d) }
+    for level in [1u64, 3, 6, 9] {
+        let p = Params.for_level(level)
+        p.window_log = 17
+        let e = Encoder.new(p)
+        let out = std.Vec.zeroed_u8(bound(data.len()) + 32)
+        let n = write_frame_header(mut out, 17, .None, false)
+        n += e.compress(data, 0, data.len(), true, mut out[n..out.len()], .None, [])
+        assert unpack_ring(out[0..n])? == data
+    }
+}
+
+test "runs and random bytes" {
+    let noise = std.rand.stream_bytes(1, 300_000)
+    let runs = std.Vec.filled<u8>(300_000, 7)
+    for i in 0..100u64 { runs[i * 2_999] = 1 }
+    for level in 1..MAX_LEVEL + 1 {
+        let packed = pack(noise, level, 1 << 20)
+        assert packed.len() < noise.len() + 40
+        assert unpack(packed, noise.len())? == noise
+        let small = pack(runs, level, 1 << 20)
+        assert small.len() < 3_000
+        assert unpack(small, runs.len())? == runs
+    }
+}
+
+test "frame headers keep the content size" {
+    for n in [0u64, 1, 255, 256, 65_791, 65_792, 1 << 20, (1 << 20) + 1, (1 << 32) - 1, 1 << 32, 1 << 40] {
+        let out = [0u8; 16]
+        let len = write_frame_header(mut out, 20, .Some(n), false)
+        let .Frame(h) = parse_frame(out[0..len])? else { fail bgzip.zstd.Error.Truncated }
+        assert h.len == len
+        assert h.content_size == .Some(n)
+        assert h.window == (if n <= 1 << 20 { n } else { 1 << 20 })
+        assert !h.checksum
+    }
+}
+
+test "damaged frames fail or decode to something, and never trap" {
+    let data = bgzip.samples.text(5, 60_000)
+    let rng = std.rand.seeded(6)
+    for level in [1u64, 3, 7] {
+        let good = pack(data, level, 1 << 20)
+        for _ in 0..1_500 {
+            let bad = good.clone()
+            for _ in 0..1 + rng.below(3) { bad[rng.below(bad.len())] = rng.next().to_u8() }
+            if bad == good { continue }
+            let same = try { unpack(bad, 1 << 20)? == data } catch { _ => false }
+            // Damage outside what the checksum covers can be harmless, but rarely is.
+            if same { assert bad.len() == good.len() }
+        }
+        for _ in 0..200 {
+            let cut = rng.below(good.len())
+            let whole = try { let _ = unpack(good[0..cut], 1 << 20)?; true } catch { _ => false }
+            assert !whole
+        }
+    }
+}
+
+/// Decode with `Scout`, `Splitter` and `Joiner`, giving blocks to two splitters in turn.
+priv fn unpack_split(input: [u8], most: u64) -> Vec<u8> fails { Error } {
+    let .Frame(h) = parse_frame(input)? else { fail .Truncated }
+    let scout = Scout.new(h.window)
+    let splitters = [Splitter.new(), Splitter.new()]
+    let joiner = Joiner.new()
+    let ring = std.Vec.zeroed_u8(ring_size(h.window))
+    let out: Vec<u8> = []
+    let b = SplitBlock.new()
+    let at = h.len
+    let pos: u64 = 0
+    let wrapped: u64 = 0
+    while !scout.ended {
+        if !scout.read(input, mut at, mut b) { fail .Truncated }
+        splitters[(b.index / 2) % 2].start(mut b)
+        if ring.len() - pos < OUT_ROOM { wrapped = pos; pos = 0 }
+        let from = pos
+        pos = joiner.finish(b, mut ring, pos, wrapped)?
+        out.append_copy(ring.view_of()[from..pos].to_vec())
+        if out.len() > most { fail .Corrupt }
+    }
+    if h.checksum {
+        let hash = std.hash.Xxh64.new(0)
+        hash.update(out)
+        if input.len() - at < 4 { fail .Truncated }
+        if (hash.finish() & 0xffff_ffff) != std.bytes.load_u32_le(input, at).to_u64() { fail .BadChecksum }
+    }
+    if h.content_size is .Some(n) && n != out.len() { fail .Corrupt }
+    out
+}
+
+test "blocks decoded in halves give the same" {
+    let text = bgzip.samples.text(4, 900_000)
+    let mixed = bgzip.samples.sparse(8, 300_000)
+    mixed.append_copy(text.clone())
+    mixed.append_copy(std.Vec.filled<u8>(300_000, 7))
+    mixed.append_copy(std.rand.stream_bytes(1, 200_000))
+    for level in 1..MAX_LEVEL + 1 {
+        assert unpack_split(pack(mixed, level, 1 << 20), mixed.len())? == mixed
+        assert unpack_split(pack(text, level, 140_001), text.len())? == text
+    }
+    for size in [0u64, 1, 9, 300, 5_000, 131_072] {
+        let data = bgzip.samples.text(size, size)
+        assert unpack_split(pack(data, 3, 1 << 20), size)? == data
+    }
+}
+
+test "damage is noticed in halves as it is in one go" {
+    let data = bgzip.samples.text(5, 200_000)
+    let rng = std.rand.seeded(7)
+    for level in [1u64, 3, 7] {
+        let good = pack(data, level, 1 << 20)
+        for _ in 0..800 {
+            let bad = good.clone()
+            for _ in 0..1 + rng.below(3) { bad[rng.below(bad.len())] = rng.next().to_u8() }
+            let whole = try { unpack(bad, 1 << 20)? } catch { _ => [] }
+            let halves = try { unpack_split(bad, 1 << 20)? } catch { _ => [] }
+            assert whole == halves
+        }
+    }
+}

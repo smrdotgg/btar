@@ -1,7 +1,7 @@
 /// Listing what's in archives.
 namespace btar.list
 
-pub fn list(o: btar.options.Options, move source: btar.source.Source, started: i64) needs { btar.members.Reading, btar.child.Spawn, std.sys.Env, btar.transform.Regex, std.sys.Clock } fails { btar.report.Stop } {
+pub fn list(o: btar.options.Options, move source: btar.source.Source, started: i64) needs { btar.members.Reading, btar.child.Spawn, btar.transform.Regex, std.sys.Clock } fails { btar.report.Stop } {
     let r = btar.members.Reader.new(source, o)
     let picker = btar.select.Picker.new(o)
     r.check_label(o)?
@@ -68,7 +68,7 @@ priv fn show(text: [u8], mut out: std.bytes.Bytes) {
 }
 
 /// Show the archive's label, or tell whether it's one of those given.
-pub fn test_label(o: btar.options.Options, move source: btar.source.Source) needs { btar.members.Reading, btar.child.Spawn, std.sys.Env } fails { btar.report.Stop } {
+pub fn test_label(o: btar.options.Options, move source: btar.source.Source) needs { btar.members.Reading, btar.child.Spawn } fails { btar.report.Stop } {
     let r = btar.members.Reader.new(source, o)
     r.check_label(o)?
     if !r.source.need(512)? { if !r.source.packed() { btar.report.failure(b"This does not look like a tar archive") }; r.source.finish(false)?; return }

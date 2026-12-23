@@ -1,0 +1,259 @@
+/// The sequences section: triples of literal length, offset and match length, run as they're read.
+namespace bgzip.zstd
+
+/// The decoding tables of the three codes, kept between blocks because one may reuse the last's.
+pub struct SeqTables {
+    priv ll: [u64; 512]
+    priv of: [u64; 512]
+    priv ml: [u64; 512]
+    /// Table sizes as powers of two. `UNSET` means there is no table to reuse.
+    priv ll_log: u64
+    priv of_log: u64
+    priv ml_log: u64
+}
+
+priv const UNSET: u64 = 99
+
+pub fn SeqTables.new() -> SeqTables {
+    SeqTables { ll: [0; 512], of: [0; 512], ml: [0; 512], ll_log: UNSET, of_log: UNSET, ml_log: UNSET }
+}
+
+/// Set up one code's table as `mode` says. Returns the bytes its description takes.
+priv fn read_table(
+    mode: u8, src: [u8], kind: CodeKind, mut table: [u64; 512], mut log: u64,
+) -> u64 fails { Error } {
+    let (max_log, max_symbol) = match kind {
+        .Literals => (MAX_LL_LOG, MAX_LL_CODE),
+        .Offset => (MAX_OF_LOG, MAX_OF_CODE),
+        .Match => (MAX_ML_LOG, MAX_ML_CODE),
+    }
+    match mode {
+        0 => {
+            let n = match kind {
+                .Literals => Norm.of(LL_DEFAULT, LL_DEFAULT_LOG),
+                .Offset => Norm.of(OF_DEFAULT, OF_DEFAULT_LOG),
+                .Match => Norm.of(ML_DEFAULT, ML_DEFAULT_LOG),
+            }
+            build_sequence_table(n, kind, mut table)
+            log = n.log
+            0
+        }
+        1 => {
+            if src.len() == 0 { fail .Truncated }
+            let sym = src[0].to_u64()
+            if sym > max_symbol { fail .Corrupt }
+            build_single_table(sym, kind, mut table)
+            log = 0
+            1
+        }
+        2 => {
+            let n = read_norm(src, max_log, max_symbol)?
+            build_sequence_table(n, kind, mut table)
+            log = n.log
+            n.len
+        }
+        _ => {
+            if log == UNSET { fail .Corrupt }
+            0
+        }
+    }
+}
+
+/// The three most recent offsets.
+pub struct Reps { pub a: u64, pub b: u64, pub c: u64 }
+
+pub fn Reps.new() -> Reps { Reps { a: 1, b: 4, c: 8 } }
+
+/// The `n` bits after the first `used` of `word`, counted from the top.
+@inline(always)
+@overflow(wrap)
+priv fn top_bits(word: u64, used: u64, n: u64) -> u64 { ((word << (used & 63)) >> 1) >> ((63 - n) & 63) }
+
+/// The number of sequences, at the start of their section `src[at..end]`. Moves `at` past it.
+@overflow(wrap)
+priv fn read_count(src: [u8], mut at: u64, end: u64) -> u64 fails { Error } {
+    if at >= end { fail .Truncated }
+    let n = src[at].to_u64()
+    at += 1
+    if n < 128 { return n }
+    if at + 2 > end { fail .Truncated }
+    if n < 255 {
+        at += 1
+        return ((n - 128) << 8) + src[at - 1].to_u64()
+    }
+    at += 2
+    src[at - 2].to_u64() + (src[at - 1].to_u64() << 8) + 0x7F00
+}
+
+/// Decode the sequences in `src[start..end]` and run them: copy literals from `lits[0..count]` and
+/// matches from the output before `pos`. Output that didn't fit before `out[0]` ends at `wrapped`.
+/// Returns the new end of the output, at most `limit`. `start` is at least 8, and `lits` and
+/// `out` have `copy.SLACK` spare bytes after `count` and `limit`.
+@overflow(wrap)
+priv fn run_sequences(
+    src: [u8], start: u64, end: u64, mut tables: SeqTables, mut reps: Reps, lits: [u8], count: u64,
+    mut out: [u8], pos_in: u64, wrapped: u64, limit: u64,
+) -> u64 fails { Error } {
+    let at = start
+    let nseq = read_count(src, mut at, end)?
+    let pos = pos_in
+    let used_lits: u64 = 0
+    if nseq == 0 {
+        if at != end { fail .Corrupt }
+    } else {
+        if at >= end { fail .Truncated }
+        let modes = src[at]
+        at += 1
+        if (modes & 3) != 0 { fail .Corrupt }
+        at += read_table(modes >> 6, src[at..end], .Literals, mut tables.ll, mut tables.ll_log)?
+        at += read_table((modes >> 4) & 3, src[at..end], .Offset, mut tables.of, mut tables.of_log)?
+        at += read_table((modes >> 2) & 3, src[at..end], .Match, mut tables.ml, mut tables.ml_log)?
+        if at >= end { fail .Truncated }
+        let (to, taken) = execute(src, at, end, nseq, tables, mut reps, lits, count, mut out, pos, wrapped, limit)?
+        pos = to
+        used_lits = taken
+    }
+    let rest = count - used_lits
+    if rest > limit - pos { fail .Corrupt }
+    let _ = std.slice.copy_bytes(mut out[pos..pos + rest], lits[used_lits..count])
+    pos + rest
+}
+
+/// Copy `length` literals, a vector at a time.
+@inline(always)
+@overflow(wrap)
+priv fn copy_literals(lits: [u8], from: u64, length: u64, mut out: [u8], pos: u64) {
+    std.simd.u8x16.store(std.simd.u8x16.load(lits, from), mut out, pos)
+    if length > 16 {
+        let i: u64 = 16
+        loop {
+            std.simd.u8x16.store(std.simd.u8x16.load(lits, from + i), mut out, pos + i)
+            i += 16
+            if i >= length { break }
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn execute(
+    src: [u8], start: u64, end: u64, nseq: u64, tables: SeqTables, mut reps: Reps, lits: [u8], count: u64,
+    mut out: [u8], pos_in: u64, wrapped: u64, limit: u64,
+) -> (u64, u64) fails { Error } {
+    if start < 8 || end <= start || end > src.len() { fail .Corrupt }
+    if tables.ll_log > 9 || tables.of_log > 9 || tables.ml_log > 9 { fail .Corrupt }
+    let marker = src[end - 1]
+    if marker == 0 { fail .Corrupt }
+    // Unread bits are the low `64 - used` of `word`, which was loaded from `at`, and all below.
+    let at = end - 8
+    let word = std.bytes.load_u64_le(src, at)
+    let used = marker.leading_zeros().to_u64() + 1
+    let ll_state = top_bits(word, used, tables.ll_log)
+    used += tables.ll_log
+    let of_state = top_bits(word, used, tables.of_log)
+    used += tables.of_log
+    let ml_state = top_bits(word, used, tables.ml_log)
+    used += tables.ml_log
+
+    let rep0 = reps.a
+    let rep1 = reps.b
+    let rep2 = reps.c
+    let pos = pos_in
+    let lit: u64 = 0
+    let left = nseq
+    loop {
+        if at < (used >> 3) { fail .Corrupt }
+        at -= used >> 3
+        used &= 7
+        word = std.bytes.load_u64_le(src, at)
+
+        let ll_e = tables.ll[ll_state & 511]
+        let of_e = tables.of[of_state & 511]
+        let ml_e = tables.ml[ml_state & 511]
+        let of_bits = of_e & 63
+        let ml_bits = ml_e & 63
+        let ll_bits = ll_e & 63
+        let value = (of_e >> 32) + top_bits(word, used, of_bits)
+        used += of_bits
+        let ml = (ml_e >> 32) + top_bits(word, used, ml_bits)
+        used += ml_bits
+        // Up to 26 bits of new state follow the literal length.
+        if used + ll_bits > 38 {
+            if at < (used >> 3) { fail .Corrupt }
+            at -= used >> 3
+            used &= 7
+            word = std.bytes.load_u64_le(src, at)
+        }
+        let ll = (ll_e >> 32) + top_bits(word, used, ll_bits)
+        used += ll_bits
+
+        let offset: u64 = 0
+        if of_bits > 1 {
+            offset = value - 3
+            rep2 = rep1
+            rep1 = rep0
+            rep0 = offset
+        } else {
+            let which = value - 1 + (if ll == 0 { 1u64 } else { 0 })
+            if which == 0 {
+                offset = rep0
+            } else {
+                offset = if which == 1 { rep1 } else if which == 2 { rep2 } else { rep0 - 1 }
+                if offset == 0 { fail .Corrupt }
+                if which > 1 { rep2 = rep1 }
+                rep1 = rep0
+                rep0 = offset
+            }
+        }
+
+        left -= 1
+        if left > 0 {
+            let ll_n = (ll_e >> 8) & 15
+            ll_state = ((ll_e >> 16) & 0xffff) + top_bits(word, used, ll_n)
+            used += ll_n
+            let ml_n = (ml_e >> 8) & 15
+            ml_state = ((ml_e >> 16) & 0xffff) + top_bits(word, used, ml_n)
+            used += ml_n
+            let of_n = (of_e >> 8) & 15
+            of_state = ((of_e >> 16) & 0xffff) + top_bits(word, used, of_n)
+            used += of_n
+        }
+
+        // Lengths are below 2^18, so none of these sums can wrap.
+        if ll > count - lit || ll + ml > limit - pos { fail .Corrupt }
+        copy_literals(lits, lit, ll, mut out, pos)
+        lit += ll
+        pos += ll
+        if offset > pos {
+            wrapped_match(mut out, pos, offset, ml, wrapped)?
+        } else {
+            bgzip.copy.matched(mut out, pos, offset, ml)
+        }
+        pos += ml
+        if left == 0 { break }
+    }
+    // The stream must be used up exactly.
+    if at * 8 + 64 - used != start * 8 { fail .Corrupt }
+    reps.a = rep0
+    reps.b = rep1
+    reps.c = rep2
+    (pos, lit)
+}
+
+/// A match that starts before `out[0]`: in the older output that ends at `wrapped`.
+@inline(never)
+@overflow(wrap)
+priv fn wrapped_match(mut out: [u8], pos: u64, offset: u64, length: u64, wrapped: u64) fails { Error } {
+    let back = offset - pos
+    if back > wrapped { fail .Corrupt }
+    let from = wrapped - back
+    // Newer output, spare bytes included, must not have reached what the match needs.
+    if from < pos + length + bgzip.copy.SLACK { fail .Corrupt }
+    let n = std.num.min<u64>(length, back)
+    let i: u64 = 0
+    while i < n {
+        std.simd.u8x16.store(std.simd.u8x16.load(out, from + i), mut out, pos + i)
+        i += 16
+    }
+    if n < length { bgzip.copy.matched(mut out, pos + n, offset, length - n) }
+}

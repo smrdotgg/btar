@@ -1,0 +1,14 @@
+namespace bgzip.copy
+
+test "matches equal a byte-by-byte copy at every distance and length" {
+    for distance in 1..70u64 {
+        for length in [1u64, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 64, 100, 258] {
+            let fast = std.Vec.zeroed_u8(100 + length + SLACK)
+            for i in 0..100u64 { fast[i] = (i * 37 + 11).to_u8() }
+            let slow = fast.clone()
+            matched(mut fast, 100, distance, length)
+            for i in 0..length { slow[100 + i] = slow[100 + i - distance] }
+            assert fast.view_of()[0..100 + length] == slow.view_of()[0..100 + length]
+        }
+    }
+}

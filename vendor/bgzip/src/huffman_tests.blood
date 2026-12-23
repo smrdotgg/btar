@@ -1,0 +1,62 @@
+namespace bgzip.huffman
+
+priv fn kraft(lens: [u8]) -> u64 {
+    let sum: u64 = 0
+    for l in lens { if l != 0 { sum += 1u64 << (15 - l.to_u64()) } }
+    sum
+}
+
+test "a lone symbol gets one bit" {
+    let lens = [9u8; 4]
+    assert build_lengths([0u32, 0, 7, 0], 15, mut lens) == 1
+    assert lens == [0u8, 0, 1, 0]
+}
+
+test "no symbols, no codes" {
+    let lens = [9u8; 3]
+    assert build_lengths([0u32; 3], 15, mut lens) == 0
+    assert lens == [0u8; 3]
+}
+
+test "lengths follow frequencies" {
+    let lens = [0u8; 4]
+    assert build_lengths([8u32, 4, 2, 1], 15, mut lens) == 4
+    assert lens == [1u8, 2, 3, 3]
+}
+
+test "Fibonacci weights are cut back to the limit and stay complete" {
+    let freqs = [0u32; 30]
+    let a: u32 = 1
+    let b: u32 = 1
+    for i in 0..30u64 { freqs[i] = a; let c = a + b; a = b; b = c }
+    for limit in 5..16u64 {
+        let lens = [0u8; 30]
+        assert build_lengths(freqs, limit, mut lens) == 30
+        assert kraft(lens) == 32_768
+        for l in lens { assert l.to_u64() <= limit && l > 0 }
+    }
+}
+
+test "random codes are complete and prefix free" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let n = 2 + rng.next() % 285
+    let freqs = [0u32; 288]
+    for i in 0..n { freqs[i] = (rng.next() % (1u64 << (rng.next() % 20))).to_u32() }
+    freqs[0] = 1
+    freqs[1] = 1
+    let lens = [0u8; 288]
+    let _ = build_lengths(freqs, 15, mut lens)
+    assert kraft(lens) == 32_768
+    let codes = [0u16; 288]
+    reversed_codes(lens, mut codes)
+    let seen = std.Vec.filled<bool>(32_768, false)
+    for s in 0..288u64 {
+        if lens[s] == 0 { continue }
+        let at = codes[s].to_u64()
+        while at < 32_768 {
+            assert !seen[at]
+            seen[at] = true
+            at += 1u64 << lens[s].to_u64()
+        }
+    }
+}

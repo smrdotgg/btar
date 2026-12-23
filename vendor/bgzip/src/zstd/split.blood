@@ -1,0 +1,414 @@
+/// Decoding a block in two halves, so that several threads can work on one frame.
+///
+/// The first half turns the block's codes into literals and a list of copies. It needs the coding
+/// tables of earlier blocks but not their output, so any thread can do it. The second half makes
+/// the copies, which has to happen in order. `Scout` runs ahead of both and only looks at headers,
+/// to find out where each table was described.
+namespace bgzip.zstd
+
+/// The largest window of a frame that can be split: the list keeps distances in few bits.
+pub const MOST_SPLIT: u64 = 1 << 27
+
+/// A copy is one word: how many literals come first (18 bits), the length of the match (18 bits)
+/// and its distance (28 bits), from the low end up.
+priv const LENGTH_BITS: u64 = 18
+priv const LENGTH_MASK: u64 = (1 << LENGTH_BITS) - 1
+
+/// A match may use a distance from before the block, which the first half doesn't know. The three
+/// there are go by numbers above any distance, far enough apart to count down from: a match can
+/// also ask for one less than an earlier distance.
+priv const UNKNOWN: u64 = 3 << 26
+priv const UNKNOWN_STEP: u64 = 1 << 18
+
+/// More copies than a block has room for: matches are at least 3 long.
+priv const MAX_COPIES: u64 = MAX_BLOCK / 3 + 1
+
+/// A table description is shorter than this.
+priv const DESCRIPTION: u64 = 136
+
+/// How to build a table. Blocks that use the same one have the same `id`.
+@derive(Copy)
+priv struct Described {
+    /// 0 if there is none.
+    id: u64
+    /// For sequence codes, how the table is given.
+    mode: u8
+    len: u64
+    bytes: [u8; 136]
+}
+
+priv const NOT_DESCRIBED: Described = Described { id: 0, mode: 0, len: 0, bytes: [0; 136] }
+
+/// Ids up to here are for the tables that every decoder knows.
+priv const KNOWN_TABLES: u64 = 3
+
+/// One block on its way through both halves. Blocks are reused, buffers and all.
+pub struct SplitBlock {
+    /// Its place in the frame.
+    pub index: u64
+    priv kind: u64
+    /// `HEADROOM` bytes, and the block without its header.
+    priv data: Vec<u8>
+    priv len: u64
+    /// For a block that isn't compressed, the size of its output.
+    priv size: u64
+    priv most: u64
+    /// The tables it needs: for literals, and for the three codes of sequences.
+    priv tables: [Described; 4]
+    priv error: Option<Error>
+
+    priv literals: Vec<u8>
+    priv literal_count: u64
+    priv copies: Vec<u64>
+    priv copy_count: u64
+    /// All of its output, and the last three distances it leaves.
+    priv made: u64
+    priv reps: Reps
+}
+
+pub fn SplitBlock.new() -> SplitBlock {
+    SplitBlock {
+        index: 0, kind: 0, data: std.Vec.zeroed_u8(HEADROOM + MAX_BLOCK), len: 0, size: 0, most: 0, tables: [NOT_DESCRIBED; 4], error: .None,
+        literals: std.Vec.zeroed_u8(MAX_BLOCK + bgzip.copy.SLACK), literal_count: 0,
+        copies: std.Vec.filled<u64>(MAX_COPIES, 0), copy_count: 0, made: 0, reps: Reps.new(),
+    }
+}
+
+/// What it takes to read a frame's blocks one after another and hand them out.
+pub struct Scout {
+    priv most: u64
+    priv tables: [Described; 4]
+    priv next_table: u64
+    priv next_block: u64
+    /// Whether the last block has been read.
+    pub ended: bool
+}
+
+/// For a frame with this window.
+pub fn Scout.new(window: u64) -> Scout {
+    Scout {
+        most: std.num.min<u64>(window, MAX_BLOCK), tables: [NOT_DESCRIBED; 4], next_table: KNOWN_TABLES + 1, next_block: 0, ended: false,
+    }
+}
+
+/// Read the next block from `input[at..]` into `b`, and move `at` past it. Returns false, and does
+/// nothing, if the block isn't all there. If something is wrong with it, `b` says so at its turn,
+/// and the frame ends there.
+pub fn Scout.read(mut s: Scout, input: [u8], mut at: u64, mut b: SplitBlock) -> bool {
+    if input.len() - at < 3 { return false }
+    let head = input[at].to_u64() | (input[at + 1].to_u64() << 8) | (input[at + 2].to_u64() << 16)
+    b.index = s.next_block
+    b.kind = (head >> 1) & 3
+    b.size = head >> 3
+    b.most = s.most
+    b.error = .None
+    if b.kind == 3 || b.size > s.most {
+        b.error = .Some(.Corrupt)
+        s.ended = true
+        return true
+    }
+    b.len = if b.kind == 1 { 1 } else { b.size }
+    if input.len() - at - 3 < b.len { return false }
+    let _ = std.slice.copy_bytes(mut b.data[HEADROOM..HEADROOM + b.len], input[at + 3..at + 3 + b.len])
+    at += 3 + b.len
+    s.next_block += 1
+    s.ended = (head & 1) == 1
+    if b.kind == 2 {
+        try { s.find_tables(mut b)? } catch {
+            e => {
+                b.error = .Some(e)
+                s.ended = true
+            }
+        }
+    }
+    true
+}
+
+/// Note the tables that `b` describes, and tell it about those it takes over from earlier blocks.
+priv fn Scout.find_tables(mut s: Scout, mut b: SplitBlock) fails { Error } {
+    let src = b.data.view_of()[HEADROOM..HEADROOM + b.len]
+    let h = literals_head(src, b.most)?
+    match h.kind {
+        .Tree => {
+            b.tables[0].id = s.note(0, 2, src[h.head..h.end])
+        }
+        .SameTree => { b.tables[0] = s.tables[0] }
+        _ => {}
+    }
+    let at = h.end
+    if read_count(src, mut at, src.len())? == 0 { return }
+    if at >= src.len() { fail .Truncated }
+    let modes = src[at]
+    at += 1
+    for k in 1..4u64 {
+        let rest = src[at..src.len()]
+        let mode = (modes >> (8 - 2 * k).to_u8()) & 3
+        match mode {
+            0 => {
+                s.tables[k] = NOT_DESCRIBED
+                s.tables[k].id = k
+                b.tables[k].id = k
+            }
+            1 => {
+                b.tables[k].id = s.note(k, mode, rest)
+                at += 1
+            }
+            2 => {
+                b.tables[k].id = s.note(k, mode, rest)
+                // Nothing needs to be found after the last one.
+                if k == 1 { at += read_norm(rest, MAX_LL_LOG, MAX_LL_CODE)?.len }
+                if k == 2 { at += read_norm(rest, MAX_OF_LOG, MAX_OF_CODE)?.len }
+            }
+            _ => { b.tables[k] = s.tables[k] }
+        }
+        if at > src.len() { fail .Truncated }
+    }
+}
+
+/// Keep the description at the start of `src` for blocks that use the table again. Returns its id.
+priv fn Scout.note(mut s: Scout, k: u64, mode: u8, src: [u8]) -> u64 {
+    let len = std.num.min<u64>(src.len(), DESCRIPTION)
+    s.tables[k].id = s.next_table
+    s.tables[k].mode = mode
+    s.tables[k].len = len
+    let _ = std.slice.copy_bytes(mut s.tables[k].bytes[0..len], src[0..len])
+    s.next_table += 1
+    s.next_table - 1
+}
+
+/// What a thread needs to do first halves: the tables it built last, and which ones those are.
+pub struct Splitter {
+    priv huf: HufTable
+    priv seq: SeqTables
+    priv ids: [u64; 4]
+}
+
+pub fn Splitter.new() -> Splitter { Splitter { huf: HufTable.new(), seq: SeqTables.new(), ids: [0; 4] } }
+
+/// Do the first half of `b`. What goes wrong is for `SplitBlock.finish` to report.
+pub fn Splitter.start(mut t: Splitter, mut b: SplitBlock) {
+    if b.kind != 2 || b.error is .Some(_) { return }
+    try { t.split(mut b)? } catch { e => { b.error = .Some(e) } }
+}
+
+/// Build the table `k` that `b` takes over from an earlier block, unless it's the last one built.
+priv fn Splitter.take_over(mut t: Splitter, b: SplitBlock, k: u64) fails { Error } {
+    let from = b.tables[k]
+    if from.id == 0 { fail .Corrupt }
+    if t.ids[k] == from.id { return }
+    // In case it fails halfway.
+    t.ids[k] = 0
+    let src = from.bytes[0..from.len]
+    match k {
+        0 => { let _ = read_tree(src, mut t.huf)? }
+        1 => { let _ = read_table(from.mode, src, .Literals, mut t.seq.ll, mut t.seq.ll_log)? }
+        2 => { let _ = read_table(from.mode, src, .Offset, mut t.seq.of, mut t.seq.of_log)? }
+        _ => { let _ = read_table(from.mode, src, .Match, mut t.seq.ml, mut t.seq.ml_log)? }
+    }
+    t.ids[k] = from.id
+}
+
+priv fn Splitter.split(mut t: Splitter, mut b: SplitBlock) fails { Error } {
+    let end = HEADROOM + b.len
+    let src = b.data.view_of()[0..end]
+    let h = literals_head(src[HEADROOM..end], b.most)?
+    if h.kind is .SameTree { t.take_over(b, 0)? }
+    if h.kind is .Tree { t.ids[0] = 0 }
+    let (len, count) = read_literals(src[HEADROOM..end], b.most, mut t.huf, mut b.literals)?
+    if h.kind is .Tree { t.ids[0] = b.tables[0].id }
+    b.literal_count = count
+    b.copy_count = 0
+    b.reps = Reps { a: UNKNOWN + UNKNOWN_STEP, b: UNKNOWN + 2 * UNKNOWN_STEP, c: UNKNOWN + 3 * UNKNOWN_STEP }
+    b.made = count
+    let at = HEADROOM + len
+    let copies = read_count(src, mut at, end)?
+    if copies == 0 {
+        if at != end { fail .Corrupt }
+        return
+    }
+    if copies >= MAX_COPIES { fail .Corrupt }
+    if at >= end { fail .Truncated }
+    let modes = src[at]
+    at += 1
+    if (modes & 3) != 0 { fail .Corrupt }
+    for k in 1..4u64 {
+        let mode = (modes >> (8 - 2 * k).to_u8()) & 3
+        if mode == 3 { t.take_over(b, k)?; continue }
+        if mode == 0 && t.ids[k] == k { continue }
+        t.ids[k] = 0
+        at += match k {
+            1 => read_table(mode, src[at..end], .Literals, mut t.seq.ll, mut t.seq.ll_log)?,
+            2 => read_table(mode, src[at..end], .Offset, mut t.seq.of, mut t.seq.of_log)?,
+            _ => read_table(mode, src[at..end], .Match, mut t.seq.ml, mut t.seq.ml_log)?,
+        }
+        t.ids[k] = b.tables[k].id
+    }
+    if at >= end { fail .Truncated }
+    b.copy_count = copies
+    let list = b.copies.view_of_mut()
+    b.made += list_copies(src, at, end, t.seq, mut b.reps, count, b.most - count, mut list[0..copies])?
+}
+
+/// Decode as many sequences as `copies` has room for from `src[start..end]`, which has at least 8
+/// bytes before `start`. They may use `count` literals and make matches of `most` bytes in all.
+/// Returns how many bytes the matches make.
+@inline(never)
+@overflow(wrap)
+priv fn list_copies(
+    src: [u8], start: u64, end: u64, tables: SeqTables, mut reps: Reps, count: u64, most: u64, mut copies: [u64],
+) -> u64 fails { Error } {
+    if start < 8 || end <= start || end > src.len() { fail .Corrupt }
+    if tables.ll_log > 9 || tables.of_log > 9 || tables.ml_log > 9 { fail .Corrupt }
+    let marker = src[end - 1]
+    if marker == 0 { fail .Corrupt }
+    // Unread bits are the low `64 - used` of `word`, which was loaded from `at`, and all below.
+    let at = end - 8
+    let word = std.bytes.load_u64_le(src, at)
+    let used = marker.leading_zeros().to_u64() + 1
+    let ll_state = top_bits(word, used, tables.ll_log)
+    used += tables.ll_log
+    let of_state = top_bits(word, used, tables.of_log)
+    used += tables.of_log
+    let ml_state = top_bits(word, used, tables.ml_log)
+    used += tables.ml_log
+
+    let rep0 = reps.a
+    let rep1 = reps.b
+    let rep2 = reps.c
+    let literals: u64 = 0
+    let matched: u64 = 0
+    // Whether anything was out of range so far. Later steps can't do harm, so once is enough to look.
+    let wrong = false
+    let n = copies.len()
+    for i in 0..n {
+        if at < (used >> 3) { fail .Corrupt }
+        at -= used >> 3
+        used &= 7
+        word = std.bytes.load_u64_le(src, at)
+
+        let ll_e = tables.ll[ll_state & 511]
+        let of_e = tables.of[of_state & 511]
+        let ml_e = tables.ml[ml_state & 511]
+        let of_bits = of_e & 63
+        let ml_bits = ml_e & 63
+        let ll_bits = ll_e & 63
+        let value = (of_e >> 32) + top_bits(word, used, of_bits)
+        used += of_bits
+        let ml = (ml_e >> 32) + top_bits(word, used, ml_bits)
+        used += ml_bits
+        // Up to 26 bits of new state follow the literal length.
+        if used + ll_bits > 38 {
+            if at < (used >> 3) { fail .Corrupt }
+            at -= used >> 3
+            used &= 7
+            word = std.bytes.load_u64_le(src, at)
+        }
+        let ll = (ll_e >> 32) + top_bits(word, used, ll_bits)
+        used += ll_bits
+
+        let offset: u64 = 0
+        if of_bits > 1 {
+            offset = value - 3
+            wrong = wrong || offset > MOST_SPLIT
+            rep2 = rep1
+            rep1 = rep0
+            rep0 = offset
+        } else {
+            let which = value - 1 + (if ll == 0 { 1u64 } else { 0 })
+            if which == 0 {
+                offset = rep0
+            } else {
+                offset = if which == 1 { rep1 } else if which == 2 { rep2 } else { rep0 - 1 }
+                wrong = wrong || offset == 0
+                if which > 1 { rep2 = rep1 }
+                rep1 = rep0
+                rep0 = offset
+            }
+        }
+
+        if i + 1 < n {
+            let ll_n = (ll_e >> 8) & 15
+            ll_state = ((ll_e >> 16) & 0xffff) + top_bits(word, used, ll_n)
+            used += ll_n
+            let ml_n = (ml_e >> 8) & 15
+            ml_state = ((ml_e >> 16) & 0xffff) + top_bits(word, used, ml_n)
+            used += ml_n
+            let of_n = (of_e >> 8) & 15
+            of_state = ((of_e >> 16) & 0xffff) + top_bits(word, used, of_n)
+            used += of_n
+        }
+        // Lengths are below 2^18, and there are fewer than 2^16 of them, so the sums can't wrap.
+        literals += ll
+        matched += ml
+        copies[i] = ll | (ml << LENGTH_BITS) | (offset << (2 * LENGTH_BITS))
+    }
+    if wrong || literals > count || matched > most { fail .Corrupt }
+    // The stream must be used up exactly.
+    if at * 8 + 64 - used != start * 8 { fail .Corrupt }
+    reps.a = rep0
+    reps.b = rep1
+    reps.c = rep2
+    matched
+}
+
+/// The distance that `value` stands for in a block that comes after `before`.
+@overflow(wrap)
+priv fn Reps.known(before: Reps, value: u64) -> u64 fails { Error } {
+    if value < UNKNOWN { return value }
+    let k = (value - UNKNOWN + UNKNOWN_STEP - 1) / UNKNOWN_STEP
+    let less = UNKNOWN + k * UNKNOWN_STEP - value
+    let from = if k == 1 { before.a } else if k == 2 { before.b } else { before.c }
+    if from <= less { fail .Corrupt }
+    from - less
+}
+
+/// Where the second halves of a frame's blocks take turns.
+pub struct Joiner { priv reps: Reps }
+
+pub fn Joiner.new() -> Joiner { Joiner { reps: Reps.new() } }
+
+/// Do the second half of `b`: write its output to `out[pos..]`. Returns where that ends. `out` is a
+/// ring, used as `Decoder.run` does, with at least `OUT_ROOM` left after `pos`.
+pub fn Joiner.finish(mut j: Joiner, b: SplitBlock, mut out: [u8], pos: u64, wrapped: u64) -> u64 fails { Error } {
+    if b.error is .Some(e) { fail e }
+    if b.kind != 2 {
+        if b.kind == 0 {
+            let _ = std.slice.copy_bytes(mut out[pos..pos + b.size], b.data[HEADROOM..HEADROOM + b.size])
+        } else {
+            std.slice.fill(mut out[pos..pos + b.size], b.data[HEADROOM])
+        }
+        return pos + b.size
+    }
+    let (at, used) = make_copies(b.copies.view_of()[0..b.copy_count], b.literals, j.reps, mut out, pos, wrapped)?
+    let rest = b.literal_count - used
+    let _ = std.slice.copy_bytes(mut out[at..at + rest], b.literals[used..b.literal_count])
+    let before = j.reps.clone()
+    j.reps = Reps { a: before.known(b.reps.a)?, b: before.known(b.reps.b)?, c: before.known(b.reps.c)? }
+    assert at + rest == pos + b.made
+    at + rest
+}
+
+/// Returns the end of the output, and how many literals were used. The caller has made sure that
+/// neither runs out.
+@inline(never)
+@overflow(wrap)
+priv fn make_copies(copies: [u64], literals: [u8], before: Reps, mut out: [u8], start: u64, wrapped: u64) -> (u64, u64) fails { Error } {
+    let pos = start
+    let used: u64 = 0
+    for copy in copies {
+        let ll = copy & LENGTH_MASK
+        let ml = (copy >> LENGTH_BITS) & LENGTH_MASK
+        let offset = copy >> (2 * LENGTH_BITS)
+        copy_literals(literals, used, ll, mut out, pos)
+        used += ll
+        pos += ll
+        if offset >= UNKNOWN { offset = before.known(offset)? }
+        if offset > pos {
+            wrapped_match(mut out, pos, offset, ml, wrapped)?
+        } else {
+            bgzip.copy.matched(mut out, pos, offset, ml)
+        }
+        pos += ml
+    }
+    (pos, used)
+}

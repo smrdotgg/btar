@@ -1,0 +1,228 @@
+/// Writing the literals section.
+namespace bgzip.zstd
+
+/// A Huffman code for bytes, and whether the decoder has it from an earlier block.
+pub struct HufEncoder {
+    priv lens: [u8; 256]
+    /// Codeword in the bits from 8 up, length below.
+    priv codes: [u32; 256]
+    priv shared: bool
+}
+
+pub fn HufEncoder.new() -> HufEncoder { HufEncoder { lens: [0; 256], codes: [0; 256], shared: false } }
+
+/// Count bytes. Four tables, so runs of one byte don't wait on the previous count.
+@overflow(wrap)
+priv fn byte_counts(data: [u8]) -> [u32; 256] {
+    let a = [0u32; 256]
+    let b = [0u32; 256]
+    let c = [0u32; 256]
+    let d = [0u32; 256]
+    let len = data.len()
+    let i: u64 = 0
+    if len >= 8 {
+        while i <= len - 8 {
+            let w = std.bytes.load_u64_le(data, i)
+            a[w & 255] += 1
+            b[(w >> 8) & 255] += 1
+            c[(w >> 16) & 255] += 1
+            d[(w >> 24) & 255] += 1
+            a[(w >> 32) & 255] += 1
+            b[(w >> 40) & 255] += 1
+            c[(w >> 48) & 255] += 1
+            d[w >> 56] += 1
+            i += 8
+        }
+    }
+    while i < len { a[data[i].to_u64()] += 1; i += 1 }
+    for s in 0..256u64 { a[s] += b[s] + c[s] + d[s] }
+    a
+}
+
+/// Bits to code `freqs`, or `NEVER` if a byte that occurs has no code.
+@overflow(wrap)
+priv fn huf_bits(freqs: [u32; 256], lens: [u8; 256]) -> u64 {
+    let sum: u64 = 0
+    let missing = false
+    for s in 0..256u64 {
+        sum += freqs[s].to_u64() * lens[s].to_u64()
+        missing = missing || (freqs[s] != 0 && lens[s] == 0)
+    }
+    if missing { NEVER } else { sum }
+}
+
+/// Write the literals section for `lits[0..count]` at `out[at..]`. Returns its length.
+@overflow(wrap)
+priv fn write_literals(lits: [u8], count: u64, mut huf: HufEncoder, mut out: [u8], at: u64) -> u64 {
+    let data = lits[0..count]
+    if count == 0 { return write_plain(data, 0, mut out, at) }
+    let freqs = byte_counts(data)
+    if freqs[data[0].to_u64()].to_u64() == count { return write_plain(data, 1, mut out, at) }
+    // Too few literals can't pay for the sizes and the description of a code.
+    if count < 32 && !huf.shared { return write_plain(data, 0, mut out, at) }
+
+    let jump: u64 = if count < 256 { 0 } else { 6 }
+    let again = if huf.shared { (huf_bits(freqs, huf.lens) >> 3) + jump } else { NEVER }
+    let lens = [0u8; 256]
+    let _ = bgzip.huffman.build_lengths(freqs, HUF_LOG, mut lens)
+    let head: u64 = if count < 1_024 { 3 } else if count < 16_384 { 4 } else { 5 }
+    let tree = write_tree(lens, mut out, at + head)
+    let fresh = tree + (huf_bits(freqs, lens) >> 3) + jump
+    let best = std.num.min<u64>(again, fresh)
+    if best + (count >> 6) + 4 >= count { return write_plain(data, 0, mut out, at) }
+
+    let reuse = again <= fresh
+    let to = at + head
+    if !reuse {
+        huf.lens = lens
+        set_codes(mut huf)
+        huf.shared = true
+        to += tree
+    }
+    let end = if count < 256 {
+        write_stream(data, 0, count, huf.codes, mut out, to)
+    } else {
+        write_streams(data, huf.codes, mut out, to)
+    }
+    let packed = end - at - head
+    let kind: u64 = if reuse { 3 } else { 2 }
+    let (format, bits): (u64, u64) = if count < 256 { (0, 10) } else if count < 1_024 { (1, 10) } else if count < 16_384 { (2, 14) } else { (3, 18) }
+    let word = kind | (format << 2) | (count << 4) | (packed << (4 + bits))
+    for i in 0..head { out[at + i] = ((word >> (8 * i)) & 255).to_u8() }
+    end - at
+}
+
+/// Literals as they are (`kind` 0), or one byte to repeat (`kind` 1).
+@overflow(wrap)
+priv fn write_plain(data: [u8], kind: u64, mut out: [u8], at: u64) -> u64 {
+    let n = data.len()
+    let head: u64 = if n < 32 { 1 } else if n < 4_096 { 2 } else { 3 }
+    let word = if head == 1 { kind | (n << 3) } else if head == 2 { kind | 4 | (n << 4) } else { kind | 12 | (n << 4) }
+    for i in 0..head { out[at + i] = ((word >> (8 * i)) & 255).to_u8() }
+    let body = if kind == 1 { 1 } else { n }
+    let _ = std.slice.copy_bytes(mut out[at + head..at + head + body], data[0..body])
+    head + body
+}
+
+/// Turn code lengths into codewords. Longer codes come first in value, then lower bytes.
+@overflow(wrap)
+priv fn set_codes(mut huf: HufEncoder) {
+    let count = [0u64; 16]
+    for l in huf.lens { count[(l & 15).to_u64()] += 1 }
+    let next = [0u64; 16]
+    let code: u64 = 0
+    for back in 0..15u64 {
+        let l = 15 - back
+        next[l] = code
+        code = (code + count[l]) >> 1
+    }
+    for s in 0..256u64 {
+        let l = (huf.lens[s] & 15).to_u64()
+        huf.codes[s] = if l == 0 { 0 } else { ((next[l] << 8) | l).to_u32() }
+        if l > 0 { next[l] += 1 }
+    }
+}
+
+/// Describe a code by its weights. Returns the length of the description, or `NEVER` if the format
+/// can't describe it.
+@overflow(wrap)
+priv fn write_tree(lens: [u8; 256], mut out: [u8], at: u64) -> u64 {
+    let longest: u8 = 0
+    let last: u64 = 0
+    for s in 0..256u64 {
+        if lens[s] > longest { longest = lens[s] }
+        if lens[s] != 0 { last = s }
+    }
+    // The last symbol's weight is left for the decoder to work out.
+    let weights = [0u8; 256]
+    let freqs = Freqs.new()
+    for s in 0..last {
+        weights[s] = if lens[s] == 0 { 0 } else { longest + 1 - lens[s] }
+        freqs.of[(weights[s] & 63).to_u64()] += 1
+    }
+    let kinds = freqs.seal()
+    if last > 2 && kinds > 1 {
+        let packed = write_weights(weights, last, freqs, mut out, at + 1)
+        if packed < 128 && (packed < (last + 1) / 2 || last > 128) {
+            out[at] = packed.to_u8()
+            return packed + 1
+        }
+    }
+    if last > 128 { return NEVER }
+    out[at] = (127 + last).to_u8()
+    for i in 0..(last + 1) / 2 {
+        out[at + 1 + i] = (weights[2 * i] << 4) | (if 2 * i + 1 < last { weights[2 * i + 1] } else { 0 })
+    }
+    1 + (last + 1) / 2
+}
+
+/// The weights through FSE, with two states taking turns. Returns the length.
+@overflow(wrap)
+priv fn write_weights(weights: [u8; 256], count: u64, freqs: Freqs, mut out: [u8], at: u64) -> u64 {
+    let n = normalize(freqs, table_log(freqs, 6))
+    let head = write_norm(n, mut out, at)
+    let log = n.log
+    let e = FseEncoder.new()
+    e.build(move n)
+    let b = bgzip.bits.Writer { acc: 0, count: 0, at: at + head }
+    let states = [0u64; 2]
+    states[(count - 1) & 1] = e.first(weights[(count - 1) & 255].to_u64())
+    states[count & 1] = e.first(weights[(count - 2) & 255].to_u64())
+    for back in 0..count - 2 {
+        let i = count - 3 - back
+        let state = states[i & 1]
+        e.step(mut state, weights[i & 255].to_u64(), mut b)
+        states[i & 1] = state
+        b.flush(mut out)
+    }
+    b.put(states[1] & ((1u64 << log) - 1), log)
+    b.put(states[0] & ((1u64 << log) - 1), log)
+    close_stream(mut b, mut out) - at
+}
+
+/// Mark the end of a stream that is read backwards, and return where the next byte goes.
+@overflow(wrap)
+priv fn close_stream(mut b: bgzip.bits.Writer, mut out: [u8]) -> u64 {
+    b.put(1, 1)
+    b.count = (b.count + 7) & ~7
+    b.flush(mut out)
+    b.at
+}
+
+/// Four streams of a quarter each, after a table of the first three's sizes.
+@overflow(wrap)
+priv fn write_streams(data: [u8], codes: [u32; 256], mut out: [u8], at: u64) -> u64 {
+    let part = (data.len() + 3) / 4
+    let to = at + 6
+    for i in 0..4u64 {
+        let end = std.num.min<u64>((i + 1) * part, data.len())
+        let next = write_stream(data, i * part, end, codes, mut out, to)
+        if i < 3 { std.bytes.store_u16_le_slice(mut out, at + 2 * i, (next - to).to_u16()) }
+        to = next
+    }
+    to
+}
+
+/// Code `data[from..to]`, last byte first, five codes of up to 11 bits per store.
+@inline(never)
+@overflow(wrap)
+priv fn write_stream(data: [u8], from: u64, to: u64, codes: [u32; 256], mut out: [u8], at: u64) -> u64 {
+    let b = bgzip.bits.Writer { acc: 0, count: 0, at }
+    let i = to
+    if to > data.len() || from > to { return at }
+    while i > from && (i - from) % 5 != 0 {
+        i -= 1
+        let c = codes[data[i].to_u64()].to_u64()
+        b.put(c >> 8, c & 63)
+        b.flush(mut out)
+    }
+    while i >= from + 5 {
+        for k in 1..6u64 {
+            let c = codes[data[i - k].to_u64()].to_u64()
+            b.put(c >> 8, c & 63)
+        }
+        b.flush(mut out)
+        i -= 5
+    }
+    close_stream(mut b, mut out)
+}

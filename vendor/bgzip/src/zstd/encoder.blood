@@ -1,0 +1,205 @@
+/// A Zstandard encoder.
+///
+/// Work comes in jobs: `Encoder.compress` turns `data[start..end]` into whole blocks and may refer
+/// back to a window's worth of bytes before `start`. A job assumes nothing about the decoder's
+/// tables or recent offsets, so the outputs of independent jobs join into one frame.
+///
+/// Strategies and their tuning per level follow the reference encoder's published design; the
+/// code is new.
+namespace bgzip.zstd
+
+@derive(Copy, Eq)
+priv enum Strategy { Fast, Double, Row }
+
+@derive(Copy)
+pub struct Params {
+    pub window_log: u64
+    priv strategy: Strategy
+    /// Bits of hash for the main table: the long matches' one for `Double`, all entries for `Row`.
+    priv hash_log: u64
+    /// Bits of hash for the short matches' table (`Double`).
+    priv short_log: u64
+    /// Bytes hashed for the main table (`Fast`) or for short matches.
+    priv min_match: u64
+    /// How many candidates `Row` tries, as a power of two.
+    priv search_log: u64
+    /// How many later positions `Row` tries before settling for a match.
+    priv lazy: u64
+}
+
+pub const MAX_LEVEL: u64 = 12
+
+/// The settings for levels 1 (fastest) to `MAX_LEVEL`.
+pub fn Params.for_level(level: u64) -> Params {
+    match level {
+        0 => Params.for_level(3),
+        1 => Params { window_log: 19, strategy: .Fast, hash_log: 14, short_log: 0, min_match: 7, search_log: 0, lazy: 0 },
+        2 => Params { window_log: 20, strategy: .Fast, hash_log: 16, short_log: 0, min_match: 6, search_log: 0, lazy: 0 },
+        3 => Params { window_log: 21, strategy: .Double, hash_log: 17, short_log: 15, min_match: 5, search_log: 0, lazy: 0 },
+        4 => Params { window_log: 21, strategy: .Double, hash_log: 18, short_log: 18, min_match: 5, search_log: 0, lazy: 0 },
+        5 => row(21, 19, 3, 0),
+        6 => row(21, 19, 3, 1),
+        7 => row(21, 20, 4, 1),
+        8 => row(21, 20, 4, 2),
+        9 => row(22, 21, 4, 2),
+        10 => row(22, 22, 5, 2),
+        11 => row(22, 22, 6, 2),
+        _ => row(22, 23, 6, 2),
+    }
+}
+
+priv fn row(window_log: u64, hash_log: u64, search_log: u64, lazy: u64) -> Params {
+    Params { window_log, strategy: .Row, hash_log, short_log: 0, min_match: 5, search_log, lazy }
+}
+
+/// The smallest window for `size` bytes, as a power of two.
+@overflow(wrap)
+pub fn log_for(size: u64) -> u64 { std.num.max<u64>(64 - (std.num.max<u64>(size, 2) - 1).leading_zeros(), 10) }
+
+/// Settings for `size` bytes: no table or window larger than the data can use.
+@overflow(wrap)
+pub fn Params.fit(p: Params, size: u64) -> Params {
+    let log = log_for(size)
+    let out = p
+    out.window_log = std.num.min<u64>(p.window_log, log)
+    out.hash_log = std.num.min<u64>(p.hash_log, log + 1)
+    out.short_log = std.num.min<u64>(p.short_log, log)
+    out
+}
+
+/// How much of the window before a job is worth entering again, as a right shift of its size.
+pub fn Params.overlap_shift(p: Params) -> u64 { if p.lazy == 2 { 2 } else { 3 } }
+
+pub struct Encoder {
+    priv params: Params
+    priv finder: Finder
+    priv block: Block
+    priv huf: HufEncoder
+    priv seq: SeqEncoder
+    priv reps: Reps
+}
+
+pub fn Encoder.new(params: Params) -> Encoder {
+    Encoder {
+        params, finder: Finder.new(params), block: Block.new(), huf: HufEncoder.new(), seq: SeqEncoder.new(),
+        reps: Reps.new(),
+    }
+}
+
+/// Extra room `Encoder.compress` needs in `out`, over the size of the raw data and block headers.
+pub const ENCODE_SLACK: u64 = 4_096
+
+/// Room `Encoder.compress` needs in `out` for `n` input bytes.
+pub fn bound(n: u64) -> u64 { n + (n / MAX_BLOCK + 2) * 3 + ENCODE_SLACK }
+
+/// Write a frame header at the start of `out`. Returns its length, at most 18 bytes. A `dictionary`
+/// of 0 stays unsaid.
+@overflow(wrap)
+pub fn write_frame_header(
+    mut out: [u8], window_log: u64, content_size: Option<u64>, checksum: bool, dictionary: u32 = 0,
+) -> u64 {
+    std.bytes.store_u32_le_slice(mut out, 0, MAGIC)
+    let (id_flag, id_len): (u64, u64) = if dictionary == 0 { (0, 0) } else if dictionary < 256 { (1, 1) } else if dictionary < 65_536 { (2, 2) } else { (3, 4) }
+    let check: u64 = (if checksum { 4 } else { 0 }) | id_flag
+    let .Some(n) = content_size else {
+        out[4] = check.to_u8()
+        out[5] = ((window_log - 10) << 3).to_u8()
+        return put_number(mut out, 6, dictionary.to_u64(), id_len)
+    }
+    // Data that fits the window needs no window size.
+    let single = n <= (1u64 << window_log)
+    let kind: u64 = if single && n < 256 { 0 } else if n >= 256 && n < 65_792 { 1 } else if n < (1u64 << 32) { 2 } else { 3 }
+    out[4] = ((kind << 6) | (if single { 32 } else { 0 }) | check).to_u8()
+    let at: u64 = 5
+    if !single {
+        out[5] = ((window_log - 10) << 3).to_u8()
+        at = 6
+    }
+    at = put_number(mut out, at, dictionary.to_u64(), id_len)
+    put_number(mut out, at, if kind == 1 { n - 256 } else { n }, 1u64 << kind)
+}
+
+/// Write the low `len` bytes of `n` at `out[at..]`. Returns where they end.
+@overflow(wrap)
+priv fn put_number(mut out: [u8], at: u64, n: u64, len: u64) -> u64 {
+    for i in 0..len { out[at + i] = ((n >> (8 * i)) & 255).to_u8() }
+    at + len
+}
+
+/// Compress `data[start..end]` into `out` as blocks and return the bytes written. Matches may
+/// reach as far before `start` as the window allows. The frame's first job has `start == 0` or the
+/// content of its `dictionary` before that, and its last one passes `last`. `out` needs
+/// `bound(end - start)` bytes; `end` must fit 32 bits. `long` has matches known beforehand, which may
+/// refer to data from before `data`.
+@overflow(wrap)
+pub fn Encoder.compress(
+    mut e: Encoder, data: [u8], start: u64, end: u64, last: bool, mut out: [u8], dictionary: Option<view Dictionary>,
+    long: [Long],
+) -> u64 {
+    e.huf.shared = false
+    e.seq.ll.shared = false
+    e.seq.of.shared = false
+    e.seq.ml.shared = false
+    // Later jobs can't know which offsets the decoder will remember; 0 matches nothing.
+    e.reps = if start == 0 { Reps.new() } else { Reps { a: 0, b: 0, c: 0 } }
+    if dictionary is .Some(d) { encode_from(mut e, d) }
+    let window = data[0..end]
+    e.finder.begin(window, start, end)
+    let at: u64 = 0
+    if start == end && last {
+        put_block_header(mut out, 0, true, 0, 0)
+        return 3
+    }
+    let from = start
+    while from < end {
+        let to = std.num.min<u64>(from + MAX_BLOCK, end)
+        at += e.write_block(window, from, to, last && to == end, long, start, mut out, at)
+        from = to
+    }
+    at
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_block_header(mut out: [u8], at: u64, last: bool, kind: u64, size: u64) {
+    let word = (if last { 1u64 } else { 0 }) | (kind << 1) | (size << 3)
+    out[at] = (word & 255).to_u8()
+    out[at + 1] = ((word >> 8) & 255).to_u8()
+    out[at + 2] = (word >> 16).to_u8()
+}
+
+/// Compress one block to `out[at..]`. Returns its length.
+@overflow(wrap)
+priv fn Encoder.write_block(
+    mut e: Encoder, data: [u8], from: u64, to: u64, last: bool, long: [Long], base: u64, mut out: [u8], at: u64,
+) -> u64 {
+    let size = to - from
+    let fill = data[from]
+    let same = from
+    while same < to && data[same] == fill { same += 1 }
+    if same == to && size > 4 {
+        put_block_header(mut out, at, last, 1, size)
+        out[at + 3] = fill
+        return 4
+    }
+    e.finder.parse(data, from, to, long, base, mut e.block)
+    let body = at + 3
+    let reps = Reps { a: e.reps.a, b: e.reps.b, c: e.reps.c }
+    let len = write_literals(e.block.lits.view_of(), e.block.lit_count, mut e.huf, mut out, body)
+    if len < size {
+        let more = write_sequences(mut e.block, mut reps, mut e.seq, mut out, body + len, size - len)
+        if more < NEVER && len + more + 2 + (size >> 9) < size {
+            put_block_header(mut out, at, last, 2, len + more)
+            e.reps = reps
+            return 3 + len + more
+        }
+    }
+    // Not worth it: store the bytes. The decoder never sees this block's tables.
+    e.huf.shared = false
+    e.seq.ll.shared = false
+    e.seq.of.shared = false
+    e.seq.ml.shared = false
+    put_block_header(mut out, at, last, 0, size)
+    let _ = std.slice.copy_bytes(mut out[body..body + size], data[from..to])
+    3 + size
+}

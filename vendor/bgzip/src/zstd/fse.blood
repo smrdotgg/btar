@@ -1,0 +1,149 @@
+/// Finite State Entropy (tANS): reading distributions and building decode tables.
+namespace bgzip.zstd
+
+/// A distribution over symbols, in parts of `1 << log`. -1 marks a symbol rarer than one part.
+pub struct Norm {
+    pub counts: [i16; 256]
+    pub symbols: u64
+    pub log: u64
+    /// Bytes its description takes.
+    pub len: u64
+}
+
+pub fn Norm.of(counts: [i16], log: u64) -> Norm {
+    let n = Norm { counts: [0; 256], symbols: counts.len(), log, len: 0 }
+    for i in 0..counts.len() { n.counts[i] = counts[i] }
+    n
+}
+
+/// Up to 32 bits of `src` from bit `at` on, low bit first. Past the end it reads zeros; callers
+/// check their final position.
+@overflow(wrap)
+priv fn peek(src: [u8], at: u64) -> u64 {
+    let word: u64 = 0
+    let from = at >> 3
+    for i in 0..8u64 {
+        if from + i < src.len() { word |= src[from + i].to_u64() << (i * 8) }
+    }
+    (word >> (at & 7)) & 0xffff_ffff
+}
+
+/// Read a table description (RFC 8878, 4.1.1).
+@overflow(wrap)
+pub fn read_norm(src: [u8], max_log: u64, max_symbol: u64) -> Norm fails { Error } {
+    let out = Norm { counts: [0; 256], symbols: 0, log: 0, len: 0 }
+    if src.len() == 0 { fail .Truncated }
+    out.log = (src[0] & 15).to_u64() + 5
+    if out.log > max_log { fail .Corrupt }
+    let at: u64 = 4
+    let left: i64 = (1i64 << out.log.to_i64()) + 1
+    let threshold: i64 = 1i64 << out.log.to_i64()
+    let nbits = out.log + 1
+    let sym: u64 = 0
+    while left > 1 {
+        if at > src.len() * 8 { fail .Truncated }
+        let limit = 2 * threshold - 1 - left
+        let word = peek(src, at).to_i64()
+        let count = word & (threshold - 1)
+        if count < limit {
+            at += nbits - 1
+        } else {
+            count = word & (2 * threshold - 1)
+            if count >= threshold { count -= limit }
+            at += nbits
+        }
+        count -= 1
+        left -= if count < 0 { -count } else { count }
+        if left < 1 || sym > max_symbol { fail .Corrupt }
+        out.counts[sym & 255] = count.to_i16()
+        sym += 1
+        if count == 0 {
+            loop {
+                let more = peek(src, at) & 3
+                at += 2
+                sym += more
+                if sym > max_symbol + 1 || at > src.len() * 8 { fail .Corrupt }
+                if more < 3 { break }
+            }
+        }
+        while left < threshold && nbits > 1 {
+            nbits -= 1
+            threshold >>= 1
+        }
+    }
+    if at > src.len() * 8 { fail .Truncated }
+    out.symbols = sym
+    out.len = (at + 7) >> 3
+    out
+}
+
+/// Where each symbol sits in a table of `1 << log` states.
+@overflow(wrap)
+pub fn spread(n: Norm, mut symbols: [u8; 512]) {
+    let size = 1u64 << n.log
+    let mask = size - 1
+    let high = size - 1
+    for s in 0..n.symbols {
+        if n.counts[s] == -1 {
+            symbols[high & 511] = s.to_u8()
+            high -= 1
+        }
+    }
+    let step = (size >> 1) + (size >> 3) + 3
+    let at: u64 = 0
+    for s in 0..n.symbols {
+        let count = n.counts[s]
+        while count > 0 {
+            symbols[at & 511] = s.to_u8()
+            at = (at + step) & mask
+            while at > high { at = (at + step) & mask }
+            count -= 1
+        }
+    }
+}
+
+/// What a state of a sequence-code table means, packed so one load gets it all: the code's base
+/// value in bits 32-63, the next state's base in 16-31, and how many bits to read for the next
+/// state (8-15) and for the value (0-7).
+@inline(always)
+@overflow(wrap)
+priv fn pack_state(base: u64, next: u64, state_bits: u64, value_bits: u64) -> u64 {
+    (base << 32) | (next << 16) | (state_bits << 8) | value_bits
+}
+
+@derive(Copy, Eq)
+pub enum CodeKind { Literals, Offset, Match }
+
+@inline(always)
+@overflow(wrap)
+priv fn code_meaning(kind: CodeKind, sym: u64) -> (u64, u64) {
+    match kind {
+        .Literals => (LL_BASE[sym % 36].to_u64(), LL_BITS[sym % 36].to_u64()),
+        .Offset => (1u64 << (sym & 31), sym & 31),
+        .Match => (ML_BASE[sym % 53].to_u64(), ML_BITS[sym % 53].to_u64()),
+    }
+}
+
+/// Build the table that decodes `kind` codes distributed as `n`.
+@overflow(wrap)
+pub fn build_sequence_table(n: Norm, kind: CodeKind, mut table: [u64; 512]) {
+    let symbols = [0u8; 512]
+    spread(n, mut symbols)
+    let next = [0u32; 256]
+    for s in 0..n.symbols { next[s] = if n.counts[s] == -1 { 1 } else { n.counts[s].to_u32() } }
+    let size = 1u64 << n.log
+    for i in 0..size {
+        let sym = symbols[i & 511].to_u64()
+        let x = next[sym].to_u64()
+        next[sym] += 1
+        let bits = n.log - (63 - x.leading_zeros())
+        let (base, value_bits) = code_meaning(kind, sym)
+        table[i & 511] = pack_state(base, (x << bits) - size, bits, value_bits)
+    }
+}
+
+/// A table for a block that uses one code throughout.
+pub fn build_single_table(sym: u64, kind: CodeKind, mut table: [u64; 512]) {
+    let (base, value_bits) = code_meaning(kind, sym)
+    table[0] = pack_state(base, 0, 0, value_bits)
+}

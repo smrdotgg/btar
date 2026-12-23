@@ -1,0 +1,2 @@
+/// The codecs of `bgzip`: gzip and Zstandard in pure Blood. See README.md.
+Package { name: "bgzip", version: "0.3.0", src: "src" }

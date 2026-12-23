@@ -1,0 +1,235 @@
+/// A DEFLATE (RFC 1951) encoder.
+///
+/// Work comes in jobs: `Encoder.compress` turns `data[start..end]` into blocks and may refer back
+/// to up to 32 KiB before `start`. A job that isn't the last ends on a byte boundary with an
+/// empty stored block, so the outputs of independent jobs join into one stream (as pigz does).
+///
+/// The parsing strategies, their tuning and the block-splitting heuristic follow libdeflate's
+/// published design; the code is new.
+namespace bgzip.deflate
+
+pub const WINDOW: u64 = 32_768
+pub const MIN_MATCH: u64 = 3
+pub const MAX_MATCH: u64 = 258
+
+/// Codes for literals and lengths stop at 14 bits, so four literals always fit one 64-bit word.
+priv const MAX_LIT_BITS: u64 = 14
+priv const MAX_DIST_BITS: u64 = 15
+priv const MAX_PRE_BITS: u64 = 7
+priv const END_OF_BLOCK: u64 = 256
+
+@derive(Copy, Eq)
+priv enum Strategy { Stored, Quick, Fast, Greedy, Lazy, Lazy2 }
+
+@derive(Copy)
+pub struct Params {
+    priv strategy: Strategy
+    /// How many earlier positions to try at each step.
+    priv depth: u64
+    /// A match this long is good enough to stop looking.
+    priv nice: u64
+}
+
+/// The settings for levels 0 (store) to 9 (smallest).
+pub fn Params.for_level(level: u64) -> Params {
+    match level {
+        0 => Params { strategy: .Stored, depth: 0, nice: 0 },
+        1 => Params { strategy: .Quick, depth: 1, nice: 0 },
+        2 => Params { strategy: .Fast, depth: 2, nice: 32 },
+        3 => Params { strategy: .Greedy, depth: 12, nice: 14 },
+        4 => Params { strategy: .Greedy, depth: 16, nice: 30 },
+        5 => Params { strategy: .Lazy, depth: 16, nice: 30 },
+        6 => Params { strategy: .Lazy, depth: 35, nice: 65 },
+        7 => Params { strategy: .Lazy, depth: 100, nice: 130 },
+        8 => Params { strategy: .Lazy2, depth: 300, nice: 258 },
+        _ => Params { strategy: .Lazy2, depth: 600, nice: 258 },
+    }
+}
+
+priv const HASH3_BITS: u64 = 15
+priv const HASH4_BITS: u64 = 16
+priv const HASH3_SIZE: u64 = 32_768
+priv const HASH4_SIZE: u64 = 65_536
+/// `Encoder.table` for the chained strategies: the newest position for each 4-byte hash, then
+/// from `HASH3` on for each 3-byte hash.
+priv const HASH3: u64 = HASH4_SIZE
+priv const HEADS: u64 = HASH4_SIZE + HASH3_SIZE
+
+/// The fast strategy keeps pairs of positions per hash instead.
+priv const FAST_BITS: u64 = 15
+priv const FAST_SIZE: u64 = 32_768
+priv const FAST_TABLE: u64 = FAST_SIZE * 2
+
+/// Sequences a block may hold, and how far past a full block a parser may still write.
+priv const MAX_SEQS: u64 = 50_000
+priv const SEQ_ROOM: u64 = 8
+
+/// Block lengths. A block ends at the first position past `SOFT_MAX_BLOCK`, or earlier when its
+/// statistics change; the rest of a job shorter than `MIN_BLOCK` joins the block before it.
+priv const SOFT_MAX_BLOCK: u64 = 300_000
+priv const FAST_MAX_BLOCK: u64 = 65_535
+priv const MIN_BLOCK: u64 = 5_000
+
+/// Extra bytes `Encoder.compress` may write past the compressed data while flushing whole words.
+pub const OUT_SLACK: u64 = 16
+
+/// Room `Encoder.compress` needs in `out` for `n` input bytes: stored blocks, their headers and
+/// the closing marker.
+pub fn bound(n: u64) -> u64 { n + (n / 5_000 + n / 65_535 + 4) * 5 + 64 + OUT_SLACK }
+
+/// Literals, then a match. Packed as literal count (bits 32-63), distance slot (25-29),
+/// length (16-24) and distance - 1 (0-14).
+@inline(always)
+@overflow(wrap)
+priv fn pack_seq(literals: u64, length: u64, distance: u64) -> u64 {
+    (literals << 32) | (dist_slot(distance) << 25) | (length << 16) | (distance - 1)
+}
+
+/// The distance symbol: twice the position of the top bit of `distance - 1`, plus the bit below it.
+@inline(always)
+@overflow(wrap)
+priv fn dist_slot(distance: u64) -> u64 {
+    let d = distance - 1
+    if d < 4 { return d }
+    let top = 63 - d.leading_zeros()
+    top * 2 + ((d >> (top - 1)) & 1)
+}
+
+priv const LEN_SLOT: [u8; 512] = make_len_slots()
+priv const LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 258,
+]
+priv const LEN_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+]
+priv const DIST_BASE: [u16; 32] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577, 0, 0,
+]
+priv const DIST_EXTRA: [u8; 32] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+    13, 13, 0, 0,
+]
+priv const PRE_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+priv const PRE_EXTRA: [u8; 19] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7]
+
+priv fn make_len_slots() -> [u8; 512] {
+    let slots = [0u8; 512]
+    let slot: u64 = 0
+    for len in 3..259u64 {
+        while slot < 28 && len >= LEN_BASE[slot + 1].to_u64() { slot += 1 }
+        slots[len] = slot.to_u8()
+    }
+    slots
+}
+
+pub struct Encoder {
+    priv params: Params
+    /// Positions of earlier bytes, by hash. See `chain_search` and `fast_block`.
+    priv table: Vec<[u16; 98_304]>
+    /// The chains; see `chain_search`. Never cleared, as nothing leads to a stale entry.
+    priv links: Vec<[u64; 32_768]>
+    priv block: Block
+    /// What `quick_block` makes instead, if that's the strategy.
+    priv tokens: Vec<Tokens>
+}
+
+/// What the parser gathered for the block being built: `count` sequences, then `tail` literals.
+priv struct Block {
+    seqs: Vec<u64>
+    count: u64
+    tail: u64
+    codes: Codes
+}
+
+/// Code tables for one block. `litlen` and `dist` hold the reversed codeword in the low bits;
+/// `match_bits` adds a length's extra bits so one lookup covers both.
+priv struct Codes {
+    lit_freq: [u32; 288]
+    dist_freq: [u32; 32]
+    lit_lens: [u8; 288]
+    dist_lens: [u8; 32]
+    lit_codes: [u16; 288]
+    dist_codes: [u16; 32]
+}
+
+pub fn Encoder.new(level: u64) -> Encoder {
+    let params = Params.for_level(level)
+    Encoder {
+        params,
+        tokens: if params.strategy is .Quick { [Tokens { list: [0; 66_048], count: 0, first: [0; 512], second: [0; 512] }] } else { [] },
+        table: std.Vec.filled<[u16; 98_304]>(1, [0; 98_304]),
+        links: std.Vec.filled<[u64; 32_768]>(1, [0; 32_768]),
+        block: Block {
+            seqs: std.Vec.filled<u64>(MAX_SEQS + SEQ_ROOM, 0),
+            count: 0,
+            tail: 0,
+            codes: Codes {
+                lit_freq: [0; 288], dist_freq: [0; 32], lit_lens: [0; 288], dist_lens: [0; 32],
+                lit_codes: [0; 288], dist_codes: [0; 32],
+            },
+        },
+    }
+}
+
+/// Compress `data[start..end]` into `out` and return the bytes written. Matches may reach into
+/// the 32 KiB before `start`. `out` needs `bound(end - start)` bytes, and `end` must fit 32 bits.
+pub fn Encoder.compress(mut e: Encoder, data: [u8], start: u64, end: u64, last: bool, mut out: [u8]) -> u64 {
+    let window = data[0..end]
+    let b = bgzip.bits.Writer.new()
+    if start == end {
+        if last { write_empty_final(mut b, mut out) }
+    } else if e.params.strategy is .Stored {
+        write_stored(window, start, end, last, mut b, mut out)
+    } else {
+        // Forget the last job's positions.
+        let heads = match e.params.strategy { .Quick => FAST_SIZE, .Fast => FAST_TABLE, _ => HEADS }
+        std.slice.fill(mut e.table[0][0..heads], 0)
+        match e.params.strategy {
+            .Quick => compress_quick(mut e.table[0], mut e.tokens[0], mut e.block.codes, window, start, last, mut b, mut out)
+            .Fast => compress_fast(mut e, window, start, last, mut b, mut out)
+            .Greedy => compress_chains(mut e, window, start, last, 0, mut b, mut out)
+            .Lazy => compress_chains(mut e, window, start, last, 1, mut b, mut out)
+            _ => compress_chains(mut e, window, start, last, 2, mut b, mut out)
+        }
+    }
+    if last {
+        if b.count > 0 { b.count = 8 }
+        b.flush(mut out)
+    } else {
+        // An empty stored block: three header bits, padding, then a zero length.
+        b.put(0, 3)
+        b.count = (b.count + 7) & ~7
+        b.flush(mut out)
+        std.bytes.store_u32_le_slice(mut out, b.at, 0xffff_0000)
+        b.at += 4
+    }
+    b.at
+}
+
+/// A final block with the fixed codes and nothing in it.
+priv fn write_empty_final(mut b: bgzip.bits.Writer, mut out: [u8]) {
+    b.put(1, 1)
+    b.put(1, 2)
+    b.put(0, 7)
+    b.flush(mut out)
+}
+
+priv fn write_stored(data: [u8], start: u64, end: u64, last: bool, mut b: bgzip.bits.Writer, mut out: [u8]) {
+    let at = start
+    while at < end {
+        let n = std.num.min<u64>(end - at, 65_535)
+        b.put(if last && at + n == end { 1 } else { 0 }, 3)
+        b.count = (b.count + 7) & ~7
+        b.flush(mut out)
+        out[b.at] = (n & 255).to_u8()
+        out[b.at + 1] = (n >> 8).to_u8()
+        out[b.at + 2] = ~(n & 255).to_u8()
+        out[b.at + 3] = ~(n >> 8).to_u8()
+        b.at += 4
+        let _ = std.slice.copy_bytes(mut out[b.at..b.at + n], data[at..at + n])
+        b.at += n
+        at += n
+    }
+}

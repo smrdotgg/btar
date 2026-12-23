@@ -1,0 +1,31 @@
+/// Writing a bit stream low bit first, a 64-bit word at a time.
+namespace bgzip.bits
+
+/// Bits waiting to be written, and where the next whole byte goes.
+@derive(Copy)
+pub struct Writer {
+    pub acc: u64
+    pub count: u64
+    pub at: u64
+}
+
+pub fn Writer.new() -> Writer { Writer { acc: 0, count: 0, at: 0 } }
+
+/// Add the low `n` bits of `bits`; higher bits must be zero. At most 63 bits fit before a flush.
+@inline(always)
+@overflow(wrap)
+pub fn Writer.put(mut w: Writer, bits: u64, n: u64) {
+    w.acc |= bits << (w.count & 63)
+    w.count += n
+}
+
+/// Write out the whole bytes gathered so far; at most 7 bits stay behind. Stores 8 bytes at
+/// `at` whatever the count, so `out` needs that much room.
+@inline(always)
+@overflow(wrap)
+pub fn Writer.flush(mut w: Writer, mut out: [u8]) {
+    std.bytes.store_u64_le_slice(mut out, w.at, w.acc)
+    w.at += w.count >> 3
+    w.acc >>= w.count & 56
+    w.count &= 7
+}

@@ -1,0 +1,78 @@
+/// LZ77 matches: copying them inside an output buffer, and measuring them in input.
+namespace bgzip.copy
+
+/// The end of the match between `at` and `distance` bytes before it: the first position whose byte
+/// differs, or `stop`.
+@inline(always)
+@overflow(wrap)
+pub fn match_end(data: [u8], from: u64, distance: u64, stop_in: u64) -> u64 {
+    let len = data.len()
+    let stop = if stop_in > len { len } else { stop_in }
+    let at = from
+    if stop >= 8 {
+        let last = stop - 8
+        while at <= last {
+            let diff = std.bytes.load_u64_le(data, at) ^ std.bytes.load_u64_le(data, at - distance)
+            if diff != 0 { return at + (diff.trailing_zeros() >> 3) }
+            at += 8
+        }
+    }
+    while at < stop && data[at] == data[at - distance] { at += 1 }
+    at
+}
+
+/// Writable bytes `matched` needs after the end of the match.
+pub const SLACK: u64 = 32
+
+/// Append `length` bytes that repeat the output from `distance` back. Whole vectors are written,
+/// so up to `SLACK` bytes past the match may be overwritten; they aren't output yet. Callers
+/// check the distance and the room first; a call that would break either does nothing.
+@inline(always)
+@overflow(wrap)
+pub fn matched(mut out: [u8], pos: u64, distance: u64, length: u64) {
+    let end = pos + length
+    let len = out.len()
+    if len < SLACK { return }
+    let last = len - SLACK
+    if end > last || pos > end || distance > pos { return }
+    if distance >= 32 {
+        // Nearly every match fits one vector. Apart from the loop, its copy needs no checks.
+        std.simd.u8x32.store(std.simd.u8x32.load(out, pos - distance), mut out, pos)
+        let to = pos + 32
+        while to < end {
+            std.simd.u8x32.store(std.simd.u8x32.load(out, to - distance), mut out, to)
+            to += 32
+        }
+        return
+    }
+    overlapping(mut out, pos, distance, end)
+}
+
+/// A match closer than one vector, so it may repeat its own output.
+@inline(never)
+@overflow(wrap)
+priv fn overlapping(mut out: [u8], pos: u64, distance: u64, end: u64) {
+    if out.len() < SLACK { return }
+    if end > out.len() - SLACK { return }
+    if distance == 0 || distance > pos { return }
+    let to = pos
+    if distance == 1 {
+        let v = std.simd.u8x32.splat(out[pos - 1])
+        while to < end {
+            std.simd.u8x32.store(v, mut out, to)
+            to += 32
+        }
+        return
+    }
+    // Lay down one period at a time, doubling the period, until a vector is safe to copy.
+    let gap = distance
+    while gap < 16 && to < end {
+        std.simd.u8x16.store(std.simd.u8x16.load(out, to - gap), mut out, to)
+        to += gap
+        gap += gap
+    }
+    while to < end {
+        std.simd.u8x16.store(std.simd.u8x16.load(out, to - gap), mut out, to)
+        to += 16
+    }
+}

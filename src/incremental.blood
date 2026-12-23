@@ -349,7 +349,6 @@ pub fn plan(job: btar.walk.Job, order: Vec<u64>, mut s: Snapshot, width: u64) ->
     // What to do about each item: nothing, a file, or a directory.
     let roles: Vec<btar.walk.Role> = []
     let roots: Vec<Root> = []
-    let recursive: Vec<bool> = []
     for i in 0..job.options.items.len() {
         let role: btar.walk.Role = .File
         if job.options.items[i] is .Name { text, flags, patterns } {
@@ -369,7 +368,6 @@ pub fn plan(job: btar.walk.Job, order: Vec<u64>, mut s: Snapshot, width: u64) ->
     roots.sort_by { (a: Root, b: Root) -> std.Ordering => a.order.cmp(b.order) }
     let below: Vec<Vec<u32>> = []
     for r in roots { below.push(scan.visit(job, s, r.dir)?) }
-    let first = NONE
     let parts: Vec<btar.board.Part> = []
     let contents: Vec<btar.board.Part> = []
     let i: u64 = 0

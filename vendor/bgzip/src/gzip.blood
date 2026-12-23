@@ -1,0 +1,84 @@
+/// The gzip container (RFC 1952): member headers and trailers.
+namespace bgzip.gzip
+
+pub const MAGIC_0: u8 = 0x1f
+pub const MAGIC_1: u8 = 0x8b
+
+priv const FLAG_HCRC: u8 = 2
+priv const FLAG_EXTRA: u8 = 4
+priv const FLAG_NAME: u8 = 8
+priv const FLAG_COMMENT: u8 = 16
+priv const FLAG_RESERVED: u8 = 0xe0
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    NotGzip
+    BadMethod { method: u8 }
+    BadFlags { flags: u8 }
+    BadHeaderChecksum { stored: u16, computed: u16 }
+}
+
+pub struct Header {
+    /// Bytes the header takes.
+    pub len: u64
+    /// Seconds since 1970, or 0 when the file doesn't say.
+    pub mtime: u32
+    pub name: Option<Vec<u8>>
+    /// The size of the extra field, for formats built on this one.
+    pub extra: u64
+}
+
+/// Read the member header at the start of `input`, or `.None` when `input` ends inside it.
+pub fn parse_header(input: [u8]) -> Option<Header> fails { Error } {
+    if input.len() >= 2 && (input[0] != MAGIC_0 || input[1] != MAGIC_1) { fail .NotGzip }
+    if input.len() < 10 { return .None }
+    if input[2] != 8 { fail .BadMethod { method: input[2] } }
+    let flags = input[3]
+    if (flags & FLAG_RESERVED) != 0 { fail .BadFlags { flags } }
+    let mtime = std.bytes.load_u32_le(input, 4)
+    let at: u64 = 10
+    let extra: u64 = 0
+    if (flags & FLAG_EXTRA) != 0 {
+        if input.len() - at < 2 { return .None }
+        let n = std.bytes.load_u16_le(input, at).to_u64()
+        at += 2
+        if input.len() - at < n { return .None }
+        at += n
+        extra = n
+    }
+    let name: Option<Vec<u8>> = .None
+    if (flags & FLAG_NAME) != 0 {
+        let end = input.find_byte(at, input.len(), 0)
+        if end == input.len() { return .None }
+        name = .Some(input[at..end].to_vec())
+        at = end + 1
+    }
+    if (flags & FLAG_COMMENT) != 0 {
+        let end = input.find_byte(at, input.len(), 0)
+        if end == input.len() { return .None }
+        at = end + 1
+    }
+    if (flags & FLAG_HCRC) != 0 {
+        if input.len() - at < 2 { return .None }
+        let want = std.bytes.load_u16_le(input, at)
+        let computed = (std.hash.crc32(input[0..at]) & 0xffff).to_u16()
+        if computed != want { fail .BadHeaderChecksum { stored: want, computed } }
+        at += 2
+    }
+    .Some(Header { len: at, mtime, name, extra })
+}
+
+/// A member header with an optional name and time. `level` sets the hint for slow or fast levels.
+pub fn header(name: Option<Vec<u8>>, mtime: u32, level: u64) -> Vec<u8> {
+    let out: Vec<u8> = [MAGIC_0, MAGIC_1, 8, if name is .Some(_) { FLAG_NAME } else { 0 }]
+    for i in 0..4u32 { out.push(((mtime >> (8 * i)) & 255).to_u8()) }
+    out.push(if level >= 9 { 2 } else if level == 1 { 4 } else { 0 })
+    out.push(UNIX)
+    if name is .Some(n) {
+        for c in n { out.push(c) }
+        out.push(0)
+    }
+    out
+}
+
+priv const UNIX: u8 = 3

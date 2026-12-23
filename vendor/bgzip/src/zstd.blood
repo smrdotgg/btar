@@ -1,0 +1,126 @@
+/// Zstandard (RFC 8878): shared constants, errors and the frame header.
+namespace bgzip.zstd
+
+pub const MAGIC: u32 = 0xFD2F_B528
+pub const SKIPPABLE: u32 = 0x184D_2A50
+
+/// The most a block holds before compression.
+pub const MAX_BLOCK: u64 = 131_072
+
+/// The largest window a decoder accepts unless told otherwise, as `zstd` does: 2^27, 128 MiB.
+pub const DEFAULT_WINDOW_LOG: u64 = 27
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    NotZstd
+    Corrupt
+    Truncated
+    /// The frame needs a window of `size` bytes, over the decoder's limit.
+    WindowTooLarge { size: u64 }
+    NeedsDictionary
+    BadChecksum
+}
+
+@derive(Copy)
+pub struct FrameHeader {
+    /// Bytes the header takes, with its magic number.
+    pub len: u64
+    pub window: u64
+    pub content_size: Option<u64>
+    pub checksum: bool
+    /// The dictionary the frame needs, or 0.
+    pub dictionary: u32
+}
+
+@derive(Copy)
+pub enum FrameStart {
+    /// `input` ends inside the header.
+    Short
+    /// `len` bytes of header, then `size` bytes for some other program.
+    Skippable { len: u64, size: u64 }
+    Frame(FrameHeader)
+}
+
+/// Read the frame header at the start of `input`.
+pub fn parse_frame(input: [u8]) -> FrameStart fails { Error } {
+    if input.len() < 4 { return .Short }
+    let magic = std.bytes.load_u32_le(input, 0)
+    if (magic & 0xffff_fff0) == SKIPPABLE {
+        if input.len() < 8 { return .Short }
+        return .Skippable { len: 8, size: std.bytes.load_u32_le(input, 4).to_u64() }
+    }
+    if magic != MAGIC { fail .NotZstd }
+    if input.len() < 5 { return .Short }
+    let desc = input[4]
+    if (desc & 8) != 0 { fail .Corrupt }
+    let single = (desc & 32) != 0
+    let dict_len: u64 = match desc & 3 { 0 => 0, 1 => 1, 2 => 2, _ => 4 }
+    let size_len: u64 = match desc >> 6 { 0 => if single { 1 } else { 0 }, 1 => 2, 2 => 4, _ => 8 }
+    let at: u64 = 5
+    let len = at + (if single { 0 } else { 1 }) + dict_len + size_len
+    if input.len() < len { return .Short }
+    let window: u64 = 0
+    if !single {
+        let b = input[at].to_u64()
+        at += 1
+        let base = 1u64 << (10 + (b >> 3))
+        window = base + base / 8 * (b & 7)
+    }
+    let dictionary: u32 = 0
+    for i in 0..dict_len { dictionary |= input[at + i].to_u32() << (8 * i).to_u32() }
+    at += dict_len
+    let content_size: Option<u64> = match size_len {
+        0 => .None,
+        1 => .Some(input[at].to_u64()),
+        2 => .Some(std.bytes.load_u16_le(input, at).to_u64() + 256),
+        4 => .Some(std.bytes.load_u32_le(input, at).to_u64()),
+        _ => .Some(std.bytes.load_u64_le(input, at)),
+    }
+    if single { window = content_size ?? 0 }
+    .Frame(FrameHeader { len, window, content_size, checksum: (desc & 4) != 0, dictionary })
+}
+
+// Sequence codes: each stands for a base value plus some extra bits.
+
+pub const LL_BASE: [u32; 36] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64,
+    128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
+]
+pub const LL_BITS: [u8; 36] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6,
+    7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+]
+pub const ML_BASE: [u32; 53] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+    28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027,
+    2051, 4099, 8195, 16387, 32771, 65539,
+]
+pub const ML_BITS: [u8; 53] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10,
+    11, 12, 13, 14, 15, 16,
+]
+
+// The code distributions a block may use without describing its own.
+
+pub const LL_DEFAULT: [i16; 36] = [
+    4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+    -1, -1, -1, -1,
+]
+pub const LL_DEFAULT_LOG: u64 = 6
+pub const ML_DEFAULT: [i16; 53] = [
+    1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
+]
+pub const ML_DEFAULT_LOG: u64 = 6
+pub const OF_DEFAULT: [i16; 29] = [
+    1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
+]
+pub const OF_DEFAULT_LOG: u64 = 5
+
+pub const MAX_LL_CODE: u64 = 35
+pub const MAX_ML_CODE: u64 = 52
+pub const MAX_OF_CODE: u64 = 31
+pub const MAX_LL_LOG: u64 = 9
+pub const MAX_ML_LOG: u64 = 9
+pub const MAX_OF_LOG: u64 = 8

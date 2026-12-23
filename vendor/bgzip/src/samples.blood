@@ -1,0 +1,35 @@
+/// Data for tests.
+namespace bgzip.samples
+
+/// Text-like data: words from a small vocabulary, some noise, and long runs.
+pub fn text(seed: u64, n: u64) -> Vec<u8> {
+    let rng = std.rand.seeded(seed)
+    let words = ["the ", "of ", "compression ", "a ", "zebra", "\n", "0123456789", "blood "]
+    let out: Vec<u8> = []
+    while out.len() < n {
+        match rng.below(40) {
+            0 => { for _ in 0..rng.below(600) { out.push('a') } }
+            1 => { for _ in 0..rng.below(200) { out.push(rng.next().to_u8()) } }
+            _ => { for c in std.bytes.of_str(words[rng.below(8)]) { out.push(c) } }
+        }
+    }
+    out.truncate(n)
+    out
+}
+
+/// Mostly noise, with short pieces of it repeated here and there, so that searches take long
+/// strides and then hit something.
+pub fn sparse(seed: u64, n: u64) -> Vec<u8> {
+    let rng = std.rand.seeded(seed)
+    let out: Vec<u8> = []
+    while out.len() < n {
+        for _ in 0..200 + rng.below(6_000) { out.push(rng.next().to_u8()) }
+        for _ in 0..1 + rng.below(4) {
+            let len = 4 + rng.below(30)
+            let from = out.len() - len - rng.below(out.len() - len)
+            for i in 0..len { out.push(out[from + i]) }
+        }
+    }
+    out.truncate(n)
+    out
+}

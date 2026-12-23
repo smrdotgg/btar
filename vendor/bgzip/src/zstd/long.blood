@@ -1,0 +1,113 @@
+/// Long matches that lie far back, further than the windows of the usual match finders.
+///
+/// Only a few places are looked at: those where a hash of the 64 bytes before them has the right
+/// bits, about one in 128. The same data has the same places wherever it is, so a repeated stretch
+/// of some length is always noticed.
+namespace bgzip.zstd
+
+/// The bytes a hash covers, and the shortest match to take.
+priv const LONG_LEAST: u64 = 64
+/// The bits that decide whether to look at a place. They depend on the most bytes.
+priv const LONG_MASK: u64 = 0x7f << 57
+/// Entries per hash, all of which are tried.
+priv const LONG_TRIES: u64 = 8
+
+/// `length` bytes at `at` that are the same as those `distance` before them.
+@derive(Copy)
+pub struct Long { pub at: u64, pub length: u64, pub distance: u64 }
+
+pub struct LongFinder {
+    priv window: u64
+    /// The end of the data so far, the window at least.
+    priv data: Vec<u8>
+    priv len: u64
+    /// Where in the whole of the data it starts.
+    priv base: u64
+    /// Groups of `LONG_TRIES` places, with 32 bits of their hashes above, and the next to replace.
+    priv table: Vec<u64>
+    priv next: Vec<u8>
+    priv bits: u64
+}
+
+/// For a window of `1 << window_log` bytes, and `step` bytes at once at most.
+@overflow(wrap)
+pub fn LongFinder.new(window_log: u64, step: u64) -> LongFinder {
+    let window = std.num.min<u64>(1u64 << window_log, MAX_DISTANCE)
+    let bits = std.num.max<u64>(window_log, 17) - 10
+    LongFinder {
+        window, data: std.Vec.zeroed_u8(window + std.num.max<u64>(step, window / 4)), len: 0, base: 0,
+        table: std.Vec.filled<u64>(LONG_TRIES << bits, 0), next: std.Vec.zeroed_u8(1u64 << bits), bits,
+    }
+}
+
+/// Random numbers, one for each byte.
+priv const GEAR: [u64; 256] = make_gear()
+
+@overflow(wrap)
+priv fn make_gear() -> [u64; 256] {
+    let out = [0u64; 256]
+    let seed: u64 = 0
+    for i in 0..256u64 {
+        seed += 0x9e37_79b9_7f4a_7c15
+        let z = seed
+        z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+        z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+        out[i] = z ^ (z >> 31)
+    }
+    out
+}
+
+/// Take in `fresh`, which comes next, and list the matches in it. Their places count from its start.
+@inline(never)
+@overflow(wrap)
+pub fn LongFinder.find(mut f: LongFinder, fresh: [u8], mut found: Vec<Long>) {
+    found.truncate(0)
+    if f.len + fresh.len() > f.data.len() {
+        let kept = std.num.min<u64>(f.len, f.window)
+        f.data.copy_within(0, f.len - kept, kept)
+        f.base += f.len - kept
+        f.len = kept
+    }
+    let from = f.len
+    f.len += fresh.len()
+    let room = f.data.view_of_mut()
+    let _ = std.slice.copy_bytes(mut room[from..from + fresh.len()], fresh)
+    let data = f.data.view_of()[0..f.len]
+    let end = f.len
+
+    // Nothing before `anchor` is still to be matched.
+    let anchor = from
+    let hash: u64 = 0
+    let at = from - std.num.min<u64>(from, LONG_LEAST)
+    let first = at + LONG_LEAST
+    while at < end {
+        hash = (hash << 1) + GEAR[data[at].to_u64()]
+        at += 1
+        if (hash & LONG_MASK) != 0 || at < first { continue }
+        let mixed = hash * 0x9fb2_1c65_1e98_df25
+        let group = mixed >> (64 - f.bits)
+        let check = mixed & 0xffff_ffff
+        if at >= anchor + LONG_LEAST {
+            let best = Long { at: 0, length: LONG_LEAST - 1, distance: 0 }
+            for k in 0..LONG_TRIES {
+                let entry = f.table[group * LONG_TRIES + k]
+                if (entry >> 32) != check { continue }
+                let distance = (f.base + at - entry) & 0xffff_ffff
+                if distance == 0 || distance > f.window || distance > at { continue }
+                let back: u64 = 0
+                while at - back > anchor && at - back > distance && data[at - back - 1] == data[at - back - 1 - distance] { back += 1 }
+                // The hashes were the same, but the bytes may not be.
+                if back < LONG_LEAST { continue }
+                let to = bgzip.copy.match_end(data, at, distance, end)
+                if to - (at - back) > best.length { best = Long { at: at - back, length: to - (at - back), distance } }
+            }
+            if best.distance != 0 {
+                found.push(Long { at: best.at - from, length: best.length, distance: best.distance })
+                anchor = best.at + best.length
+            }
+        }
+        let slot = f.next[group]
+        f.next[group] = (slot + 1) & 7
+        f.table[group * LONG_TRIES + slot.to_u64()] = (check << 32) | ((f.base + at) & 0xffff_ffff)
+    }
+}

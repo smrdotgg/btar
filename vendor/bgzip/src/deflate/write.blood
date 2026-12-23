@@ -1,0 +1,241 @@
+/// Writing one block: choosing its code, describing it, and coding the literals and matches.
+namespace bgzip.deflate
+
+/// The code lengths of a dynamic block in the form its header sends them: symbols 0-15 are
+/// lengths, 16-18 repeats. An item is a symbol in bits 0-4 and its extra bits above.
+priv struct LenCode {
+    items: [u16; 320]
+    count: u64
+    lens: [u8; 19]
+    codes: [u16; 19]
+    /// Lengths of `lens` sent, in `PRE_ORDER`.
+    sent: u64
+    nlit: u64
+    ndist: u64
+    /// Bits the header takes after the 3 that every block has.
+    bits: u64
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn count_symbols(data: [u8], start: u64, seqs: [u64], tail: u64, mut lit_freq: [u32; 288], mut dist_freq: [u32; 32]) {
+    lit_freq = [0; 288]
+    dist_freq = [0; 32]
+    let at = start
+    for s in seqs {
+        let run = s >> 32
+        for b in data[at..at + run] { lit_freq[b.to_u64()] += 1 }
+        let length = (s >> 16) & 511
+        lit_freq[(257 + LEN_SLOT[length].to_u64()) & 287] += 1
+        dist_freq[(s >> 25) & 31] += 1
+        at += run + length
+    }
+    for b in data[at..at + tail] { lit_freq[b.to_u64()] += 1 }
+    lit_freq[END_OF_BLOCK] += 1
+}
+
+/// Bits the symbols counted in `lit_freq` and `dist_freq` take under the given lengths.
+@overflow(wrap)
+priv fn body_bits(lit_freq: [u32; 288], dist_freq: [u32; 32], lit_lens: [u8; 288], dist_lens: [u8; 32]) -> u64 {
+    let bits: u64 = 0
+    for i in 0..257u64 { bits += lit_freq[i].to_u64() * lit_lens[i].to_u64() }
+    for i in 0..29u64 { bits += lit_freq[257 + i].to_u64() * (lit_lens[257 + i] + LEN_EXTRA[i]).to_u64() }
+    for i in 0..30u64 { bits += dist_freq[i].to_u64() * (dist_lens[i] + DIST_EXTRA[i]).to_u64() }
+    bits
+}
+
+@overflow(wrap)
+priv fn plan_lengths(lit_lens: [u8; 288], dist_lens: [u8; 32]) -> LenCode {
+    let p = LenCode { items: [0; 320], count: 0, lens: [0; 19], codes: [0; 19], sent: 19, nlit: 286, ndist: 30, bits: 0 }
+    while p.nlit > 257 && lit_lens[p.nlit - 1] == 0 { p.nlit -= 1 }
+    while p.ndist > 1 && dist_lens[p.ndist - 1] == 0 { p.ndist -= 1 }
+    let lens = [0u8; 320]
+    for i in 0..p.nlit { lens[i] = lit_lens[i] }
+    for i in 0..p.ndist { lens[p.nlit + i] = dist_lens[i] }
+    let total = p.nlit + p.ndist
+
+    let freq = [0u32; 19]
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < total {
+        let len = lens[at]
+        let run: u64 = 1
+        while at + run < total && lens[at + run] == len { run += 1 }
+        at += run
+        if len == 0 {
+            while run >= 11 {
+                let r = std.num.min<u64>(run, 138)
+                p.items[n] = (18 | ((r - 11) << 5)).to_u16()
+                n += 1
+                freq[18] += 1
+                run -= r
+            }
+            if run >= 3 {
+                p.items[n] = (17 | ((run - 3) << 5)).to_u16()
+                n += 1
+                freq[17] += 1
+                run = 0
+            }
+        } else if run >= 4 {
+            p.items[n] = len.to_u16()
+            n += 1
+            freq[len.to_u64()] += 1
+            run -= 1
+            while run >= 3 {
+                let r = std.num.min<u64>(run, 6)
+                p.items[n] = (16 | ((r - 3) << 5)).to_u16()
+                n += 1
+                freq[16] += 1
+                run -= r
+            }
+        }
+        for _ in 0..run {
+            p.items[n] = len.to_u16()
+            n += 1
+            freq[len.to_u64()] += 1
+        }
+    }
+    p.count = n
+    if bgzip.huffman.build_lengths(freq, MAX_PRE_BITS, mut p.lens) == 1 { complete_lone_code(mut p.lens) }
+    bgzip.huffman.reversed_codes(p.lens, mut p.codes)
+    while p.sent > 4 && p.lens[PRE_ORDER[p.sent - 1].to_u64()] == 0 { p.sent -= 1 }
+    p.bits = 14 + 3 * p.sent
+    for i in 0..19u64 { p.bits += freq[i].to_u64() * (p.lens[i] + PRE_EXTRA[i]).to_u64() }
+    p
+}
+
+/// Give a one-symbol code a second, unused symbol. Some decoders insist on complete codes.
+priv fn complete_lone_code(mut lens: [u8]) {
+    if lens[0] == 0 { lens[0] = 1 } else { lens[1] = 1 }
+}
+
+/// Write `data[begin..end]`, already parsed into `k`, in whichever form is smallest.
+@overflow(wrap)
+priv fn write_block(
+    mut k: Block, data: [u8], begin: u64, end: u64, final: bool, mut b: bgzip.bits.Writer, mut out: [u8],
+) {
+    let seqs = k.seqs.view_of()[0..k.count]
+    count_symbols(data, begin, seqs, k.tail, mut k.codes.lit_freq, mut k.codes.dist_freq)
+    if begin_block(mut k.codes, data, begin, end, final, mut b, mut out) {
+        write_body(data, begin, seqs, k.tail, k.codes, mut b, mut out)
+    }
+}
+
+/// Choose the codes for the symbols counted in `k` and write what goes before them. If storing
+/// `data[begin..end]` takes less room, do that instead and return false.
+@overflow(wrap)
+priv fn begin_block(
+    mut k: Codes, data: [u8], begin: u64, end: u64, final: bool, mut b: bgzip.bits.Writer, mut out: [u8],
+) -> bool {
+    if bgzip.huffman.build_lengths(k.lit_freq, MAX_LIT_BITS, mut k.lit_lens) == 1 { complete_lone_code(mut k.lit_lens) }
+    let distances = bgzip.huffman.build_lengths(k.dist_freq, MAX_DIST_BITS, mut k.dist_lens)
+    if distances <= 1 {
+        if distances == 0 { k.dist_lens[0] = 1 }
+        complete_lone_code(mut k.dist_lens)
+    }
+    let plan = plan_lengths(k.lit_lens, k.dist_lens)
+    let dynamic = plan.bits + body_bits(k.lit_freq, k.dist_freq, k.lit_lens, k.dist_lens)
+    let fixed = body_bits(k.lit_freq, k.dist_freq, FIXED_LIT_LENS, FIXED_DIST_LENS)
+    let stored = (end - begin) * 8 + ((end - begin) / 65_535 + 1) * 40
+    let bfinal: u64 = if final { 1 } else { 0 }
+
+    if stored <= dynamic && stored <= fixed {
+        write_stored(data, begin, end, final, mut b, mut out)
+        return false
+    }
+    if fixed <= dynamic {
+        k.lit_lens = FIXED_LIT_LENS
+        k.dist_lens = FIXED_DIST_LENS
+        b.put(bfinal | (1 << 1), 3)
+    } else {
+        b.put(bfinal | (2 << 1), 3)
+        b.put(plan.nlit - 257, 5)
+        b.put(plan.ndist - 1, 5)
+        b.put(plan.sent - 4, 4)
+        b.flush(mut out)
+        for i in 0..plan.sent {
+            b.put(plan.lens[PRE_ORDER[i].to_u64()].to_u64(), 3)
+            b.flush(mut out)
+        }
+        for i in 0..plan.count {
+            let sym = (plan.items[i] & 31).to_u64()
+            b.put(plan.codes[sym].to_u64(), plan.lens[sym].to_u64())
+            b.put((plan.items[i] >> 5).to_u64(), PRE_EXTRA[sym].to_u64())
+            b.flush(mut out)
+        }
+    }
+    b.flush(mut out)
+    bgzip.huffman.reversed_codes(k.lit_lens, mut k.lit_codes)
+    bgzip.huffman.reversed_codes(k.dist_lens, mut k.dist_codes)
+    true
+}
+
+/// The bits for a match of `n` bytes: the length's code and extra bits, and how many in bits 24-31.
+@overflow(wrap)
+priv fn length_bits(codes: Codes, n: u64) -> u32 {
+    let slot = LEN_SLOT[n].to_u64()
+    let sym = (257 + slot) % 288
+    let nbits = codes.lit_lens[sym].to_u32()
+    codes.lit_codes[sym].to_u32() | ((n - LEN_BASE[slot].to_u64()).to_u32() << nbits) | ((nbits + LEN_EXTRA[slot].to_u32()) << 24)
+}
+
+priv const FIXED_LIT_LENS: [u8; 288] = fixed_lit_lens()
+priv const FIXED_DIST_LENS: [u8; 32] = [5; 32]
+
+priv fn fixed_lit_lens() -> [u8; 288] {
+    let lens = [8u8; 288]
+    for i in 144..256u64 { lens[i] = 9 }
+    for i in 256..280u64 { lens[i] = 7 }
+    lens
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn write_body(data: [u8], begin: u64, seqs: [u64], tail: u64, codes: Codes, mut b_io: bgzip.bits.Writer, mut out: [u8]) {
+    // One lookup gives the bits to write (low 24) and how many (above).
+    let lit = [0u32; 256]
+    for i in 0..256u64 { lit[i] = codes.lit_codes[i].to_u32() | (codes.lit_lens[i].to_u32() << 24) }
+    let len = [0u32; 512]
+    for n in 3..259u64 { len[n] = length_bits(codes, n) }
+    let dist = [0u32; 32]
+    for i in 0..30u64 { dist[i] = codes.dist_codes[i].to_u32() | (codes.dist_lens[i].to_u32() << 24) }
+
+    let b = b_io
+    let at = begin
+    for i in 0..seqs.len() + 1 {
+        let s: u64 = if i < seqs.len() { seqs[i] } else { tail << 32 }
+        let stop = at + (s >> 32)
+        while at + 4 <= stop {
+            let word = std.bytes.load_u32_le(data, at)
+            let c0 = lit[(word & 255).to_u64()]
+            let c1 = lit[((word >> 8) & 255).to_u64()]
+            let c2 = lit[((word >> 16) & 255).to_u64()]
+            let c3 = lit[(word >> 24).to_u64()]
+            b.put((c0 & 0xff_ffff).to_u64(), (c0 >> 24).to_u64())
+            b.put((c1 & 0xff_ffff).to_u64(), (c1 >> 24).to_u64())
+            b.put((c2 & 0xff_ffff).to_u64(), (c2 >> 24).to_u64())
+            b.put((c3 & 0xff_ffff).to_u64(), (c3 >> 24).to_u64())
+            b.flush(mut out)
+            at += 4
+        }
+        while at < stop {
+            let c = lit[data[at].to_u64()]
+            b.put((c & 0xff_ffff).to_u64(), (c >> 24).to_u64())
+            at += 1
+        }
+        b.flush(mut out)
+        if i == seqs.len() { break }
+        let length = (s >> 16) & 511
+        let slot = (s >> 25) & 31
+        let c = len[length]
+        b.put((c & 0xff_ffff).to_u64(), (c >> 24).to_u64())
+        let d = dist[slot]
+        b.put((d & 0xff_ffff).to_u64(), (d >> 24).to_u64())
+        b.put((s & 0x7fff) + 1 - DIST_BASE[slot].to_u64(), DIST_EXTRA[slot].to_u64())
+        b.flush(mut out)
+        at += length
+    }
+    b.put(codes.lit_codes[END_OF_BLOCK].to_u64(), codes.lit_lens[END_OF_BLOCK].to_u64())
+    b.flush(mut out)
+    b_io = b
+}

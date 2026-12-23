@@ -1,0 +1,696 @@
+/// Finding matches: what each strategy remembers of the data so far.
+namespace bgzip.zstd
+
+/// Entries in a line of a row.
+priv const LANE: u64 = 15
+
+/// The furthest back a sequence can say. See `pack_seq`.
+priv const MAX_DISTANCE: u64 = (1 << 28) - 8
+
+/// Fifteen earlier positions, all in one line of the caches because each row is far from the last.
+/// Entry `i` has a byte of its hash in byte `i`, to compare all at once, and the low three bytes of
+/// its position from byte `16 + 3 * i`. Byte 15 of a row's first line says which entry is the
+/// newest. Older ones follow it, wrapping around.
+@align(64)
+@derive(Copy)
+priv struct Line { b: [u8; 64] }
+
+priv const NEWEST: u64 = 15
+
+/// A byte that means nothing. See `call_row`.
+priv const SPARE: u64 = 63
+
+/// How many positions ahead `call_row` works.
+priv const AHEAD: u64 = 8
+
+/// The furthest back `Row` looks. Any further and three bytes couldn't tell an old position from a new one.
+priv const ROW_REACH: u64 = (1 << 24) - (1 << 16)
+
+pub struct Finder {
+    priv params: Params
+    priv window: u64
+    /// `Fast` and `Double`: the last position seen for each hash. 0 stands for "none" but needs
+    /// no special care, because every candidate's bytes are compared anyway.
+    priv heads: Vec<u32>
+    /// `Row`: groups of positions with the same hash, each `row_lanes` lines.
+    priv lines: Vec<Line>
+    /// The first position `Row` hasn't entered yet.
+    priv next: u64
+    /// The two offsets used last.
+    priv rep0: u64
+    priv rep1: u64
+}
+
+@overflow(wrap)
+pub fn Finder.new(params: Params) -> Finder {
+    let heads: u64 = match params.strategy {
+        .Fast => 1u64 << params.hash_log,
+        .Double => (1u64 << params.hash_log) + (1u64 << params.short_log),
+        .Row => 0,
+    }
+    let lines: u64 = if params.strategy is .Row { (1u64 << params.hash_log) / 16 } else { 0 }
+    Finder {
+        params, window: std.num.min<u64>(1u64 << params.window_log, if params.strategy is .Row { ROW_REACH } else { MAX_DISTANCE }), heads: std.Vec.filled<u32>(heads, 0),
+        lines: std.Vec.filled<Line>(lines, Line { b: [0; 64] }), next: 0, rep0: 1, rep1: 4,
+    }
+}
+
+@overflow(wrap)
+priv fn row_lanes(p: Params) -> u64 { if p.search_log <= 4 { 1 } else if p.search_log == 5 { 2 } else { 4 } }
+
+/// Bits of hash that say which row an entry goes to, and 8 more to keep with it.
+@overflow(wrap)
+priv fn row_bits(p: Params) -> u64 { p.hash_log - (16 * row_lanes(p)).trailing_zeros() + 8 }
+
+/// Forget everything, then remember the part of the window before `start`.
+@overflow(wrap)
+pub fn Finder.begin(mut f: Finder, data: [u8], start: u64, end: u64) {
+    std.slice.fill(mut f.heads.view_of_mut(), 0)
+    std.slice.fill(mut f.lines.view_of_mut(), Line { b: [0; 64] })
+    f.rep0 = 1
+    f.rep1 = 4
+    let from = start - std.num.min<u64>(start, f.window)
+    f.next = from
+    if start < 16 || end < 16 { return }
+    let p = f.params
+    match p.strategy {
+        .Fast => {
+            let heads = f.heads.view_of_mut()
+            let shift = 64 - 8 * p.min_match
+            let at = from
+            while at + 8 <= start { heads[hash_at(data, at, shift, p.hash_log)] = at.to_u32(); at += 3 }
+        }
+        .Double => {
+            let heads = f.heads.view_of_mut()
+            let shift = 64 - 8 * p.min_match
+            let short = 1u64 << p.hash_log
+            let room: u64 = if data.len() <= NARROW { 24 } else { 32 }
+            let at = from
+            while at + 8 <= start {
+                let mixed = mix(data, at)
+                enter_at(mut heads, 0, mixed, 0, p.hash_log, at, room)
+                enter_at(mut heads, short, mixed, shift, p.short_log, at, room)
+                at += 3
+            }
+        }
+        .Row => { f.enter(data, start - 8) }
+    }
+}
+
+/// Hash the low bytes of the word at `at`: `shift` drops the rest off its top.
+@inline(always)
+@overflow(wrap)
+priv fn hash_at(data: [u8], at: u64, shift: u64, bits: u64) -> u64 { hash_word(std.bytes.load_u64_le(data, at), shift, bits) }
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_word(word: u64, shift: u64, bits: u64) -> u64 { ((word << (shift & 63)) * 0xCF1B_BCDC_B7A5_6463) >> ((64 - bits) & 63) }
+
+/// Split `data[from..to]` into sequences and literals. `long` has matches found beforehand, with
+/// places that count from `base`.
+@overflow(wrap)
+pub fn Finder.parse(mut f: Finder, data: [u8], from: u64, to: u64, long: [Long], base: u64, mut block: Block) {
+    block.count = 0
+    block.lit_count = 0
+    let anchor = from
+    if long.len() > 0 {
+        // Matches are in order, and one may reach into the next block.
+        let k = std.slice.partition_point(long, |m| base + m.at + m.length <= from)
+        while k < long.len() {
+            let at = std.num.max<u64>(base + long[k].at, from)
+            let end = std.num.min<u64>(base + long[k].at + long[k].length, to)
+            if at >= to { break }
+            if end - at >= LONG_LEAST / 2 {
+                anchor = f.parse_part(data, anchor, at, mut block)
+                emit(mut block, data, anchor, at, end - at, long[k].distance)
+                anchor = end
+            }
+            k += 1
+        }
+    }
+    anchor = f.parse_part(data, anchor, to, mut block)
+    let rest = to - anchor
+    let at = block.lit_count
+    let lits = block.lits.view_of_mut()
+    let _ = std.slice.copy_bytes(mut lits[at..at + rest], data[anchor..to])
+    block.lit_count = at + rest
+}
+
+/// Find matches in `data[from..to]` alone. Returns where the literals after the last one start.
+@overflow(wrap)
+priv fn Finder.parse_part(mut f: Finder, data: [u8], from: u64, to: u64, mut block: Block) -> u64 {
+    // Recent offsets and hashes need something before the first position.
+    let start = std.num.max<u64>(from, 8)
+    if to <= start + 16 { return from }
+    match f.params.strategy {
+        .Fast => parse_fast(mut f, data, from, start, to, mut block),
+        .Double => parse_double(mut f, data, from, start, to, mut block),
+        .Row => parse_lazy(mut f, data, from, start, to, mut block),
+    }
+}
+
+/// Add a sequence: the literals `data[anchor..at]`, then a match.
+@inline(always)
+@overflow(wrap)
+priv fn emit(mut block: Block, data: [u8], anchor: u64, at: u64, length: u64, distance: u64) {
+    let n = at - anchor
+    let to = block.lit_count
+    let lits = block.lits.view_of_mut()
+    if n <= 16 && anchor + 16 <= data.len() {
+        std.simd.u8x16.store(std.simd.u8x16.load(data, anchor), mut lits, to)
+    } else {
+        let _ = std.slice.copy_bytes(mut lits[to..to + n], data[anchor..at])
+    }
+    block.lit_count = to + n
+    block.seqs[block.count] = pack_seq(n, length, distance)
+    block.count += 1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn same4(data: [u8], a: u64, b: u64) -> bool { std.bytes.load_u32_le(data, a) == std.bytes.load_u32_le(data, b) }
+
+/// How many bytes match at `at` and `distance` before it, up to `end`. The first `known` do.
+@inline(always)
+@overflow(wrap)
+priv fn match_length(data: [u8], at: u64, distance: u64, known: u64, end: u64) -> u64 {
+    bgzip.copy.match_end(data, at + known, distance, end) - at
+}
+
+/// How far a match at `at` extends backwards, to `anchor` at most.
+@inline(always)
+@overflow(wrap)
+priv fn match_back(data: [u8], at: u64, distance: u64, anchor: u64) -> u64 {
+    let n: u64 = 0
+    while at - n > anchor && at - n > distance && data[at - n - 1] == data[at - n - 1 - distance] { n += 1 }
+    n
+}
+
+priv const NOWHERE: u64 = 0
+
+/// Levels 1 and 2: one hash table, a two-position pipeline, and strides that grow where nothing
+/// matches. Returns where the trailing literals start.
+@inline(never)
+@overflow(wrap)
+priv fn parse_fast(mut f: Finder, data: [u8], from: u64, start: u64, end: u64, mut block: Block) -> u64 {
+    let heads = f.heads.view_of_mut()
+    let bits = f.params.hash_log
+    let shift = 64 - 8 * f.params.min_match
+    let window = f.window
+    let stop = end - 8
+    let rep0 = f.rep0
+    let rep1 = f.rep1
+    let anchor = from
+    let ip = start
+    loop {
+        let step: u64 = 2
+        let widen = ip + 256
+        let ip1 = ip + 1
+        let ip2 = ip + step
+        if ip2 + 1 > stop { break }
+        let h0 = hash_at(data, ip, shift, bits)
+        let h1 = hash_at(data, ip1, shift, bits)
+        let found = NOWHERE
+        let distance: u64 = 0
+        loop {
+            let old = heads[h0].to_u64()
+            heads[h0] = ip.to_u32()
+            if same4(data, ip2, ip2 - rep0) {
+                found = ip2
+                distance = rep0
+                break
+            }
+            if same4(data, ip, old) && ip - old <= window {
+                found = ip
+                distance = ip - old
+                break
+            }
+            old = heads[h1].to_u64()
+            heads[h1] = ip1.to_u32()
+            let h2 = hash_at(data, ip2, shift, bits)
+            if same4(data, ip1, old) && ip1 - old <= window {
+                found = ip1
+                distance = ip1 - old
+                ip = ip1
+                ip1 = ip2
+                h1 = h2
+                break
+            }
+            ip = ip2
+            h0 = h2
+            ip1 = ip + 1
+            ip2 = ip + step
+            if ip2 >= widen { step += 1; widen += 256 }
+            if ip2 + 1 > stop { break }
+            h1 = hash_at(data, ip1, shift, bits)
+        }
+        if found == NOWHERE { break }
+        // With a longer stride `ip1` may lie past the match, where the search would find itself.
+        if step <= 4 { heads[h1] = ip1.to_u32() }
+        let back = match_back(data, found, distance, anchor)
+        let at = found - back
+        let length = match_length(data, at, distance, back + 4, end)
+        if distance != rep0 { rep1 = rep0; rep0 = distance }
+        emit(mut block, data, anchor, at, length, distance)
+        let mark = ip + 2
+        ip = at + length
+        anchor = ip
+        if ip > stop { break }
+        heads[hash_at(data, mark, shift, bits)] = mark.to_u32()
+        heads[hash_at(data, ip - 2, shift, bits)] = (ip - 2).to_u32()
+        while ip <= stop && same4(data, ip, ip - rep1) {
+            let n = match_length(data, ip, rep1, 4, end)
+            let swap = rep1
+            rep1 = rep0
+            rep0 = swap
+            heads[hash_at(data, ip, shift, bits)] = ip.to_u32()
+            emit(mut block, data, ip, ip, n, rep0)
+            ip += n
+            anchor = ip
+        }
+    }
+    f.rep0 = rep0
+    f.rep1 = rep1
+    anchor
+}
+
+/// Levels 3 and 4: one table finds matches of 8 bytes and more, another short ones.
+///
+/// Up to `NARROW` bytes, an entry has eight more bits of its hash above its position. They tell nearly
+/// always whether the bytes there are the same, without having to wait for them: they may be far away
+/// from the caches.
+@inline(never)
+@overflow(wrap)
+priv fn parse_double(mut f: Finder, data: [u8], from: u64, start: u64, end: u64, mut block: Block) -> u64 {
+    let p = f.params
+    if data.len() > NARROW { return parse_double_in(mut f, data, from, start, end, mut block, 32, p.hash_log, p.short_log, p.min_match) }
+    // Numbers that are known beforehand don't need registers.
+    if p.hash_log == 17 && p.short_log == 15 && p.min_match == 5 { return parse_double_in(mut f, data, from, start, end, mut block, 24, 17, 15, 5) }
+    parse_double_in(mut f, data, from, start, end, mut block, 24, p.hash_log, p.short_log, p.min_match)
+}
+
+/// The most bytes whose positions leave room for `TAG` bits in an entry.
+priv const NARROW: u64 = 1 << 24
+priv const TAG: u64 = 8
+
+/// Multiplied like this, a word gives the hashes of all of it and of its first bytes: see `part`.
+@inline(always)
+@overflow(wrap)
+priv fn mix(data: [u8], at: u64) -> u64 { std.bytes.load_u64_le(data, at) * 0xCF1B_BCDC_B7A5_6463 }
+
+/// The top `bits` bits of a mixed word, after dropping `shift` bits. What was dropped comes from the word's
+/// last bytes alone.
+@inline(always)
+@overflow(wrap)
+priv fn part(mixed: u64, shift: u64, bits: u64) -> u64 { (mixed << (shift & 63)) >> ((64 - bits) & 63) }
+
+/// An entry for the position `at` with a hash whose tag follows `bits` bits of its place. `room` is how
+/// many bits an entry has for the position: 24, or 32 without a tag.
+@inline(always)
+@overflow(wrap)
+priv fn entry_for(at: u64, mixed: u64, shift: u64, bits: u64, room: u64) -> u32 {
+    if room == 32 { return at.to_u32() }
+    at.to_u32() | (part(mixed, shift, bits + TAG) << 24).to_u32()
+}
+
+/// Whether two entries have the same tag. They do if there are none.
+@inline(always)
+@overflow(wrap)
+priv fn alike(a: u32, b: u32, room: u64) -> bool { room == 32 || (a ^ b) < (1u32 << 24) }
+
+@inline(always)
+@overflow(wrap)
+priv fn place_of(entry: u32, room: u64) -> u64 { if room == 32 { entry.to_u64() } else { (entry & 0xff_ffff).to_u64() } }
+
+@inline(always)
+@overflow(wrap)
+priv fn enter_at(mut heads: [u32], base: u64, mixed: u64, shift: u64, bits: u64, at: u64, room: u64) { heads[base + part(mixed, shift, bits)] = entry_for(at, mixed, shift, bits, room) }
+
+/// Where the next match is.
+@derive(Copy)
+priv struct Found {
+    /// The match, or `NOWHERE`, how far back it goes and how many bytes are known to be the same.
+    at: u64
+    distance: u64
+    known: u64
+    /// The position that was looked at last, and the one after it.
+    ip: u64
+    ip1: u64
+}
+
+/// Look for a match from `start` on, up to `stop`, and enter the positions on the way. Strides grow with the
+/// distance from `origin` if `grow`, or else they are 1.
+@inline(always)
+@overflow(wrap)
+priv fn scan(
+    mut heads: [u32], data: [u8], start: u64, stop: u64, origin: u64, grow: bool, rep: u64, window: u64, room: u64, long_log: u64, short_log: u64, least: u64,
+) -> Found {
+    let short = 1u64 << long_log
+    let shift = 64 - 8 * least
+    let ip = start
+    let ip1 = if grow { start + 1 + ((start - origin) >> 8) } else { start + 1 }
+    let mixed = mix(data, ip)
+    let old_long = heads[part(mixed, 0, long_log)]
+    while ip1 <= stop {
+        let hs = short + part(mixed, shift, short_log)
+        let old_short = heads[hs]
+        let new_long = entry_for(ip, mixed, 0, long_log, room)
+        let new_short = entry_for(ip, mixed, shift, short_log, room)
+        heads[part(mixed, 0, long_log)] = new_long
+        heads[hs] = new_short
+        let mixed1 = mix(data, ip1)
+        let next_long = heads[part(mixed1, 0, long_log)]
+        // It never goes back further than there are bytes, and this says so.
+        if std.bytes.load_u32_le(data, std.num.min<u64>(ip + 1 - rep, ip1)) == std.bytes.load_u32_le(data, ip + 1) {
+            return Found { at: ip + 1, distance: rep, known: 4, ip, ip1 }
+        }
+        if room == 32 || std.num.min<u32>(old_long ^ new_long, old_short ^ new_short) < (1u32 << 24) {
+            let word = std.bytes.load_u64_le(data, ip)
+            // Whether it's near enough is harder to predict, so ask that last.
+            if alike(old_long, new_long, room) {
+                let old = place_of(old_long, room)
+                if std.bytes.load_u64_le(data, old) == word && ip - old <= window { return Found { at: ip, distance: ip - old, known: 8, ip, ip1 } }
+            }
+            if alike(old_short, new_short, room) {
+                let old = place_of(old_short, room)
+                if std.bytes.load_u32_le(data, old) == word.to_u32() && ip - old <= window {
+                    // A long match one step on usually beats a short one here.
+                    if alike(next_long, entry_for(0, mixed1, 0, long_log, room), room) {
+                        let next = place_of(next_long, room)
+                        if std.bytes.load_u64_le(data, next) == std.bytes.load_u64_le(data, ip1) && ip1 - next <= window {
+                            return Found { at: ip1, distance: ip1 - next, known: 8, ip, ip1 }
+                        }
+                    }
+                    return Found { at: ip, distance: ip - old, known: 4, ip, ip1 }
+                }
+            }
+        }
+        ip = ip1
+        ip1 += if grow { 1 + ((ip1 - origin) >> 8) } else { 1 }
+        mixed = mixed1
+        old_long = next_long
+    }
+    Found { at: NOWHERE, distance: 0, known: 0, ip, ip1 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn parse_double_in(
+    mut f: Finder, whole: [u8], from: u64, start: u64, end: u64, mut block: Block, room: u64, long_log: u64, short_log: u64, least: u64,
+) -> u64 {
+    let heads = f.heads.view_of_mut()
+    let short = 1u64 << long_log
+    let shift = 64 - 8 * least
+    // Said once here, this needn't be asked for each entry and each word.
+    if heads.len() != short + (1u64 << short_log) || end > whole.len() || end < 16 { return from }
+    let data = whole[0..end]
+    let stop = data.len() - 8
+    let window = f.window
+    let rep0 = f.rep0
+    let rep1 = f.rep1
+    let anchor = from
+    let ip = start
+    while ip < stop {
+        // Nearly all matches come soon. The first loop has fewer things to keep in mind.
+        let origin = ip
+        let next = scan(mut heads, data, ip, std.num.min<u64>(stop, ip + 256), origin, false, rep0, window, room, long_log, short_log, least)
+        if next.at == NOWHERE {
+            if next.ip >= stop { break }
+            next = scan(mut heads, data, next.ip, stop, origin, true, rep0, window, room, long_log, short_log, least)
+            if next.at == NOWHERE { break }
+        }
+        let distance = next.distance
+        ip = next.ip
+        if next.ip1 - ip < 4 { enter_at(mut heads, 0, mix(data, next.ip1), 0, long_log, next.ip1, room) }
+        let back = match_back(data, next.at, distance, anchor)
+        let at = next.at - back
+        let length = match_length(data, at, distance, back + next.known, end)
+        if distance != rep0 { rep1 = rep0; rep0 = distance }
+        emit(mut block, data, anchor, at, length, distance)
+        let mark = ip + 2
+        ip = at + length
+        anchor = ip
+        if ip > stop { break }
+        let mixed = mix(data, mark)
+        enter_at(mut heads, 0, mixed, 0, long_log, mark, room)
+        enter_at(mut heads, short, mixed, shift, short_log, mark, room)
+        enter_at(mut heads, 0, mix(data, ip - 2), 0, long_log, ip - 2, room)
+        enter_at(mut heads, short, mix(data, ip - 1), shift, short_log, ip - 1, room)
+        while ip <= stop && same4(data, ip, ip - rep1) {
+            let n = match_length(data, ip, rep1, 4, end)
+            let swap = rep1
+            rep1 = rep0
+            rep0 = swap
+            let mixed = mix(data, ip)
+            enter_at(mut heads, short, mixed, shift, short_log, ip, room)
+            enter_at(mut heads, 0, mixed, 0, long_log, ip, room)
+            emit(mut block, data, ip, ip, n, rep0)
+            ip += n
+            anchor = ip
+        }
+    }
+    f.rep0 = rep0
+    f.rep1 = rep1
+    anchor
+}
+
+/// Which line of its row an entry is in, and where in that line.
+@inline(always)
+@overflow(wrap)
+priv fn split_slot(slot: u64, lanes: u64) -> (u64, u64) { if lanes == 1 { (0, slot) } else { (slot / LANE, slot % LANE) } }
+
+/// Put `at` into its row in place of the oldest entry.
+@inline(always)
+@overflow(wrap)
+priv fn put_row(mut lines: [Line], row: u64, tag: u8, lanes: u64, at: u64) {
+    let newest = lines[row * lanes].b[NEWEST].to_u64()
+    let slot = (if newest == 0 { lanes * LANE } else { newest }) - 1
+    lines[row * lanes].b[NEWEST] = slot.to_u8()
+    let (k, i) = split_slot(slot, lanes)
+    let line = row * lanes + k
+    lines[line].b[i] = tag
+    // This shares its last byte with the next entry.
+    let beside = std.bytes.load_u32_le(lines[line].b, 16 + 3 * i) & 0xff00_0000
+    std.bytes.store_u32_le_slice(mut lines[line].b, 16 + 3 * i, beside | (at.to_u32() & 0xff_ffff))
+}
+
+/// Have the row of a position further on brought into the fastest cache, by writing where it doesn't
+/// matter. The processor goes on with other work meanwhile, which it wouldn't after a load.
+@inline(always)
+@overflow(wrap)
+priv fn call_row(mut lines: [Line], data: [u8], at: u64, lanes: u64, bits: u64, shift: u64) {
+    if AHEAD == 0 || at + AHEAD + 8 > data.len() { return }
+    let row = hash_at(data, at + AHEAD, shift, bits) >> 8
+    for k in 0..lanes { lines[row * lanes + k].b[SPARE] = 0 }
+}
+
+/// Enter every position before `to` that isn't in a row yet. Only the ends of a long stretch
+/// are worth it.
+@inline(never)
+@overflow(wrap)
+pub fn Finder.enter(mut f: Finder, data: [u8], to: u64) {
+    if to > data.len() - 8 { return }
+    let at = f.next
+    if to > at + 384 && at != 0 {
+        f.enter_all(data, at, at + 96)
+        at = to - 32
+    }
+    f.enter_all(data, at, to)
+    f.next = std.num.max<u64>(to, f.next)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Finder.enter_all(mut f: Finder, data: [u8], from: u64, to: u64) {
+    let bits = row_bits(f.params)
+    let shift = 64 - 8 * f.params.min_match
+    let lanes = row_lanes(f.params)
+    let lines = f.lines.view_of_mut()
+    if lanes == 1 { enter_rows(mut lines, data, from, to, 1, bits, shift) } else { enter_rows(mut lines, data, from, to, lanes, bits, shift) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn enter_rows(mut lines: [Line], data: [u8], from: u64, to: u64, lanes: u64, bits: u64, shift: u64) {
+    for at in from..to {
+        call_row(mut lines, data, at, lanes, bits, shift)
+        let h = hash_at(data, at, shift, bits)
+        put_row(mut lines, h >> 8, (h & 255).to_u8(), lanes, at)
+    }
+}
+
+@derive(Copy)
+priv struct Hit { length: u64, distance: u64 }
+
+/// Enter `at` and return the longest match for it among its row's entries, if one is longer
+/// than `best`, which is at least 3.
+@inline(always)
+priv fn search(mut f: Finder, data: [u8], at: u64, end: u64, best: u64, lanes: u64, bits: u64, shift: u64) -> Hit {
+    match lanes {
+        1 => search_1(mut f, data, at, end, best, bits, shift),
+        2 => search_2(mut f, data, at, end, best, bits, shift),
+        _ => search_4(mut f, data, at, end, best, bits, shift),
+    }
+}
+
+@inline(never)
+priv fn search_1(mut f: Finder, data: [u8], at: u64, end: u64, best: u64, bits: u64, shift: u64) -> Hit {
+    row_search(mut f, data, at, end, best, 1, bits, shift)
+}
+
+@inline(never)
+priv fn search_2(mut f: Finder, data: [u8], at: u64, end: u64, best: u64, bits: u64, shift: u64) -> Hit {
+    row_search(mut f, data, at, end, best, 2, bits, shift)
+}
+
+@inline(never)
+priv fn search_4(mut f: Finder, data: [u8], at: u64, end: u64, best: u64, bits: u64, shift: u64) -> Hit {
+    row_search(mut f, data, at, end, best, 4, bits, shift)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn row_search(mut f: Finder, data: [u8], at: u64, end: u64, best: u64, lanes: u64, bits: u64, shift: u64) -> Hit {
+    if f.next < at { f.enter(data, at) }
+    let lines = f.lines.view_of_mut()
+    let window = f.window
+    call_row(mut lines, data, at, lanes, bits, shift)
+    let h = hash_at(data, at, shift, bits)
+    let row = h >> 8
+    let tag = (h & 255).to_u8()
+    let want = std.simd.u8x16.splat(tag)
+    let entries = lanes * LANE
+    let mask: u64 = 0
+    for k in 0..lanes {
+        let hits: u32 = (std.simd.u8x16.load(lines[row * lanes + k].b, 0) == want).bitmask()
+        mask |= (hits & 0x7fff).to_u64() << (LANE * k)
+    }
+    let newest = lines[row * lanes].b[NEWEST].to_u64()
+    // Rotate so that bit 0 is the newest entry.
+    mask = ((mask >> newest) | (mask << (entries - newest))) & ((1u64 << entries) - 1)
+    // The length of the best match in the upper half, its position in the lower. The larger of two
+    // is the longer one, and of the same length the nearer one.
+    let none = best << 32 | 0xffff_ffff
+    let found = none
+    let tries = 1u64 << f.params.search_log
+    while mask != 0 && tries > 0 {
+        let slot = newest + mask.trailing_zeros()
+        slot = if slot >= entries { slot - entries } else { slot }
+        mask &= mask - 1
+        tries -= 1
+        let (k, i) = split_slot(slot, lanes)
+        let low = std.bytes.load_u32_le(lines[row * lanes + k].b, 16 + 3 * i).to_u64()
+        let distance = (at - low) & 0xff_ffff
+        // 0 is `at` itself, which wraps to more than any window.
+        if distance - 1 >= window { break }
+        let old = at - distance
+        let tail = at + (found >> 32) - 3
+        if tail + 4 > end { break }
+        if !same4(data, tail, tail - distance) { continue }
+        let n = match_length(data, at, distance, 0, end)
+        found = std.num.max<u64>(found, n << 32 | old)
+    }
+    if f.next == at {
+        put_row(mut lines, row, tag, lanes, at)
+        f.next = at + 1
+    }
+    if found == none { Hit { length: best, distance: 0 } } else { Hit { length: found >> 32, distance: at - (found & 0xffff_ffff) } }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn log2(n: u64) -> i64 { 63 - (n | 1).leading_zeros().to_i64() }
+
+/// What an offset costs, in the units of `parse_lazy`'s gains: one that was just used is free.
+@inline(always)
+@overflow(wrap)
+priv fn offset_cost(distance: u64, rep0: u64) -> i64 { if distance == rep0 { 0 } else { log2(distance + 3) } }
+
+/// Levels 5 and up: before taking a match, see whether one or two positions on offer a better one.
+@inline(never)
+@overflow(wrap)
+priv fn parse_lazy(mut f: Finder, data: [u8], from: u64, start: u64, end: u64, mut block: Block) -> u64 {
+    let lanes = row_lanes(f.params)
+    let bits = row_bits(f.params)
+    let shift = 64 - 8 * f.params.min_match
+    let lazy = f.params.lazy
+    let stop = end - 16
+    let rep0 = f.rep0
+    let rep1 = f.rep1
+    let anchor = from
+    let ip = start
+    while ip < stop {
+        let length: u64 = 0
+        let distance: u64 = 0
+        let at = ip + 1
+        if same4(data, ip + 1, ip + 1 - rep0) {
+            length = match_length(data, ip + 1, rep0, 4, end)
+            distance = rep0
+        }
+        if length == 0 || lazy > 0 {
+            let hit = search(mut f, data, ip, end, std.num.max<u64>(length, 3), lanes, bits, shift)
+            if hit.distance != 0 {
+                length = hit.length
+                distance = hit.distance
+                at = ip
+            }
+        }
+        if length < 4 {
+            ip += ((ip - anchor) >> 8) + 1
+            continue
+        }
+        let looks = lazy
+        while looks > 0 && ip + 1 < stop {
+            ip += 1
+            // The second look has a longer way to go, so it must promise more.
+            let second = looks == 1 && lazy == 2
+            let better = false
+            let cost = offset_cost(distance, rep0)
+            if same4(data, ip, ip - rep0) && distance != 0 {
+                let n = match_length(data, ip, rep0, 4, end)
+                let weight: i64 = if second { 4 } else { 3 }
+                if n.to_i64() * weight > length.to_i64() * weight - cost + 1 {
+                    length = n
+                    distance = rep0
+                    at = ip
+                    cost = 0
+                }
+            }
+            // Only a match longer than `least` can be worth more than what's found so far.
+            let bar = length.to_i64() * 4 - cost + (if second { 7 } else { 4 })
+            let least = std.num.max<i64>(bar / 4, 3).to_u64()
+            let hit = search(mut f, data, ip, end, least, lanes, bits, shift)
+            if hit.distance != 0 {
+                if hit.length.to_i64() * 4 - offset_cost(hit.distance, 0) > bar {
+                    length = hit.length
+                    distance = hit.distance
+                    at = ip
+                    better = true
+                }
+            }
+            looks = if better { lazy } else { looks - 1 }
+        }
+        if distance != rep0 {
+            let back = match_back(data, at, distance, anchor)
+            at -= back
+            length += back
+            rep1 = rep0
+            rep0 = distance
+        }
+        emit(mut block, data, anchor, at, length, distance)
+        ip = at + length
+        anchor = ip
+        while ip <= stop && same4(data, ip, ip - rep1) {
+            let n = match_length(data, ip, rep1, 4, end)
+            let swap = rep1
+            rep1 = rep0
+            rep0 = swap
+            emit(mut block, data, ip, ip, n, rep0)
+            ip += n
+            anchor = ip
+        }
+    }
+    f.rep0 = rep0
+    f.rep1 = rep1
+    anchor
+}

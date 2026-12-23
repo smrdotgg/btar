@@ -1,0 +1,132 @@
+/// Decoding the blocks of a frame into the caller's window.
+namespace bgzip.zstd
+
+/// What `Decoder.run` stopped for.
+@derive(Copy, Eq, Show)
+pub enum Status {
+    /// The next step isn't whole in `input`. It takes at most `MAX_INPUT` bytes.
+    NeedInput
+    /// Less than `OUT_ROOM` is left in `out`, or it's time for the pause the caller asked for.
+    NeedOutput
+    /// The frame has ended.
+    Done
+}
+
+/// Input that always holds a whole step: a block with its header, and the checksum after the last.
+pub const MAX_INPUT: u64 = 3 + MAX_BLOCK + 4
+
+/// Free output `Decoder.run` needs to decode a block.
+pub const OUT_ROOM: u64 = MAX_BLOCK + bgzip.copy.SLACK
+
+/// The output buffer a frame with this window needs.
+pub fn ring_size(window: u64) -> u64 { window + 2 * OUT_ROOM }
+
+pub struct Decoder {
+    priv tables: Tables
+    priv finished: bool
+    priv frame: FrameHeader
+    priv hash: std.hash.Xxh64
+    priv made: u64
+    priv check: bool
+}
+
+/// What one block leaves for the next, apart from the output.
+pub struct Tables {
+    priv huf: HufTable
+    priv seq: SeqTables
+    priv reps: Reps
+    priv lits: Vec<u8>
+}
+
+/// Bytes that must come before a block, so that eight can be loaded from anywhere in it.
+priv const HEADROOM: u64 = 8
+
+pub fn Decoder.new() -> Decoder {
+    Decoder {
+        tables: Tables {
+            huf: HufTable.new(), seq: SeqTables.new(), reps: Reps.new(),
+            lits: std.Vec.zeroed_u8(MAX_BLOCK + bgzip.copy.SLACK),
+        },
+        finished: true, frame: FrameHeader { len: 0, window: 0, content_size: .None, checksum: false, dictionary: 0 },
+        hash: std.hash.Xxh64.new(0), made: 0, check: true,
+    }
+}
+
+/// Get ready for the blocks after the frame header `h`. Without `check`, a checksum is passed over.
+/// The caller puts the content of a `dictionary` into the output buffer, right before the data.
+pub fn Decoder.start(mut d: Decoder, h: FrameHeader, check: bool, dictionary: Option<view Dictionary> = .None) {
+    d.tables.huf.ready = false
+    d.tables.seq.ll_log = UNSET
+    d.tables.seq.of_log = UNSET
+    d.tables.seq.ml_log = UNSET
+    d.tables.reps = Reps.new()
+    if dictionary is .Some(from) { decode_from(mut d.tables, from) }
+    d.finished = false
+    d.frame = h
+    d.check = check
+    d.hash = std.hash.Xxh64.new(0)
+    d.made = 0
+}
+
+/// Decode blocks from `input[at..]` to `out[pos..]`, moving both along, until something runs out.
+///
+/// `out` is a ring. Start a frame with `pos` at 0, or after the dictionary, and `wrapped` at 0. When less than `OUT_ROOM` is left
+/// at the end of `out`, set `wrapped` to `pos`, set `pos` to 0 and carry on: matches then find
+/// older output just before `wrapped`. `out` needs `ring_size(window)` bytes for that, besides the
+/// dictionary.
+///
+/// It also stops at the first block that ends at `pause` or later, so that a caller can use the
+/// output while it's still in cache. If it fails, the output up to `pos` is good. That leaves out the
+/// last block if the checksum after it is wrong.
+pub fn Decoder.run(
+    mut d: Decoder, input: [u8], mut at: u64, mut out: [u8], mut pos: u64, wrapped: u64, pause: u64,
+) -> Status fails { Error } {
+    while !d.finished {
+        if input.len() - at < 3 { return .NeedInput }
+        let head = input[at].to_u64() | (input[at + 1].to_u64() << 8) | (input[at + 2].to_u64() << 16)
+        let last = (head & 1) == 1
+        let kind = (head >> 1) & 3
+        let size = head >> 3
+        let block_max = std.num.min<u64>(d.frame.window, MAX_BLOCK)
+        if kind == 3 || size > block_max { fail .Corrupt }
+        let from = at + 3
+        let end = from + (if kind == 1 { 1 } else { size })
+        let next = end + (if last && d.frame.checksum { 4 } else { 0 })
+        if input.len() < next { return .NeedInput }
+        if pos >= pause || out.len() - pos < OUT_ROOM { return .NeedOutput }
+        let to = pos + size
+        match kind {
+            0 => { let _ = std.slice.copy_bytes(mut out[pos..to], input[from..end]) }
+            1 => { std.slice.fill(mut out[pos..to], input[from]) }
+            _ => { to = d.tables.block(input, from, end, block_max, mut out, pos, wrapped)? }
+        }
+        d.made += to - pos
+        let check = d.frame.checksum && d.check
+        if check { d.hash.update(out[pos..to]) }
+        if last {
+            if d.frame.content_size is .Some(n) && n != d.made { fail .Corrupt }
+            if check && (d.hash.finish() & 0xffff_ffff) != std.bytes.load_u32_le(input, end).to_u64() { fail .BadChecksum }
+            d.finished = true
+        }
+        at = next
+        pos = to
+    }
+    .Done
+}
+
+/// Decode the compressed block `input[from..to]`. Returns the new end of the output.
+priv fn Tables.block(
+    mut t: Tables, input: [u8], from: u64, to: u64, block_max: u64, mut out: [u8], pos: u64, wrapped: u64,
+) -> u64 fails { Error } {
+    if from < HEADROOM {
+        let spare = std.Vec.zeroed_u8(HEADROOM + (to - from))
+        let room = spare.view_of_mut()
+        let _ = std.slice.copy_bytes(mut room[HEADROOM..HEADROOM + (to - from)], input[from..to])
+        return t.block(spare.view_of(), HEADROOM, HEADROOM + (to - from), block_max, mut out, pos, wrapped)?
+    }
+    let (len, count) = read_literals(input[from..to], block_max, mut t.huf, mut t.lits.view_of_mut())?
+    run_sequences(
+        input, from + len, to, mut t.seq, mut t.reps, t.lits.view_of(), count, mut out, pos, wrapped,
+        pos + block_max,
+    )?
+}
