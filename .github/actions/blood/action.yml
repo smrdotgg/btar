@@ -23,8 +23,6 @@ runs:
     - if: runner.os == 'Linux'
       shell: bash
       run: |
-        # Containers bring their own.
-        command -v apt-get >/dev/null || exit 0
         . /etc/os-release
         if ! apt-cache show clang-18 >/dev/null 2>&1; then
           sudo curl -fsSL --retry 5 -o /etc/apt/keyrings/llvm.asc https://apt.llvm.org/llvm-snapshot.gpg.key

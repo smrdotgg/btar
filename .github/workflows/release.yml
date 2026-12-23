@@ -14,14 +14,18 @@ jobs:
           - { os: ubuntu-24.04, name: linux-x86_64, image: quay.io/pypa/manylinux_2_28_x86_64 }
           - { os: ubuntu-24.04-arm, name: linux-arm64, image: quay.io/pypa/manylinux_2_28_aarch64 }
     runs-on: ${{ matrix.os }}
-    # An old C library, so that the program runs on anything newer.
-    container: ${{ matrix.image }}
     timeout-minutes: 20
+    env:
+      BLOOD_CACHE_DIR: ${{ github.workspace }}/build/cache
+      BLOOD_PKG_CACHE: ${{ github.workspace }}/build/packages
     steps:
       - uses: actions/checkout@v4
-      - run: dnf install -yq clang perl-Digest-SHA
       - uses: ./.github/actions/blood
-      - run: .github/package.sh ${{ matrix.name }}
+      # Against an old C library, so that the program runs on anything newer. Blood can't fetch
+      # packages with one as old as that.
+      - run: |
+          docker run --rm -v "$PWD:$PWD" -v "$RUNNER_TEMP:$RUNNER_TEMP:ro" -w "$PWD" -e BLOOD_CACHE_DIR -e BLOOD_PKG_CACHE -e BLOOD="$(dirname "$(command -v blood)")" ${{ matrix.image }} \
+            sh -ec 'dnf install -yq clang; PATH=$BLOOD:$PATH .github/package.sh ${{ matrix.name }}'
       - uses: actions/upload-artifact@v4
         with: { name: "${{ matrix.name }}", path: dist, if-no-files-found: error }
   macos:
