@@ -1,0 +1,699 @@
+/// Archives that go on from one volume to the next, such as tapes or files of a limited size.
+namespace btar.volumes
+
+const BLOCK: u64 = 512
+/// The highest number that a volume may have.
+const MOST: u64 = 0x7fff_ffff
+
+/// What the next block of an archive belongs to.
+@derive(Copy, Eq)
+priv enum Next {
+    Header
+    /// The contents of a header of this kind.
+    Text { kind: u8 }
+    /// More about where a sparse file has data.
+    Map
+    Contents
+}
+
+/// Follows an archive from its start, to know what a volume ends in the middle of.
+pub struct Track {
+    next: Next = .Header
+    /// How much of that is still to come, with what fills up the last block of contents.
+    rest: u64 = 0
+    /// How much of the member's contents is still to come.
+    left: u64 = 0
+    /// The size of the member's file, and its name.
+    total: u64 = 0
+    name: Vec<u8> = []
+    user: Vec<u8> = []
+    group: Vec<u8> = []
+    uid: u64 = 0
+    gid: u64 = 0
+    format: btar.options.Format = .Default
+    /// Blank blocks in a row. Two are the end of the archive.
+    blank: u64 = 0
+    /// What was said about the member to come: a long name, and extended records.
+    long: Vec<u8> = []
+    records: Vec<u8> = []
+    text: Vec<u8> = []
+}
+
+/// Whether the member at hand has contents that weren't all there yet.
+priv fn Track.inside(t: Track) -> bool { t.next is .Contents }
+
+priv fn Track.over(t: Track) -> bool { t.blank >= 2 }
+
+/// Go on past `bytes`, which are whole blocks.
+priv fn Track.pass(mut t: Track, bytes: [u8]) {
+    let at: u64 = 0
+    while at < bytes.len() {
+        if t.next is .Contents {
+            let n = std.num.min<u64>(t.rest, bytes.len() - at)
+            t.rest -= n
+            t.left -= std.num.min<u64>(t.left, n)
+            if t.rest == 0 { t.next = .Header }
+            at += n
+            continue
+        }
+        t.step(bytes[at..at + BLOCK])
+        at += BLOCK
+    }
+}
+
+priv fn Track.step(mut t: Track, b: [u8]) {
+    match t.next {
+        .Header => t.header(b),
+        .Text { kind } => {
+            let n = std.num.min<u64>(t.rest, BLOCK)
+            if kind != 'g' { t.text.push_bytes(b[0..n]) }
+            t.rest -= n
+            if t.rest == 0 { t.keep(kind) }
+        }
+        .Map => if b[504] == 0 { t.begin() },
+        .Contents => {}
+    }
+}
+
+/// Take note of what a header says about the next member.
+priv fn Track.keep(mut t: Track, kind: u8) {
+    let text = std.mem.take(mut t.text)
+    if kind == 'L' { text.truncate(std.bytes.find_byte(text, 0, text.len(), 0)); t.long = text } else if kind is 'x' | 'X' { t.records = text }
+    t.next = .Header
+}
+
+/// The contents of the member at hand are next, if it has any.
+priv fn Track.begin(mut t: Track) {
+    t.rest = (t.left + BLOCK - 1) / BLOCK * BLOCK
+    t.next = if t.rest > 0 { .Contents } else { .Header }
+}
+
+priv fn Track.header(mut t: Track, h: [u8]) {
+    let some = false
+    for c in h { if c != 0 { some = true; break } }
+    if !some { t.blank += 1; return }
+    if t.over() { return }
+    t.blank = 0
+    if !btar.members.sums_up(h) { return }
+    let size = number(h[124..136])
+    let kind = h[156]
+    if kind is 'L' | 'K' | 'x' | 'X' | 'g' {
+        t.rest = size
+        t.text.clear()
+        t.next = .Text { kind }
+        if size == 0 { t.keep(kind) }
+        return
+    }
+    let gnu = std.bytes.eq(h[257..265], b"ustar  \0")
+    let posix = std.bytes.eq(h[257..263], b"ustar\0")
+    t.format = if gnu || kind == 'M' { .Gnu } else if t.records.len() > 0 { .Pax } else if posix { .Ustar } else { .V7 }
+    let name = std.mem.take(mut t.long)
+    if name.len() == 0 {
+        if posix && h[345] != 0 { name.push_bytes(text(h, 345, 155)); name.push('/') }
+        name.push_bytes(text(h, 0, 100))
+    }
+    t.user = if gnu || posix { text(h, 265, 32).to_vec() } else { [] }
+    t.group = if gnu || posix { text(h, 297, 32).to_vec() } else { [] }
+    t.uid = number(h[108..116])
+    t.gid = number(h[116..124])
+    t.total = if kind == 'M' { size + number(h[369..381]) } else if kind == 'S' { number(h[483..495]) } else { size }
+    let real: Option<u64> = .None
+    let records = std.mem.take(mut t.records)
+    let at: u64 = 0
+    while record(records, mut at) is .Some((key, value)) {
+        if std.bytes.eq(key, b"path") || std.bytes.eq(key, b"GNU.sparse.name") { name = value } else if std.bytes.eq(key, b"size") { size = decimal(value); t.total = size } else if std.bytes.eq(key, b"GNU.sparse.realsize") || std.bytes.eq(key, b"GNU.sparse.size") { real = .Some(decimal(value)) } else if std.bytes.eq(key, b"uid") { t.uid = decimal(value) } else if std.bytes.eq(key, b"gid") { t.gid = decimal(value) } else if std.bytes.eq(key, b"uname") { t.user = value } else if std.bytes.eq(key, b"gname") { t.group = value }
+    }
+    if real is .Some(n) { t.total = n }
+    t.name = name
+    t.left = if kind is '1' | '2' | '3' | '4' | '5' | '6' | 'V' { 0 } else { size }
+    if kind == 'S' && h[482] != 0 { t.next = .Map } else { t.begin() }
+}
+
+/// How much of the member's file comes before what's still to come.
+priv fn Track.offset(t: Track) -> u64 { t.total - std.num.min<u64>(t.left, t.total) }
+
+priv fn text(h: [u8], at: u64, width: u64) -> [u8] from { h } { h[at..std.bytes.find_byte(h, at, at + width, 0)] }
+
+/// A number in a header. It's 0 if there's something wrong with it.
+@overflow(wrap)
+priv fn number(f: [u8]) -> u64 {
+    let v: u64 = 0
+    if f[0] & 0x80 != 0 { for c in f[1..f.len()] { v = v << 8 | c.to_u64() }; return v }
+    for c in f { if c >= '0' && c <= '7' { v = v * 8 + (c - '0').to_u64() } else if c != ' ' || v > 0 { break } }
+    v
+}
+
+@overflow(wrap)
+priv fn decimal(d: [u8]) -> u64 {
+    let v: u64 = 0
+    for c in d { if c < '0' || c > '9' { break }; v = v * 10 + (c - '0').to_u64() }
+    v
+}
+
+/// The extended record at `at`, which moves on to the next.
+priv fn record(all: [u8], mut at: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+    let i = at
+    while i < all.len() && all[i] >= '0' && all[i] <= '9' { i += 1 }
+    if i == at || i - at > 12 { return .None }
+    let end = at + decimal(all[at..i])
+    if end > all.len() || end <= i + 1 { return .None }
+    let eq = std.bytes.find_byte(all, i + 1, end, '=')
+    if eq >= end { return .None }
+    at = end
+    .Some((all[i + 1..eq].to_vec(), all[eq + 1..end - 1].to_vec()))
+}
+
+/// What has to be known to have someone put in the next volume.
+pub struct Question {
+    number: u64
+    /// The archive's name, and how it's shown.
+    name: Vec<u8>
+    shown: Vec<u8>
+    /// The program that does it, if there's one, and its environment.
+    script: Option<Vec<u8>>
+    variables: Vec<Vec<u8>>
+    /// Whether the archive is being written.
+    writing: bool
+    /// Whether standard input is the archive.
+    busy: bool
+    restricted: bool
+}
+
+pub enum Answer {
+    Ready
+    /// The next volume and those after that have this name.
+    Named { name: Vec<u8> }
+    /// There is none.
+    Over
+}
+
+priv fn write(text: [u8]) needs { std.os.Libc } { btar.sys.write_all(2, text) ?? () }
+
+/// Say that there won't be another volume.
+priv fn give_up(q: Question, program: str, why: str) -> Answer needs { std.os.Libc } {
+    write("$program: $why\n")
+    if q.writing { write("$program: WARNING: Archive is incomplete\n") }
+    .Over
+}
+
+/// Have the next volume put in.
+pub fn ask(q: Question, name: Vec<u8>) -> Answer needs { std.os.Libc, btar.sys.Sys, btar.child.Spawn } {
+    let program = std.text.from_utf8_lossy(name)
+    if q.script is .Some(s) { return run(q, program, s) }
+    let from: i32 = 0
+    if q.busy {
+        from = try { btar.sys.Sys.openat(btar.sys.AT_FDCWD, b"/dev/tty\0", std.os.O_RDONLY | std.os.O_CLOEXEC, 0)? } catch {
+            e => return give_up(q, program, "/dev/tty: Cannot open: ${btar.sys.message(e.code)}"),
+        }
+    }
+    defer { if from != 0 { btar.sys.close(from) } }
+    loop {
+        // It rings.
+        write([7])
+        write("Prepare volume #${q.number} for ")
+        write(q.shown)
+        write(" and hit return: ")
+        let line: Vec<u8> = []
+        if !read_line(from, mut line) { return give_up(q, program, "EOF where user reply was expected") }
+        if line.len() == 0 { return .Ready }
+        match line[0] {
+            'y' | 'Y' => return .Ready,
+            '?' => {
+                write(" n name        Give a new file name for the next (and subsequent) volume(s)\n q             Abort tar\n y or newline  Continue operation\n")
+                if !q.restricted { write(" !             Spawn a subshell\n") }
+                write(" ?             Print this list\n")
+            }
+            'q' => return give_up(q, program, "No new volume; exiting.\n"),
+            'n' => {
+                let at: u64 = 1
+                while at < line.len() && (line[at] == ' ' || line[at] == 9) { at += 1 }
+                if at < line.len() { return .Named { name: line[at..line.len()].to_vec() } }
+                write("File name not specified. Try again.\n")
+            }
+            '!' => if q.restricted { write("Invalid input. Type ? for help.\n") } else {
+                let shell: Vec<u8> = std.bytes.of_str("/bin/sh\0")
+                for v in q.variables { if v.len() > 7 && std.bytes.eq(v[0..6], b"SHELL=") { shell = v[6..v.len()].to_vec() } }
+                try { let _ = btar.child.wait(btar.child.start([shell], q.variables, 0, 1)?) } catch { e => write("$program: ${btar.sys.message(e.code)}\n") }
+            },
+            _ => write("Invalid input. Type ? for help.\n"),
+        }
+    }
+}
+
+/// Read a line, without its end. False if there's none.
+priv fn read_line(from: i32, mut line: Vec<u8>) -> bool needs { std.os.Libc } {
+    loop {
+        let c: [u8; 1] = [0]
+        let got = try { std.os.Libc.read(from, mut c)? } catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
+        if got == 0 { return line.len() > 0 }
+        if c[0] == '\n' { return true }
+        line.push(c[0])
+    }
+}
+
+/// Have a program put in the next volume. It may give the volume a name.
+priv fn run(q: Question, program: str, script: Vec<u8>) -> Answer needs { std.os.Libc, btar.sys.Sys, btar.child.Spawn } {
+    let said: Vec<u8> = []
+    let end: btar.child.End = .Status { code: 127 }
+    try {
+        let (from, to) = btar.child.pipe()?
+        btar.child.pass_on(to)
+        let variables: Vec<Vec<u8>> = []
+        for v in q.variables { variables.push(v.clone()) }
+        variables.push(btar.child.variable(b"TAR_FD", std.bytes.of_str("$to")))
+        let pid = try btar.child.start([std.bytes.of_str("/bin/sh\0"), std.bytes.of_str("-c\0"), btar.sys.cpath(script)], variables, 0, 1)
+        btar.sys.close(to)
+        if pid is .Ok(p) {
+            said = btar.sys.read_all(from) ?? []
+            end = btar.child.wait(p)
+        }
+        btar.sys.close(from)
+    } catch { std.os.Errno { .. } => {} }
+    if !(end is .Status { code: 0 }) {
+        write("$program: ‘${std.text.from_utf8_lossy(script)}’ command failed\n")
+        return .Over
+    }
+    said.truncate(std.bytes.find_byte(said, 0, said.len(), '\n'))
+    if said.len() > 0 { .Named { name: said } } else { .Ready }
+}
+
+/// The volumes of an archive, and which one is in use.
+pub struct Shelf {
+    names: Vec<Vec<u8>>
+    at: u64 = 0
+    /// Whether each name had its turn, so that volumes have to be changed by someone.
+    around: bool = false
+    /// The number of this volume in the archive, and that among all volumes ever.
+    count: u64 = 1
+    number: u64
+    file: Option<Vec<u8>>
+    script: Option<Vec<u8>>
+    variables: Vec<Vec<u8>>
+    flags: i32
+    writing: bool
+    restricted: bool
+}
+
+pub fn Shelf.new(o: btar.options.Options, writing: bool) -> Shelf needs { btar.report.Report, btar.sys.Sys, std.os.Libc, std.sys.Env } fails { btar.report.Stop } {
+    let names = o.archives.clone()
+    if names.len() == 0 { names.push([45]) }
+    let variables = btar.child.environment()
+    variables.push(btar.child.variable(b"TAR_VERSION", b"1.35"))
+    variables.push(btar.child.variable(b"TAR_BLOCKING_FACTOR", std.bytes.of_str("${o.blocking}")))
+    variables.push(btar.child.variable(b"TAR_SUBCOMMAND", std.bytes.of_str(btar.args.letter(o.mode))))
+    Shelf {
+        names, number: read_number(o)?, file: o.volno_file.clone(), script: o.info_script.clone(), variables, restricted: o.restricted, writing,
+        flags: std.os.O_CLOEXEC | (if writing { std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC } else { std.os.O_RDONLY }),
+    }
+}
+
+/// Open the next volume. If it's `another` one because the last wasn't the right one, it has the same
+/// number as that.
+priv fn Shelf.next(mut s: Shelf, another: bool, format: btar.options.Format) -> i32 needs { btar.report.Report, btar.sys.Sys } fails { btar.report.Stop } {
+    if !another {
+        s.number += 1
+        s.count += 1
+        if s.number > MOST { fail btar.report.fatal(b"Volume number overflow") }
+    }
+    // The one before is what they're asked about.
+    let last = s.at
+    s.at += 1
+    if s.at == s.names.len() { s.at = 0; s.around = true }
+    let asking = s.around
+    loop {
+        if asking {
+            let shown = std.bytes.Bytes.new()
+            btar.report.Report.push_quoted(mut shown, s.names[s.at])
+            let variables: Vec<Vec<u8>> = []
+            if s.script.is_some() {
+                variables = s.variables.clone()
+                variables.push(btar.child.variable(b"TAR_ARCHIVE", s.names[s.at]))
+                variables.push(btar.child.variable(b"TAR_VOLUME", std.bytes.of_str("${s.number}")))
+                variables.push(btar.child.variable(b"TAR_FORMAT", std.bytes.of_str(btar.options.format_name(format))))
+            } else { variables = s.variables.clone() }
+            let q = Question { number: s.number, name: s.names[s.at].clone(), shown: shown.view_of().to_vec(), script: s.script.clone(), variables, writing: s.writing, busy: !s.writing && std.bytes.eq(s.names[last], b"-"), restricted: s.restricted }
+            match btar.report.Report.change(q) {
+                .Ready => {}
+                .Named { name } => s.names[s.at] = name,
+                .Over => fail btar.report.gone(),
+            }
+        }
+        if std.bytes.eq(s.names[s.at], b"-") { return if s.writing { 1 } else { 0 } }
+        let failed = try { return btar.sys.Sys.openat(btar.sys.AT_FDCWD, btar.sys.cpath(s.names[s.at]), s.flags, 0o666)? } catch { e => e }
+        btar.report.note(btar.report.about(s.names[s.at], ": Warning: Cannot open: ${btar.sys.message(failed.code)}").view_of())
+        asking = true
+    }
+}
+
+/// The number of the first volume, from the file that keeps it.
+pub fn read_number(o: btar.options.Options) -> u64 needs { btar.report.Report, btar.sys.Sys, std.os.Libc } fails { btar.report.Stop } {
+    let .Some(name) = o.volno_file else { return 1 }
+    let text: Vec<u8> = try { btar.sys.read_file(name)? } catch {
+        e => {
+            if e.code == std.os.ENOENT { return 1 }
+            if e.code != std.os.EISDIR { btar.report.cannot("open", name, e); fail btar.report.gone() }
+            []
+        }
+    }
+    let i: u64 = 0
+    while i < text.len() && (text[i] == ' ' || text[i] >= 9 && text[i] <= 13) { i += 1 }
+    let from = i
+    let n: u64 = 0
+    while i < text.len() && text[i] >= '0' && text[i] <= '9' && n <= MOST { n = n * 10 + (text[i] - '0').to_u64(); i += 1 }
+    if i == from || n > MOST { fail btar.report.fatal(btar.report.about(name, ": contains invalid volume number").view_of()) }
+    n
+}
+
+/// Keep the number of the last volume.
+pub fn save_number(file: Option<Vec<u8>>, number: u64) needs { btar.report.Report, btar.sys.Sys, std.os.Libc } {
+    let .Some(name) = file else { return }
+    let fd = try { btar.sys.Sys.openat(btar.sys.AT_FDCWD, btar.sys.cpath(name), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC, 0o666)? } catch {
+        e => { btar.report.cannot("open", name, e); return }
+    }
+    try { btar.sys.write_all(fd, "$number\n")? } catch { e => btar.report.cannot("write", name, e) }
+    btar.sys.close(fd)
+}
+
+/// The label of volume `n`.
+pub fn label(name: Vec<u8>, n: u64) -> Vec<u8> {
+    let out = name.clone()
+    out.push_bytes(" Volume $n")
+    out
+}
+
+/// `label` without what makes it one of several.
+pub fn plain(name: Vec<u8>) -> Vec<u8> {
+    let i = name.len()
+    while i > 0 && name[i - 1] >= '0' && name[i - 1] <= '9' { i -= 1 }
+    if i == name.len() || i < 8 || !std.bytes.eq(name[i - 8..i], b" Volume ") { return name.clone() }
+    name[0..i - 8].to_vec()
+}
+
+/// Cuts an archive into volumes.
+pub struct Writer {
+    shelf: Shelf
+    track: Track = Track {}
+    pub fd: i32
+    record: u64
+    /// How much goes on a volume, or 0 if that's for the device to say, and how much is there.
+    length: u64
+    used: u64 = 0
+    /// What wasn't written yet, from `start` on. The first `extra` bytes are only about the volume.
+    waiting: Vec<u8> = []
+    start: u64 = 0
+    extra: u64 = 0
+    /// How much was written on all of them.
+    pub total: u64 = 0
+    /// What headers are made with.
+    pub header: Option<btar.header.Writer> = .None
+    pub label: Option<Vec<u8>> = .None
+    pub temporary: str = "/tmp"
+    /// When that was.
+    pub began: btar.dates.Time = btar.dates.Time { sec: 0 }
+    /// Global headers so far.
+    pub globals: u64 = 0
+    /// How labels are shown, if they are.
+    verbose: bool
+    lister: btar.listing.Lister
+}
+
+pub bundle Spreading = { btar.report.Report, btar.sys.Sys, std.os.Libc }
+
+pub fn Writer.new(o: btar.options.Options) -> Writer needs { Spreading, std.sys.Env } fails { btar.report.Stop } {
+    Writer { shelf: Shelf.new(o, true)?, fd: 1, record: o.blocking * BLOCK, length: o.tape_length, verbose: o.verbose > 0, lister: btar.listing.Lister.of(o, o.verbose > 1) }
+}
+
+pub fn Writer.write(mut w: Writer, bytes: [u8]) needs { Spreading } fails { btar.report.Stop } {
+    w.waiting.push_bytes(bytes)
+    while w.waiting.len() - w.start >= w.record { let _ = w.put()? }
+    let left = w.waiting.len() - w.start
+    std.slice.copy_within(mut w.waiting, 0, w.start, left)
+    w.waiting.truncate(left)
+    w.start = 0
+}
+
+/// Write a record. If this volume is full, go on with the next one instead, and return false.
+priv fn Writer.put(mut w: Writer) -> bool needs { Spreading } fails { btar.report.Stop } {
+    if w.length > 0 && w.used >= w.length { w.turn()?; return false }
+    let to = w.start + w.record
+    let failed: Option<std.os.Errno> = .None
+    try { btar.sys.write_all(w.fd, w.waiting[w.start..to])? } catch { e => failed = .Some(e) }
+    if failed is .Some(e) {
+        // If nothing fits on a new volume, others won't do either.
+        let full = e.code == std.os.ENOSPC || e.code == btar.holes.ENXIO || e.code == std.os.EIO
+        if !full || w.used == 0 && w.shelf.count > 1 {
+            btar.report.cannot("write", w.shelf.names[w.shelf.at], e)
+            fail btar.report.gone()
+        }
+        // Part of the record may be there.
+        let _ = btar.sys.Sys.ftruncate(w.fd, w.used.to_i64()) ?? 0
+        w.turn()?
+        return false
+    }
+    w.used += w.record
+    w.total += w.record
+    let other = std.num.min<u64>(w.extra, w.record)
+    w.extra -= other
+    w.track.pass(w.waiting[w.start + other..to])
+    w.start = to
+    true
+}
+
+/// Go on with the next volume.
+priv fn Writer.turn(mut w: Writer) needs { Spreading } fails { btar.report.Stop } {
+    w.close()?
+    let format: btar.options.Format = if w.header is .Some(h) { h.format } else { .Default }
+    w.fd = w.shelf.next(false, format)?
+    w.used = 0
+    let head = btar.buffer.Buffer { data: [], len: 0 }
+    if w.header is .Some(h) {
+        let part: Option<btar.header.Part> = .None
+        if w.track.inside() {
+            let t = w.track
+            part = .Some(btar.header.Part { name: t.name.clone(), left: t.left, offset: t.offset(), uid: t.uid, gid: t.gid, user: t.user.clone(), group: t.group.clone() })
+        }
+        let title: Option<Vec<u8>> = if w.label is .Some(l) { .Some(label(l, w.shelf.count)) } else { .None }
+        if title is .Some(l) { if w.verbose && !(h.format is .Pax) {
+            let out = std.bytes.Bytes.new()
+            w.lister.push(mut out, btar.listing.Line { meta: btar.header.Meta { kind: 'V' }, name: l.clone() })
+            btar.report.Report.print(out.view_of())
+        } }
+        w.globals = h.volume(mut head, title, part, w.shelf.count, w.globals, w.began, w.temporary)
+    }
+    let room = (w.length + w.record - 1) / w.record * w.record
+    if w.length > 0 && head.len >= room { fail btar.report.fatal(b"Volume length is too small for what each volume starts with") }
+    let next = head.view_of().to_vec()
+    w.extra += w.start
+    next.push_bytes(w.waiting[w.extra..w.waiting.len()])
+    w.waiting = next
+    w.start = 0
+    w.extra = head.len
+}
+
+priv fn Writer.close(mut w: Writer) needs { Spreading } fails { btar.report.Stop } {
+    if w.fd == 1 { return }
+    try { let _ = btar.sys.Sys.close(w.fd)? } catch { e => { btar.report.cannot("close", w.shelf.names[w.shelf.at], e); fail btar.report.gone() } }
+}
+
+/// End the archive, and fill up the last record.
+pub fn Writer.finish(mut w: Writer) needs { Spreading } fails { btar.report.Stop } {
+    w.write(std.Vec.zeroed_u8(2 * BLOCK))?
+    while w.waiting.len() > w.start {
+        let more = (w.record - (w.waiting.len() - w.start) % w.record) % w.record
+        for _ in 0..more { w.waiting.push(0) }
+        // On another volume, there's something before it, so that it takes less to fill the record.
+        if !w.put()? { w.waiting.truncate(w.waiting.len() - more) }
+    }
+    w.close()?
+    save_number(w.shelf.file, w.shelf.number)
+}
+
+/// Puts an archive together from its volumes.
+pub struct Reader {
+    shelf: Shelf
+    track: Track = Track {}
+    pub fd: i32
+    record: u64
+    /// What was read. Bytes `at..end` are still to be used, and up to `filled` is less than a block.
+    data: Vec<u8>
+    at: u64 = 0
+    end: u64 = 0
+    filled: u64 = 0
+    /// Where in the archive this volume starts, with what's only about the volume, `extra` bytes, left out.
+    began: u64 = 0
+    extra: u64 = 0
+    /// Where in the archive `data[end]` belongs.
+    place: u64 = 0
+    /// Whether blank blocks don't end the archive.
+    endless: bool
+    /// Whether there needn't be anything yet, as more is to be written.
+    fresh: bool
+}
+
+pub fn Reader.new(o: btar.options.Options, fd: i32, writing: bool) -> Reader needs { Spreading, std.sys.Env } fails { btar.report.Stop } {
+    let s = Shelf.new(o, false)?
+    if writing { s.flags = std.os.O_RDWR | std.os.O_CLOEXEC }
+    Reader { shelf: s, fd, record: o.blocking * BLOCK, data: std.Vec.zeroed_u8(std.num.max<u64>(o.blocking * BLOCK, 256 << 10)), endless: o.ignore_zeros, fresh: writing }
+}
+
+/// Read what comes next, from the next volume if this one is at its end. Returns 0 at the end of the
+/// archive.
+pub fn Reader.read(mut r: Reader, mut into: [u8]) -> u64 needs { Spreading } fails { btar.report.Stop } {
+    while r.at == r.end {
+        if r.refill()? { continue }
+        if r.track.over() && !r.endless || r.fresh && r.place == 0 { return 0 }
+        r.turn()?
+    }
+    let n = std.num.min<u64>(into.len(), r.end - r.at)
+    let _ = std.slice.copy_bytes(mut into[0..n], r.data[r.at..r.at + n])
+    r.at += n
+    n
+}
+
+/// Read a block or more from this volume. False at its end.
+priv fn Reader.refill(mut r: Reader) -> bool needs { Spreading } fails { btar.report.Stop } {
+    let rest = r.filled - r.end
+    std.slice.copy_within(mut r.data, 0, r.end, rest)
+    r.at = 0
+    r.end = 0
+    r.filled = rest
+    if !r.have(BLOCK)? { return false }
+    r.take(0)
+    true
+}
+
+/// See to it that `n` bytes are there. False if the volume ends before that.
+priv fn Reader.have(mut r: Reader, n: u64) -> bool needs { Spreading } fails { btar.report.Stop } {
+    while r.filled < n {
+        let size = r.data.len()
+        if n > size { return false }
+        let got = try { std.os.Libc.read(r.fd, mut r.data[r.filled..size])?.to_u64() } catch {
+            e => {
+                if e.code == std.os.EINTR { continue }
+                btar.report.cannot("read", r.shelf.names[r.shelf.at], e)
+                if r.place == 0 { btar.report.failure(b"At beginning of tape, quitting now") }
+                fail btar.report.gone()
+            }
+        }
+        if got == 0 { return false }
+        r.filled += got
+    }
+    true
+}
+
+/// Use all whole blocks from `from` on.
+priv fn Reader.take(mut r: Reader, from: u64) {
+    r.at = from
+    r.end = r.filled / BLOCK * BLOCK
+    r.track.pass(r.data[from..r.end])
+    r.place += r.end - from
+}
+
+/// Go on with the next volume, or with another one until it's right.
+priv fn Reader.turn(mut r: Reader) needs { Spreading } fails { btar.report.Stop } {
+    let another = false
+    loop {
+        if r.fd != 0 { btar.sys.close(r.fd) }
+        r.fd = r.shelf.next(another, r.track.format)?
+        r.at = 0
+        r.end = 0
+        r.filled = 0
+        if r.enter()? { return }
+        another = true
+    }
+}
+
+/// Read what this volume starts with. False if it isn't the one that should come next.
+priv fn Reader.enter(mut r: Reader) -> bool needs { Spreading } fails { btar.report.Stop } {
+    if !r.have(BLOCK)? { btar.report.failure(b"This does not look like a tar archive"); return false }
+    let at: u64 = 0
+    // The name of the file that goes on here, how much of it there is, and where in it that belongs.
+    let part: Option<(Vec<u8>, u64, u64)> = .None
+    if r.kind_at(0)? == 'V' { at = BLOCK }
+    let kind = r.kind_at(at)?
+    if kind == 'M' {
+        let h = r.data[at..at + BLOCK]
+        part = .Some((text(h, 0, 100).to_vec(), number(h[124..136]), number(h[369..381])))
+        at += BLOCK
+    } else if kind == 'g' {
+        let size = number(r.data[at + 124..at + 136])
+        let end = at + BLOCK + (std.num.min<u64>(size, 1 << 40) + BLOCK - 1) / BLOCK * BLOCK
+        if r.have(end)? {
+            let records = r.data[at + BLOCK..at + BLOCK + size].to_vec()
+            let i: u64 = 0
+            let (name, left, offset): (Option<Vec<u8>>, u64, u64) = (.None, 0, 0)
+            let labelled = false
+            while record(records, mut i) is .Some((key, value)) {
+                if std.bytes.eq(key, b"GNU.volume.filename") { name = .Some(value) } else if std.bytes.eq(key, b"GNU.volume.size") { left = decimal(value) } else if std.bytes.eq(key, b"GNU.volume.offset") { offset = decimal(value) } else if std.bytes.eq(key, b"GNU.volume.label") { labelled = true }
+            }
+            if labelled { at = end }
+            if name is .Some(n) {
+                part = .Some((n, left, offset))
+                at = end
+                // For those that don't know about volumes, there's a member with what is on this one.
+                if r.kind_at(at)? == 'x' { at += BLOCK + (number(r.data[at + 124..at + 136]) + BLOCK - 1) / BLOCK * BLOCK }
+                if r.have(at + BLOCK)? { at += BLOCK }
+            }
+        }
+    }
+    if r.track.inside() && !r.fits(part) { return false }
+    r.began = r.place
+    r.extra = at
+    r.take(at)
+    true
+}
+
+/// The kind of the header at `at`, or 0 if there's none.
+priv fn Reader.kind_at(mut r: Reader, at: u64) -> u8 needs { Spreading } fails { btar.report.Stop } {
+    if !r.have(at + BLOCK)? || !btar.members.sums_up(r.data[at..at + BLOCK]) { return 0 }
+    r.data[at + 156]
+}
+
+/// Whether the member at hand goes on with `part`.
+priv fn Reader.fits(r: Reader, part: Option<(Vec<u8>, u64, u64)>) -> bool needs { btar.report.Report } {
+    let t = r.track
+    let same = false
+    // Names may be cut short.
+    if part is .Some(p) { same = std.bytes.eq(p.0, t.name) || p.0.len() == 100 && std.bytes.starts_with(t.name, p.0) }
+    let out = std.bytes.Bytes.new()
+    if !same {
+        btar.report.Report.push_quoted(mut out, t.name)
+        out.push_str(" is not continued on this volume")
+    } else if part is .Some(p) {
+        if p.1 + p.2 != t.total {
+            btar.report.Report.push_quoted(mut out, t.name)
+            out.push_str(" is the wrong size (${t.total} != ${p.1} + ${p.2})")
+        } else if p.1 != t.left { out.push_str("This volume is out of sequence (${t.total} - ${t.left} != ${p.2})") }
+    }
+    if out.len() == 0 { return true }
+    btar.report.note(out.view_of())
+    false
+}
+
+/// Keep the number of the last volume.
+pub fn Reader.finish(r: Reader) needs { Spreading } { save_number(r.shelf.file, r.shelf.number) }
+
+/// Go on writing at `end`, where the archive is to have more members.
+pub fn Reader.writer(move r: Reader, o: btar.options.Options, end: u64) -> Writer needs { Spreading } fails { btar.report.Stop } {
+    // The first of the blank blocks may be on the volume before.
+    if end < r.began { fail btar.report.fatal(b"The end of the archive is on two volumes, so nothing can be added") }
+    let at = r.extra + end - r.began
+    let from = at / r.record * r.record
+    let start = std.Vec.zeroed_u8(at - from)
+    let done: u64 = 0
+    let name = r.shelf.names[r.shelf.at].clone()
+    try {
+        while done < start.len() {
+            let size = start.len()
+            let got = std.os.Libc.pread(r.fd, mut start[done..size], (from + done).to_i64())?.to_u64()
+            if got == 0 { break }
+            done += got
+        }
+        let _ = btar.sys.Sys.lseek(r.fd, from.to_i64(), 0)?
+    } catch { e => { btar.report.cannot("seek", name, e); fail btar.report.gone() } }
+    let fd = r.fd
+    let s = move r.shelf
+    s.writing = true
+    s.flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC
+    Writer { shelf: s, fd, record: o.blocking * BLOCK, length: o.tape_length, verbose: o.verbose > 0, lister: btar.listing.Lister.of(o, o.verbose > 1), used: from, extra: start.len(), waiting: start }
+}

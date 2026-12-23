@@ -56,6 +56,7 @@ const UID: u64 = 108
 /// Only in GNU's format.
 const ATIME: u64 = 345
 const CTIME: u64 = 357
+const OFFSET: u64 = 369
 const GID: u64 = 116
 const SIZE: u64 = 124
 const MTIME: u64 = 136
@@ -418,6 +419,56 @@ pub fn Writer.start(w: Writer, mut out: btar.buffer.Buffer, label: Option<Vec<u8
     w.pax_block(mut out, 'g', expand(form, b"", b"", w.pid, 1), w.pax.global_mtime ?? now, text)
 }
 
+/// The rest of a file whose contents began on another volume.
+pub struct Part {
+    pub name: Vec<u8>
+    /// How much is left, and how much of the file comes before that.
+    pub left: u64
+    pub offset: u64
+    pub uid: u64
+    pub gid: u64
+    pub user: Vec<u8>
+    pub group: Vec<u8>
+}
+
+/// Append what comes before everything else on volume `n`, when there were `globals` global headers
+/// so far. Returns how many there are now.
+pub fn Writer.volume(w: Writer, mut out: btar.buffer.Buffer, label: Option<Vec<u8>>, part: Option<Part>, n: u64, globals: u64, now: btar.dates.Time, temporary: str) -> u64 needs { btar.report.Report } {
+    if !(w.format is .Pax) {
+        w.start(mut out, label, now, temporary)
+        if part is .Some(p) {
+            if p.name.len() > 100 { btar.report.note(btar.report.about(p.name, ": file name too long to be stored in a GNU multivolume header, truncated").view_of()) }
+            let at = block(mut out)
+            let h = out.data.slice_mut(at, at + BLOCK)
+            put(mut h, NAME, 100, p.name)
+            if fits(p.left, 11) { octal(mut h, SIZE, 12, p.left) } else { base256(mut h, SIZE, 12, p.left.to_i64()) }
+            if fits(p.offset, 11) { octal(mut h, OFFSET, 12, p.offset) } else { base256(mut h, OFFSET, 12, p.offset.to_i64()) }
+            h[KIND] = 'M'
+            seal(mut h)
+        }
+        return globals
+    }
+    if label is .None && part is .None { return globals }
+    let text: Vec<u8> = []
+    if label is .Some(name) { record(mut text, b"GNU.volume.label", name) }
+    if part is .Some(p) {
+        record(mut text, b"GNU.volume.filename", p.name)
+        record(mut text, b"GNU.volume.size", "${p.left}")
+        record(mut text, b"GNU.volume.offset", "${p.offset}")
+    }
+    push_reversed(mut text, w.pax.each)
+    let form: Vec<u8> = if w.pax.global_name.len() > 0 { w.pax.global_name.clone() } else { std.bytes.of_str("$temporary/GlobalHead.%n") }
+    w.pax_block(mut out, 'g', expand(form, b"", b"", w.pid, globals + 1), w.pax.global_mtime ?? now, text)
+    if part is .Some(p) {
+        // For those that don't know about volumes, it's a file of its own.
+        let (dir, base) = parts_of(p.name)
+        let name = expand(b"%d/GNUFileParts/%f.%n", dir, base, w.pid, n)
+        let m = Meta { kind: '0', mode: 0o644, uid: p.uid, gid: p.gid, size: p.left }
+        let _ = w.push(mut out, m, Names { member: name, plain: name, link: b"", user: p.user, group: p.group, attributes: [] }, []) ?? []
+    }
+    globals + 1
+}
+
 /// The name of the extended header of `member`.
 priv fn Writer.pax_name(w: Writer, member: [u8]) -> Vec<u8> {
     let form: [u8] = if w.pax.name.len() > 0 { w.pax.name.view_of() } else { b"%d/PaxHeaders/%f" }
@@ -426,14 +477,19 @@ priv fn Writer.pax_name(w: Writer, member: [u8]) -> Vec<u8> {
 
 /// `form`, filled in for `member`.
 priv fn Writer.named(w: Writer, form: [u8], member: [u8]) -> Vec<u8> {
+    let (dir, base) = parts_of(member)
+    let name = expand(form, dir, base, w.pid, 0)
+    while name.len() > 1 && name[name.len() - 1] == '/' { name.truncate(name.len() - 1) }
+    name
+}
+
+/// The directory that `member` is in, and its name there.
+priv fn parts_of(member: [u8]) -> ([u8], [u8]) from { member } {
     let end = member.len()
     while end > 1 && member[end - 1] == '/' { end -= 1 }
     let slash = std.bytes.rfind_byte(member[0..end], '/')
     let dir: [u8] = if slash is .Some(s) { if s == 0 { member[0..1] } else { member[0..s] } } else { b"." }
-    let base = member[(if slash is .Some(s) { s + 1 } else { 0 })..member.len()]
-    let name = expand(form, dir, base, w.pid, 0)
-    while name.len() > 1 && name[name.len() - 1] == '/' { name.truncate(name.len() - 1) }
-    name
+    (dir, member[(if slash is .Some(s) { s + 1 } else { 0 })..member.len()])
 }
 
 /// Fill in `%d`, `%f`, `%p` and `%n`.

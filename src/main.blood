@@ -41,6 +41,9 @@ priv fn run(name: Vec<u8>, utf8: bool, status: Shared<Atomic<u8>>, voice: Shared
             let plan = plan_of(options)
             provide { btar.report.Report.Terminal(name.clone(), options.quoting.clone(), status.share(), voice.share(), move plan, options.totals_signal ?? 0) } {
                 btar.attributes.regret(options)
+                // If there are several volumes, whoever changes them does that.
+                let file: Option<Vec<u8>> = if options.multi_volume { .None } else { options.volno_file.clone() }
+                let number = if file.is_some() { btar.volumes.read_number(options)? } else { 1 }
                 match options.mode {
                     .Create => btar.create.create(options)?,
                     .List | .Extract | .Compare | .TestLabel => btar.archive.open(options)?,
@@ -49,6 +52,7 @@ priv fn run(name: Vec<u8>, utf8: bool, status: Shared<Atomic<u8>>, voice: Shared
                     .Delete => btar.change.delete(options)?,
                     .None => {}
                 }
+                btar.volumes.save_number(file, number)
                 btar.report.Report.flush()
             }
             let code = status.with { s => s.load(.Relaxed) }

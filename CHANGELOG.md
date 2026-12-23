@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Archives of several volumes: `-M`, `-L`, `-F`, `--volno-file` and more than one `-f`.
+- Labels that are too long for the format are refused, and unknown keywords in global extended headers
+  no longer lead to a warning for each member.
+
 ## 0.1.0
 
 The first release: GNU tar's operations and options, on every CPU.

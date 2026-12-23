@@ -35,6 +35,8 @@ pub struct Source {
     priv saved: Vec<u8> = []
     /// What decompresses the archive, if that's needed.
     priv unpacker: Vec<btar.unpack.Unpacker> = []
+    /// What puts it together from its volumes, if there may be several.
+    pub volumes: Vec<btar.volumes.Reader> = []
     /// Whether the pump does that. See `btar.mill`.
     priv pumped: bool = false
     /// Whether what it found was damaged.
@@ -80,6 +82,11 @@ pub fn on(fd: i32, name: Vec<u8>, o: btar.options.Options, unpack: bool) -> Sour
     let base: u64 = if fd == 0 && regular { (btar.sys.Sys.lseek(0, 0, 1) ?? 0).to_u64() } else { 0 }
     let s = Source { fd, name: name.clone(), record: o.blocking * 512, seekable: o.seek ?? regular, regular, ahead: base, data: [] }
     s.origin(base)
+    if o.multi_volume {
+        s.volumes.push(btar.volumes.Reader.new(o, fd, !unpack)?)
+        s.seekable = false
+        s.regular = false
+    }
     if !(o.coding is .None) { s.unpack(o.coding, o.program, regular)?; return s }
     let whole = s.need(512)?
     let head = s.data[s.at..s.end]
@@ -90,6 +97,7 @@ pub fn on(fd: i32, name: Vec<u8>, o: btar.options.Options, unpack: bool) -> Sour
         if !whole && !(coding is .None) { btar.report.failure(b"This does not look like a tar archive") }
     }
     if coding is .None { return s }
+    if o.multi_volume { fail btar.report.fatal(b"Cannot use multi-volume compressed archives") }
     if !unpack { fail btar.report.fatal(b"Cannot update compressed archives") }
     if !regular && !btar.coding.known(coding) { fail btar.report.fatal("Archive is compressed. Use ${btar.coding.option(coding)} option") }
     s.unpack(coding, [], regular)?
@@ -137,6 +145,7 @@ pub fn Source.finish(mut s: Source, early: bool) needs { btar.unpack.Unpacking, 
         return
     }
     if s.unpacker.len() > 0 { s.unpacker[0].finish(early)? }
+    if s.volumes.len() > 0 { s.volumes[0].finish() }
 }
 
 /// Whether the archive is compressed.
@@ -261,6 +270,12 @@ priv fn Source.read_at(mut s: Source, at: u64) -> u64 needs { btar.unpack.Unpack
     if s.unpacker.len() > 0 {
         let size = s.data.len()
         return s.unpacker[0].read(mut s.data[at..size])?
+    }
+    if s.volumes.len() > 0 {
+        let size = s.data.len()
+        let got = s.volumes[0].read(mut s.data[at..size])?
+        s.fd = s.volumes[0].fd
+        return got
     }
     loop {
         let size = s.data.len()

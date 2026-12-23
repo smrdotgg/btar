@@ -30,6 +30,9 @@ pub fn pipe() -> (i32, i32) needs { Spawn } fails { std.os.Errno } {
     (ends[0], ends[1])
 }
 
+/// Let programs that are started have `fd` as well.
+pub fn pass_on(fd: i32) needs { Spawn } { let _ = Spawn.fcntl(fd, 2, 0) }
+
 /// Start the program `words[0]`, with `from` as its standard input and `to` as its standard output.
 /// Every word and every one of the `variables`, which are its environment, ends with a NUL.
 pub fn start(words: Vec<Vec<u8>>, variables: Vec<Vec<u8>>, from: i32, to: i32) -> i32 needs { Spawn, btar.sys.Sys } fails { std.os.Errno } {

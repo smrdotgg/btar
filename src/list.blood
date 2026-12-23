@@ -77,7 +77,7 @@ pub fn test_label(o: btar.options.Options, move source: btar.source.Source) need
     let hit = false
     for item in o.items { if item is .Name { text, flags, .. } {
         names += 1
-        if label is .Some(l) { if btar.glob.answers(text, btar.glob.Flags { recursive: false, ..flags }, l) { hit = true } }
+        if label is .Some(l) { if btar.glob.answers(text, btar.glob.Flags { recursive: false, ..flags }, l) || o.multi_volume && btar.glob.answers(text, btar.glob.Flags { recursive: false, ..flags }, btar.volumes.plain(l)) { hit = true } }
     } }
     if label is .Some(l) {
         if names == 0 && o.verbose > 0 {

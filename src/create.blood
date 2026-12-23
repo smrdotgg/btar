@@ -58,7 +58,7 @@ pub fn make(move o: btar.options.Options, move sink: btar.output.Sink, move know
         track: o.dereference || o.items.len() > 1 && (o.transforms.len() > 0 || btar.names.overlap(o.items)),
         nowhere: sink.nowhere,
         // What's said on the way should stand between the names it belongs to.
-        apart: sink.tally.on() && o.verbose > 0,
+        apart: (sink.tally.on() || sink.spread.len() > 0) && o.verbose > 0,
         archive: sink.identity,
         plan: sink.plan(),
         settled: std.time.wall_ns() / 1_000_000_000 - 1,
@@ -66,6 +66,15 @@ pub fn make(move o: btar.options.Options, move sink: btar.output.Sink, move know
         options: move o,
     }
     find_bases(mut job)
+    if sink.spread.len() > 0 {
+        let first = sink.from == 0
+        sink.spread[0].header = .Some(job.header.clone())
+        sink.spread[0].label = job.options.label.clone()
+        sink.spread[0].temporary = temporary()
+        sink.spread[0].began = btar.dates.Time { sec: started / 1_000_000_000, nsec: started % 1_000_000_000 }
+        if first && job.options.format is .Pax && (job.options.label.is_some() || job.options.pax.global.len() > 0) { sink.spread[0].globals = 1 }
+        if first && job.options.label is .Some(l) { job.options.label = .Some(btar.volumes.label(l, 1)) }
+    }
     let snapshot = btar.incremental.open(job.options, dumping)?
     let order: Vec<u64> = if dumping { arrange(mut job) } else { [] }
     let s = Scribe {
@@ -97,13 +106,15 @@ pub fn make(move o: btar.options.Options, move sink: btar.output.Sink, move know
     if job.options.totals { btar.totals.say("written", s.sink.written(), std.time.wall_ns() - started) }
 }
 
+/// Where temporary files go, as names of global headers have it.
+priv fn temporary() -> str needs { std.sys.Env } { if std.sys.Env.var("TMPDIR") is .Some(t) { t } else { "/tmp" } }
+
 /// What comes before all members.
 priv fn first_piece(job: btar.walk.Job) -> btar.board.Part needs { std.sys.Env, std.sys.Clock } {
     let data = btar.buffer.Buffer { data: [], len: 0 }
     let wall = std.time.wall_ns()
     let now = btar.dates.Time { sec: wall / 1_000_000_000, nsec: wall % 1_000_000_000 }
-    let temporary = if std.sys.Env.var("TMPDIR") is .Some(t) { t } else { "/tmp" }
-    job.header.start(mut data, job.options.label, now, temporary)
+    job.header.start(mut data, job.options.label, now, temporary())
     let events: Vec<btar.board.Event> = []
     if job.options.label is .Some(name) {
         if job.options.verbose > 0 && !(job.options.format is .Pax) { events.push(.Line { line: btar.listing.Line { meta: btar.header.Meta { kind: 'V' }, name: name.clone() } }) }
@@ -219,7 +230,7 @@ priv fn Scribe.take(mut s: Scribe, job: btar.walk.Job, b: btar.board.Board, move
         block += pieces[i].data.len / 512
     }
     if stop { s.flush_text(); fail btar.report.Stop { code: 2 } }
-    if s.sink.tally.on() { s.flush_text() }
+    if s.sink.tally.on() || s.sink.spread.len() > 0 { s.flush_text() }
     s.sink.write_pieces(b, pieces)?
     let last = pieces.len() - 1
     for p in pieces { s.sink.total += p.unread }

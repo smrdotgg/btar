@@ -987,7 +987,7 @@ priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: s
         }
         "quote-chars" => for c in v { p.o.quoting.also.push(c); p.o.quoting.never.retain { x => x != c } },
         "no-quote-chars" => for c in v { p.o.quoting.never.push(c); p.o.quoting.also.retain { x => x != c } },
-        "restrict" => {}
+        "restrict" => p.o.restricted = true,
         "help" => return .Some(btar.help.help(btar.report.program())),
         "usage" => return .Some(btar.help.usage(btar.report.program())),
         "version" => return .Some(btar.help.version()),
@@ -1051,6 +1051,11 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys, s
         fail usage(b"GNU features wanted on incompatible archive format")
     }
     if p.o.sparse && p.o.format is .V7 | .Ustar { fail usage(b"GNU features wanted on incompatible archive format") }
+    if p.o.label is .Some(l) {
+        // Every volume has its number there.
+        let most: u64 = if p.o.multi_volume { 81 } else { 99 }
+        if l.len() > most && !(p.o.format is .Pax) { fail usage("${text(l)}: Volume label is too long (limit is $most bytes)") }
+    }
     if p.o.multi_volume && p.o.tape_length > 0 && p.o.tape_length < p.o.blocking * 512 { fail usage(b"Volume length cannot be less than record size") }
     if p.one_top_level && !(m is .Compare | .Extract | .List) { fail usage("'--one-top-level' cannot be used with '${letter(m)}'") }
     if p.one_top_level && p.o.top_level.is_none() {
@@ -1079,9 +1084,10 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys, s
             p.o.items.push(match item { .Name { text, flags, .. } => .Name { text, flags, patterns: p.o.exclude.len() }, .Directory { path } => .Directory { path } })
         }
     }
-    // Better none than one that lacks what was asked for.
-    let missing = if p.o.multi_volume { "Archives of several volumes" } else { "" }
-    if missing != "" { fail btar.report.fatal("$missing aren't supported yet") }
+    if p.o.multi_volume {
+        if m is .Create | .Append | .Update && p.o.format is .V7 | .Ustar { fail usage(b"GNU features wanted on incompatible archive format") }
+        if m is .Delete | .Concatenate { fail usage("'${letter(m)}' cannot be used with multi-volume archives") }
+    }
     if !p.o.force_local {
         for a in p.o.archives { if is_remote(a) { fail btar.report.fatal(btar.report.plainly(a, ": Archives on other machines aren't supported yet. With --force-local, this is a file here").view_of()) } }
     }

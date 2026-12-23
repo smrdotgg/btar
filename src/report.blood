@@ -41,6 +41,8 @@ pub shareable service Report {
     fn ask(question: [u8], answers: i32) -> bool;
     /// Do what's to be done at this point.
     fn mark(m: btar.checkpoint.Mark);
+    /// Have the archive's next volume put in.
+    fn change(q: btar.volumes.Question) -> btar.volumes.Answer;
 }
 
 /// Text on its way out.
@@ -105,6 +107,7 @@ pub layer Report.Terminal(move program: Vec<u8>, move quoting: btar.quote.Quotin
     fn mark(m: btar.checkpoint.Mark) {
         voice.with_mutex { mut v => if m.number > 0 || btar.checkpoint.came(signal) { v.flush(); btar.checkpoint.act(plan, m, program, v.fd) } }
     }
+    fn change(q: btar.volumes.Question) -> btar.volumes.Answer { voice.with_mutex { mut v => { v.flush(); btar.volumes.ask(q, program) } } }
 }
 
 /// Read a line from `from`, and tell whether it starts with a y. At the end, there's no line after a
@@ -157,6 +160,13 @@ pub layer Report.Recorder(move into: Shared<std.sync.Mutex<Vec<Event>>>): Report
     fn redirect(fd: i32) { Report.redirect(fd) }
     fn ask(question: [u8], answers: i32) -> bool { Report.ask(question, answers) }
     fn mark(m: btar.checkpoint.Mark) { if m.now { Report.mark(m) } else { into.with_mutex { mut v => v.push(.Mark { mark: m }) } } }
+    fn change(q: btar.volumes.Question) -> btar.volumes.Answer {
+        // They should know what was said up to now.
+        let events = into.with_mutex { mut v => std.mem.take(mut v) }
+        let none: u64 = 0
+        replay(events, mut none)
+        Report.change(q)
+    }
 }
 
 /// Remembers in `same` whether anything differed or went wrong.
@@ -178,6 +188,7 @@ pub layer Report.Judge(move same: Shared<Atomic<bool>>): Report needs { Report }
     fn redirect(fd: i32) { Report.redirect(fd) }
     fn ask(question: [u8], answers: i32) -> bool { Report.ask(question, answers) }
     fn mark(m: btar.checkpoint.Mark) { Report.mark(m) }
+    fn change(q: btar.volumes.Question) -> btar.volumes.Answer { Report.change(q) }
 }
 
 /// Add to the last text, if nothing was said since.

@@ -139,6 +139,14 @@ pub fn append(move o: btar.options.Options) needs { Changing } fails { btar.repo
     if !(r.last is .Default) { o.format = r.last }
     if o.mode is .Update { once(mut o.items) }
     let fd = r.source.fd
+    if r.source.volumes.try_remove(0) is .Some(v) {
+        let sink = btar.output.on(fd, name, o, end)
+        sink.nowhere = false
+        sink.tally = r.source.tally
+        sink.spread.push(v.writer(o, end)?)
+        btar.create.make(move o, move sink, move known)?
+        return
+    }
     try { let _ = btar.sys.Sys.lseek(fd, end.to_i64(), 0)? } catch { e => { btar.report.cannot("seek", name, e); fail btar.report.gone() } }
     let sink = btar.output.on(fd, name, o, end)
     sink.tally = r.source.tally

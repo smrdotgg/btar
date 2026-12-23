@@ -381,8 +381,8 @@ priv fn Reader.decode(mut r: Reader, h: [u8], size: i64, mut m: Member, long_nam
         // Incremental archives have these where others have the prefix.
         if octal(h[345..357]) is .Some(t) { m.has_atime = true; meta.atime = btar.dates.Time { sec: t } }
         if octal(h[357..369]) is .Some(t) { m.has_ctime = true; meta.ctime = btar.dates.Time { sec: t } }
-        if kind == 'M' { m.offset = (octal(h[369..381]) ?? 0).to_u64() }
     }
+    if kind == 'M' { m.offset = (octal(h[369..381]) ?? 0).to_u64() }
     if kind == '3' || kind == '4' {
         meta.major = (r.field(h[329..337], "major_t", -0x8000_0000, 0x7fff_ffff) & 0xffff_ffff).to_u64()
         meta.minor = (r.field(h[337..345], "minor_t", -0x8000_0000, 0x7fff_ffff) & 0xffff_ffff).to_u64()
@@ -429,7 +429,7 @@ priv fn Reader.apply(mut r: Reader, mut m: Member, extended: Vec<(Vec<u8>, Vec<u
     if extended.len() > 0 { m.format = .Pax }
     let maps: Vec<u64> = []
     for g in r.rules.global { set(mut m, g.0, g.1, r.warnings, r.numeric, mut maps) }
-    for g in r.global { if !r.rules.drops(g.0) { set(mut m, g.0, g.1, r.warnings, r.numeric, mut maps) } }
+    for g in r.global { if !r.rules.drops(g.0) { set(mut m, g.0, g.1, r.warnings & ~btar.warnings.UNKNOWN_KEYWORD, r.numeric, mut maps) } }
     for e in extended { if !r.rules.drops(e.0) { set(mut m, e.0, e.1, r.warnings, r.numeric, mut maps) } }
     for e in r.rules.each { set(mut m, e.0, e.1, r.warnings, r.numeric, mut maps) }
     if maps.len() > 1 {
@@ -594,7 +594,8 @@ pub fn Reader.check_label(mut r: Reader, o: btar.options.Options) needs { Readin
     let out = std.bytes.Bytes.new()
     if !r.source.need(1)? && !r.source.packed() && !(o.mode is .Append | .Update | .Concatenate | .Delete) { btar.report.failure(b"This does not look like a tar archive") }
     if r.label()? is .Some(l) {
-        if btar.glob.glob(want, l, btar.glob.Flags { wildcards: true, anchored: true, slash: true, recursive: false }) { return }
+        let flags = btar.glob.Flags { wildcards: true, anchored: true, slash: true, recursive: false }
+        if btar.glob.glob(want, l, flags) || o.multi_volume && btar.glob.glob(want, btar.volumes.plain(l), flags) { return }
         out.push_str("Volume ")
         btar.report.Report.push_quoted(mut out, l)
         out.push_str(" does not match ")

@@ -95,6 +95,8 @@ pub struct Options {
     pub tape_length: u64 = 0
     pub info_script: Option<Vec<u8>> = .None
     pub volno_file: Option<Vec<u8>> = .None
+    /// Whether nobody may start a shell when volumes are changed.
+    pub restricted: bool = false
     pub force_local: bool = false
     pub seek: Option<bool> = .None
     pub label: Option<Vec<u8>> = .None

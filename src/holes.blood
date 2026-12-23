@@ -5,7 +5,7 @@ const BLOCK: u64 = 512
 /// How much is read at a time.
 const READ: u64 = 256 << 10
 /// Nothing but a hole from here on.
-const ENXIO: i32 = 6
+pub const ENXIO: i32 = 6
 
 /// The parts of a file of `size` bytes that have data. Unless it ends in data, the last one is empty
 /// and at the end. Every part starts at a multiple of 512 bytes, and only the last one with data

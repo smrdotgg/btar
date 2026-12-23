@@ -26,6 +26,8 @@ pub struct Sink {
     priv room: u64 = 0
     /// Contents on their way from a file to an archive that isn't compressed.
     priv copy: Vec<u8> = []
+    /// What cuts the archive into volumes, if there may be several.
+    pub spread: Vec<btar.volumes.Writer> = []
     /// Counts records for those who want to know.
     pub tally: btar.checkpoint.Tally
 }
@@ -39,6 +41,7 @@ const STEP: u64 = if std.os.linux() { 4096 } else { 512 }
 /// Open the archive called `name` for writing.
 pub fn open(name: Vec<u8>, o: btar.options.Options, width: u64) -> Sink needs { Writing, btar.child.Spawn, std.sys.Env } fails { btar.report.Stop } {
     let fd: i32 = 1
+    let spread: Vec<btar.volumes.Writer> = if o.multi_volume { [btar.volumes.Writer.new(o)?] } else { [] }
     if std.bytes.eq(name, b"-") {
         if btar.sys.Sys.isatty(1) == 1 { fail btar.report.fatal(b"Refusing to write archive contents to terminal (missing -f option?)") }
     } else {
@@ -51,6 +54,7 @@ pub fn open(name: Vec<u8>, o: btar.options.Options, width: u64) -> Sink needs { 
     if coding is .None { coding = o.coding }
     let s = on(fd, name, o, 0)
     s.nowhere = s.nowhere && coding is .None
+    if spread.len() > 0 { spread[0].fd = fd; s.spread = spread; s.nowhere = false; return s }
     if btar.coding.known(coding) && !(coding is .Zstd && btar.pack.zstd_level() > bgzip.zstd.MAX_LEVEL) {
         s.packer.push(btar.pack.Packer.new(btar.pack.Plan.of(coding), width))
     } else if !(coding is .None) { s.feed(btar.coding.encoders(coding, o.program))? }
@@ -69,7 +73,7 @@ pub fn on(fd: i32, name: Vec<u8>, o: btar.options.Options, from: u64) -> Sink ne
 }
 
 /// How much was written, in whole records.
-pub fn Sink.written(s: Sink) -> u64 { (s.total + s.record - 1) / s.record * s.record - s.from / s.record * s.record }
+pub fn Sink.written(s: Sink) -> u64 { if s.spread.len() > 0 { return s.spread[0].total }; (s.total + s.record - 1) / s.record * s.record - s.from / s.record * s.record }
 
 /// Have a program compress the archive.
 priv fn Sink.feed(mut s: Sink, commands: Vec<Vec<Vec<u8>>>) needs { Writing, btar.child.Spawn, std.sys.Env } fails { btar.report.Stop } {
@@ -145,6 +149,7 @@ pub fn Sink.write(mut s: Sink, b: btar.board.Board, bytes: [u8]) needs { Writing
     s.count(bytes.len())
     s.total += bytes.len()
     if s.nowhere { s.answer(s.total); return }
+    if s.spread.len() > 0 { s.spread[0].write(bytes)?; s.answer(s.total); return }
     if s.packer.len() == 0 {
         s.expect(bytes.len())
         try { s.put(bytes, s.total - bytes.len())? } catch { e => fail s.stuck(e) }
@@ -179,7 +184,7 @@ priv fn Sink.answer(s: Sink, total: u64) needs { btar.report.Report } { if s.tal
 
 /// Write the data of all `pieces`.
 pub fn Sink.write_pieces(mut s: Sink, b: btar.board.Board, pieces: Vec<btar.board.Piece>) needs { Writing, btar.child.Spawn } fails { btar.report.Stop } {
-    if s.packer.len() > 0 {
+    if s.packer.len() > 0 || s.spread.len() > 0 {
         for p in pieces { s.write(b, p.data.view_of())? }
         return
     }
@@ -215,7 +220,7 @@ pub fn Sink.keep(mut s: Sink, b: btar.board.Board, n: u64) needs { Writing, btar
     s.total += n
     if s.packer.len() > 0 {
         if s.packer[0].add(n) { s.send_off(b, false)?; s.answer(s.total) }
-    } else if s.nowhere { s.answer(s.total) } else {
+    } else if s.nowhere { s.answer(s.total) } else if s.spread.len() > 0 { s.spread[0].write(s.copy[0..n])?; s.answer(s.total) } else {
         s.expect(n)
         try { s.put(s.copy[0..n], s.total - n)? } catch { e => fail s.stuck(e) }
     }
@@ -283,6 +288,11 @@ priv fn gather(fd: i32, pieces: Vec<btar.board.Piece>, from: u64, to: u64) -> i6
 
 /// End the archive, and fill up the last record.
 pub fn Sink.finish(mut s: Sink, b: btar.board.Board) needs { Writing, btar.child.Spawn } fails { btar.report.Stop } {
+    if s.spread.len() > 0 {
+        s.spread[0].finish()?
+        if s.tally.on() { s.tally.wrote(s.spread[0].total / s.record) }
+        return
+    }
     let end = s.total + 1024
     let last = (s.record - end % s.record) % s.record
     let zeros = std.Vec.zeroed_u8(1024 + last)
