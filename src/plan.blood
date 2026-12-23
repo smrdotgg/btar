@@ -77,6 +77,8 @@ priv struct Flowing {
     /// The first job it's in, and the last so far.
     first: u64
     last: Option<u64> = .None
+    /// The one before, which is for the other worker.
+    other: Option<u64> = .None
     /// Whether each part has to wait for the one before.
     in_order: bool = false
 }
@@ -120,6 +122,8 @@ pub struct Planner {
     priv link: Vec<u8> = []
     priv at: u32 = 0
     priv entered: Vec<bool>
+    /// Whether a member was dealt with before.
+    priv placed: bool = false
     priv job: btar.crew.Job
     pub ready: Vec<btar.crew.Job> = []
     /// Whether all is done before the archive ends.
@@ -164,9 +168,11 @@ pub struct Planner {
 const BLOCK: u64 = 512
 /// Files up to this size are written from the window that they were read in.
 const SMALL: u64 = 256 << 10
-/// Those that are far ahead and not smaller than `BIG` are written in parts of size `UNIT`.
+/// Those that are far ahead and not smaller than `BIG` are written in parts, by two workers each. Parts
+/// have at least the size `UNIT`, and there are about `PARTS` at most.
 const BIG: u64 = 16 << 20
-const UNIT: u64 = 8 << 20
+const UNIT: u64 = 16 << 20
+const PARTS: u64 = 8
 /// For those from `RESERVE` on, room is set aside. It's `AHEAD` at a time if we have only the
 /// archive's word that there is so much.
 const RESERVE: u64 = 4 << 20
@@ -319,7 +325,7 @@ priv fn Planner.choose(mut p: Planner) -> bool needs { Planning } fails { btar.r
             return false
         }
         base = b
-        if !p.entered[b.to_u64()] { p.picker.check(b)?; p.entered[b.to_u64()] = true; p.alias = p.alias || p.at != b && p.at != 0 }
+        if !p.entered[b.to_u64()] { p.picker.check(b)?; p.entered[b.to_u64()] = true }
         p.namer.member(p.m.name, mut p.name)
         if !p.o.absolute_names && !(p.o.mode is .Compare) && has_dots(p.m.name) {
             btar.report.failure(btar.report.about(p.m.name, ": Member name contains '..'").view_of())
@@ -330,6 +336,11 @@ priv fn Planner.choose(mut p: Planner) -> bool needs { Planning } fails { btar.r
         if p.name.len() == 0 { return false }
         if kind == '1' || kind == '2' { p.namer.link(p.m.link, kind == '2', mut p.link) }
         if kind == '1' && p.o.strip > 0 { p.link = after_slashes(p.link) }
+    }
+    if kind != 'V' {
+        // Two directories may be the same, or one in the other.
+        if p.placed && p.at != base { p.alias = true }
+        p.placed = true
     }
     p.at = base
     if p.answers is .Some(from) { if kind != 'V' && !btar.report.agreed("extract", p.name[0..btar.names.trimmed(p.name)], from) { return false } }
@@ -397,8 +408,8 @@ pub fn has_dots(name: [u8]) -> bool {
 priv struct Key {
     own: u64
     parent: u64
-    /// Whether it leads somewhere that can't be told from the name.
-    odd: bool = false
+    /// Where the last `..` ends. What's before that leads somewhere that can't be told from the name.
+    dots: u64 = 0
 }
 
 const TOP: u64 = 0xcbf2_9ce4_8422_2325
@@ -421,7 +432,7 @@ priv fn key_of(path: [u8], folds: bool) -> Key {
             i += 1
         }
         if path[from] == '.' && (i - from == 1 || i - from == 2 && path[from + 1] == '.') {
-            if i - from == 2 { k.odd = true }
+            if i - from == 2 { k.dots = i }
             continue
         }
         k.parent = k.own
@@ -455,7 +466,7 @@ priv fn Planner.deal(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
         p.hear(log)
     }
     let k = key_of(path, p.folds)
-    if k.odd { p.alias = true }
+    if k.dots > base.to_u64() { p.alias = true }
     let lead = p.lead_to(path, k.parent, true)
     if lead is .Wait { return false }
     p.hear(log)
@@ -787,10 +798,11 @@ priv fn Planner.leads_out(p: Planner) -> bool { !p.o.absolute_names && (p.link.l
 /// Deal with a hard link.
 priv fn Planner.hard_link(mut p: Planner, path: Vec<u8>, base: u32, own: u64, lead: Lead, before: Option<Seen>, wanted: btar.place.Wanted) -> bool needs { Planning } {
     let target = p.picker.bases[p.at.to_u64()].clone()
+    let start = target.len()
     target.push_bytes(p.link)
     let l = key_of(target, p.folds)
     // To write over a file in place is to write over all its names.
-    if l.odd || p.rules.existing is .Overwrite { p.alias = true }
+    if l.dots > start || p.rules.existing is .Overwrite { p.alias = true }
     let to = p.lead_to(target, l.parent, false)
     let known: Option<Seen> = if p.seen.index_of_opt(l.own) is .Some(i) { .Some(p.seen.values_view()[i]) } else { .None }
     let held = known is .Some(s) && s.is is .Held
@@ -879,12 +891,15 @@ priv fn Planner.lead_to(mut p: Planner, path: Vec<u8>, parent: u64, make: bool) 
     let sure = true
     // The user may have gone through any link to get there.
     let own = p.top().len()
+    let base = p.picker.bases[p.at.to_u64()].len()
     if p.seen.index_of_opt(parent) is .Some(i) { lead = leading(p.seen.values_view()[i]) } else {
         let end: u64 = 0
         while lead is .Fine {
             while end < path.len() && path[end] == '/' { end += 1 }
             end = std.bytes.find_byte(path, end, path.len(), '/')
             if end >= btar.names.trimmed(path) { break }
+            // All members are in the directory given with `--directory`, wherever it is.
+            if end < base { continue }
             let k = key_of(path[0..end], p.folds)
             if k.own == TOP { continue }
             if p.seen.index_of_opt(k.own) is .Some(i) {
@@ -1080,13 +1095,7 @@ priv fn Planner.line_up(mut p: Planner) {
 priv fn Planner.flow(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.Event>>>) needs { Planning } fails { btar.report.Stop } {
     let t = btar.crew.Task { what: .Part, fd: p.flowing[0].fd, number: p.flowing[0].number, base: p.flowing[0].base, wanted: p.flowing[0].wanted, far: p.flowing[0].far }
     if t.far {
-        if p.flowing[0].in_order { p.line_up() }
-        t.len = std.num.min<u64>(p.flowing[0].left, UNIT)
-        t.at = p.flowing[0].at
-        t.to = p.flowing[0].to
-        p.flowing[0].at += t.len
-        p.flowing[0].to += t.len
-        p.flowing[0].left -= t.len
+        if p.flowing[0].left > 0 { p.share_out(t, log); return }
     } else {
         let next = p.reader.piece(p.m, mut p.flowing[0].flow)?
         p.turn()
@@ -1106,17 +1115,7 @@ priv fn Planner.flow(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
         }
     }
     t.path = add(mut p.job.text, p.flowing[0].path)
-    if t.len > 0 {
-        p.job.tasks.push(t)
-        if t.far {
-            if p.reader.source.tally.on() {
-                p.reader.source.tally.read(p.flowing[0].at)
-                p.hear(log)
-            }
-            p.cut()
-        }
-        return
-    }
+    if t.len > 0 { p.job.tasks.push(t); return }
     t.what = if p.flowing[0].flow.cut { .Close } else { .Finish }
     if p.m.sparse { t.size = p.m.meta.size }
     t.more = take_in(mut p.job.attributes, std.mem.take(mut p.flowing[0].more))
@@ -1127,6 +1126,37 @@ priv fn Planner.flow(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
     p.flowing.clear()
     p.reader.pass(p.m)?
     p.turn()
+}
+
+/// Have the next part of a file that's far ahead written, for which there's the task `t`. Two workers
+/// do that together, unless it has to be done in order.
+priv fn Planner.share_out(mut p: Planner, move t: btar.crew.Task, log: Shared<std.sync.Mutex<Vec<btar.report.Event>>>) needs { Planning } {
+    let told = p.reader.source.tally.on()
+    t.lanes = if p.flowing[0].in_order { 1 } else { 2 }
+    let round = 2 * btar.crew.LARGE
+    let size = if told { UNIT } else { std.num.max<u64>(UNIT, (p.m.stored / PARTS + round - 1) / round * round) }
+    t.len = std.num.min<u64>(p.flowing[0].left, size)
+    t.at = p.flowing[0].at
+    t.to = p.flowing[0].to
+    p.flowing[0].at += t.len
+    p.flowing[0].to += t.len
+    p.flowing[0].left -= t.len
+    for lane in 0..t.lanes {
+        t.lane = lane
+        t.path = add(mut p.job.text, p.flowing[0].path)
+        // This worker has to be done with the part before.
+        let before = if t.lanes == 1 { p.flowing[0].last } else { p.flowing[0].other }
+        if before is .Some(job) { p.need(job) }
+        p.flowing[0].other = p.flowing[0].last
+        p.flowing[0].last = .Some(p.job.id)
+        p.job.tasks.push(t)
+        p.job.far = true
+        if told && lane == t.lanes - 1 {
+            p.reader.source.tally.read(p.flowing[0].at)
+            p.hear(log)
+        }
+        p.cut()
+    }
 }
 
 /// Write a file while reading it. Everything before it is done.

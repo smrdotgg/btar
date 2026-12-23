@@ -7,7 +7,7 @@ Tools take turns within each round, so that a slow spell on a shared machine hit
 first round isn't counted. Archives and extracted trees are checked once per tool: an archive has to
 list like GNU tar's, and a tree has to come out of GNU tar byte for byte like the original. Prints
 Markdown tables. BTAR names the program to time; others take part if they are installed."""
-import argparse, hashlib, json, os, shutil, statistics, subprocess, sys, time
+import argparse, hashlib, json, os, random, shutil, statistics, subprocess, sys, time
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--rounds", type=int, default=5)
@@ -141,8 +141,8 @@ for path in args.trees:
         for round in range(args.rounds + 1):
             # Nobody should always come after the same one, whose files the disk may still be busy with.
             order = list(tools(task))
-            turn = round % len(order)
-            for name, command in order[turn:] + order[:turn]:
+            random.Random(round).shuffle(order)
+            for name, command in order:
                 if chosen and name not in chosen or not shutil.which(command[0]) or fine.get(name) == "failed":
                     continue
                 if times.get(name) and min(times[name])[0] > args.slow:

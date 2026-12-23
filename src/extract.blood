@@ -88,13 +88,18 @@ priv fn conduct(mut p: btar.plan.Planner, crew: btar.crew.Crew, rules: btar.plac
         let step = advance(mut p, log)
         for job in move std.mem.take(mut p.ready) {
             // When there's enough for everyone, lend a hand.
-            while !crew.has_room() || crew.waiting() >= 2 * width { let _ = lend(crew, mut w, rules, log); report(mut p, crew) }
+            loop {
+                let full = !crew.has_room()
+                if !full && crew.waiting() < 2 * width { break }
+                let _ = lend(crew, mut w, rules, log, full)
+                report(mut p, crew)
+            }
             crew.submit(job)
             p.clear = false
         }
         report(mut p, crew)
         if step is .Jobs { continue }
-        while lend(crew, mut w, rules, log) {}
+        while lend(crew, mut w, rules, log, true) {}
         report(mut p, crew)
         p.clear = true
         match step {
@@ -110,9 +115,10 @@ priv fn report(mut p: btar.plan.Planner, crew: btar.crew.Crew) needs { btar.repo
     for d in move crew.reap() { take_in(mut p, d) }
 }
 
-/// Do a job, or wait for one to be done. False if there's none left.
-priv fn lend(crew: btar.crew.Crew, mut w: btar.crew.Worker, rules: btar.place.Rules, log: Shared<std.sync.Mutex<Vec<btar.report.Event>>>) -> bool needs { btar.place.Placing } {
-    match crew.help() {
+/// Do a job, or wait for one to be done. False if there's none left. Jobs that are far take too long
+/// for someone who has others to plan, unless `any` will do.
+priv fn lend(crew: btar.crew.Crew, mut w: btar.crew.Worker, rules: btar.place.Rules, log: Shared<std.sync.Mutex<Vec<btar.report.Event>>>, any: bool) -> bool needs { btar.place.Placing } {
+    match crew.help(any) {
         .Job { job } => crew.finish(do_job(mut w, rules, job, log)),
         .Wait => crew.wait(),
         .Idle => return false,

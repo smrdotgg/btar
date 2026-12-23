@@ -41,6 +41,9 @@ pub struct Task {
     pub at: u64 = 0
     pub len: u64 = 0
     pub far: bool = false
+    /// Which of `lanes` workers this is for, who take turns with `LARGE` bytes each.
+    pub lane: u64 = 0
+    pub lanes: u64 = 1
     /// For a sparse file, which of the job's `runs` say where contents go.
     pub runs: Part = Part {}
     /// Which of the job's `attributes` the file gets.
@@ -71,6 +74,8 @@ pub struct Job {
     /// Whether all earlier jobs have to be, and otherwise from which one on.
     pub alone: bool = false
     pub since: Option<u64> = .None
+    /// Whether it's about contents that are far ahead. It takes no window then, but maybe long.
+    pub far: bool = false
     /// See `btar.place.Rules`.
     pub indent: u64 = INDENT
 }
@@ -135,13 +140,14 @@ pub fn Crew.release(move c: Crew) {
 
 priv fn Slots.is_done(s: Slots, id: u64) -> bool { id < s.open || s.slots[id % SLOTS].state is .Done }
 
-/// A job that can be done now.
-priv fn Slots.take(mut s: Slots) -> Option<Job> {
+/// A job that can be done now. Those that are far are left out unless `any` will do.
+priv fn Slots.take(mut s: Slots, any: bool) -> Option<Job> {
     for id in s.open..s.next {
         let i = id % SLOTS
         if !(s.slots[i].state is .Waiting) { continue }
         let able = true
         if s.slots[i].job is .Some(j) {
+            if j.far && !any { able = false }
             if j.alone && id > s.open { able = false }
             for n in j.needs { if !s.is_done(n) { able = false; break } }
             if j.since is .Some(from) { for n in std.num.max<u64>(from, s.open)..id { if !s.is_done(n) { able = false; break } } }
@@ -158,7 +164,7 @@ priv fn Slots.take(mut s: Slots) -> Option<Job> {
 pub fn Crew.take(c: Crew) -> Option<Job> {
     loop {
         let (got, closed) = c.all.with { mut s =>
-            let got = s.take()
+            let got = s.take(true)
             if got is .None && !s.closed { s.sleepers += 1 }
             (got, s.closed)
         }
@@ -225,21 +231,22 @@ pub fn Crew.reap(c: Crew) -> Vec<Done> {
 /// The windows of jobs that are done, whether or not those before them are.
 pub fn Crew.windows(c: Crew) -> Vec<Vec<u8>> { c.all.with { mut s => std.mem.take(mut s.spare) } }
 
-/// How many jobs nobody works on yet.
+/// How many jobs nobody works on yet, without those that are far.
 pub fn Crew.waiting(c: Crew) -> u64 {
     c.all.with { s =>
         let n: u64 = 0
-        for id in s.open..s.next { if s.slots[id % SLOTS].state is .Waiting { n += 1 } }
+        for id in s.open..s.next { if s.slots[id % SLOTS].state is .Waiting && s.slots[id % SLOTS].job is .Some(j) && !j.far { n += 1 } }
         n
     }
 }
 
 pub enum Turn { Job { job: Job }, Wait, Idle }
 
-/// Something to do for whoever hands out the jobs, while no more can be handed out.
-pub fn Crew.help(c: Crew) -> Turn {
+/// Something to do for whoever hands out the jobs, while no more can be handed out. That's nothing
+/// far, unless `any` will do.
+pub fn Crew.help(c: Crew, any: bool) -> Turn {
     c.all.with { mut s =>
-        if s.take() is .Some(job) { return .Job { job } }
+        if s.take(any) is .Some(job) { return .Job { job } }
         if s.open == s.next { return .Idle }
         s.boss_waits = true
         .Wait
@@ -266,10 +273,10 @@ pub struct Worker {
     priv eye: btar.compare.Eye = btar.compare.Eye.new()
 }
 
-/// How much is copied at a time: what fits into the cache, or more when others work on the same
+/// How much is copied at a time: what fits into the cache, or more when another works on the same
 /// file, since only one can write to it.
 const PART: u64 = 256 << 10
-const LARGE: u64 = 1 << 20
+pub const LARGE: u64 = 1 << 20
 
 /// Do all that `job` says. Reports are to be collected by whoever calls this.
 pub fn Worker.run(mut w: Worker, r: btar.place.Rules, job: Job) needs { btar.place.Placing } {
@@ -307,8 +314,17 @@ priv fn Worker.file(mut w: Worker, r: btar.place.Rules, job: Job, t: Task, path:
 
 /// Write some of the contents of a file.
 priv fn Worker.part_of(mut w: Worker, r: btar.place.Rules, job: Job, t: Task, path: [u8]) needs { btar.place.Placing } {
-    try { if t.far { w.carry(r.archive, t.at, t.fd, t.to, t.len, true, LARGE)? } else { btar.sys.write_at(t.fd, job.window[t.at..t.at + t.len], t.to)? } } catch {
+    try { if t.far { w.carry_lane(r.archive, t)? } else { btar.sys.write_at(t.fd, job.window[t.at..t.at + t.len], t.to)? } } catch {
         e => btar.report.Report.once(t.number, btar.report.failing("write", path[t.base.to_u64()..path.len() - 1], e).view_of()),
+    }
+}
+
+/// Copy what this worker has to of a large file.
+priv fn Worker.carry_lane(mut w: Worker, archive: i32, t: Task) needs { btar.place.Placing } fails { std.os.Errno } {
+    let done = t.lane * LARGE
+    while done < t.len {
+        w.carry(archive, t.at + done, t.fd, t.to + done, std.num.min<u64>(LARGE, t.len - done), true, LARGE)?
+        done += t.lanes * LARGE
     }
 }
 

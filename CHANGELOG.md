@@ -10,6 +10,11 @@
 - Replacing an existing archive no longer waits until the new one is on the disk, which ext4 and XFS
   have programs do when they close the file. As with archives that are new, that happens within the
   next half minute.
+- Archives with several large files are extracted 15 to 20% faster, as two of the files are written at the
+  same time. Before, one file followed the other.
+- Extracting uses all CPUs also if there's a `..` in the directory given with `-C`, or a symbolic link on
+  the way to it (as `/tmp` is on macOS). Before, it used one, and took up to three times as long.
+- Extracting takes a fifth of the memory it did.
 - Large files can be extracted to mounts that take writes in order only, as some for storage on the net
   do (`rclone mount`, for example).
 - Any number of names to leave out (`--exclude`, `-X`) takes hardly longer than one. Before, each file was
