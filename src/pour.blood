@@ -1,0 +1,103 @@
+/// Handing out the contents of files instead of making files: to standard output, or to a program.
+namespace btar.pour
+
+pub bundle Pouring = { btar.plan.Planning, btar.child.Spawn, std.sys.Env, std.sys.Clock }
+
+pub fn pour(mut p: btar.plan.Planner, o: btar.options.Options) needs { Pouring } fails { btar.report.Stop } {
+    let environment = if o.to_command.is_some() && !o.to_stdout { btar.child.survive_closed_pipes(); btar.child.environment() } else { [] }
+    while p.advance()? {
+        if p.m.is_file() {
+            if p.m.sparse && !p.sparse_fits() { btar.report.failure(btar.report.about("", p.m.name, ": malformed sparse archive member").view_of()) } else {
+                p.cast()
+                btar.report.Report.flush()
+                if o.to_command is .Some(c) && !o.to_stdout { feed(mut p, o, c, environment)? } else { let _ = give(mut p, 1)? }
+            }
+        }
+        p.reader.pass(p.m)?
+    }
+}
+
+/// Write the file at hand to `fd`. False if whoever reads there has had enough.
+priv fn give(mut p: btar.plan.Planner, fd: i32) -> bool needs { btar.plan.Planning } fails { btar.report.Stop } {
+    let f = btar.members.Flow.new()
+    let at: u64 = 0
+    let failed: Option<std.os.Errno> = .None
+    while p.reader.piece(p.m, mut f)? is .Some(s) {
+        failed = try { fill(fd, s.at - std.num.min<u64>(at, s.at))?; btar.sys.write_all(fd, p.reader.source.data[s.from..s.to])?; Option<std.os.Errno>.None } catch { e => .Some(e) }
+        if failed.is_some() { break }
+        at = s.at + (s.to - s.from)
+    }
+    if p.m.sparse && !f.cut && failed is .None && p.m.meta.size > at {
+        failed = try { fill(fd, p.m.meta.size - at)?; Option<std.os.Errno>.None } catch { e => .Some(e) }
+    }
+    if failed is .Some(e) {
+        if e.code == std.os.EPIPE { return false }
+        btar.report.cannot("write", p.name, e)
+    }
+    true
+}
+
+/// Write `n` zeros.
+priv fn fill(fd: i32, n: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    if n == 0 { return }
+    let zeros = std.Vec.zeroed_u8(std.num.min<u64>(n, 65_536))
+    let left = n
+    while left > 0 {
+        let part = std.num.min<u64>(left, zeros.len())
+        btar.sys.write_all(fd, zeros[0..part])?
+        left -= part
+    }
+}
+
+/// Have a command read the file at hand.
+priv fn feed(mut p: btar.plan.Planner, o: btar.options.Options, command: Vec<u8>, environment: Vec<Vec<u8>>) needs { Pouring } fails { btar.report.Stop } {
+    let all: Vec<Vec<u8>> = environment.clone()
+    describe(p, o, mut all)
+    let (from, to) = btar.child.pipe() ?? { fail btar.report.fatal(b"Cannot create a pipe") }
+    let failed: Option<std.os.Errno> = .None
+    let pid = try { btar.child.start([b"/bin/sh\0".to_vec(), b"-c\0".to_vec(), btar.sys.cpath(command)], all, from, 1)? } catch { e => { failed = .Some(e); 0 } }
+    btar.sys.close(from)
+    if failed is .Some(e) {
+        btar.sys.close(to)
+        btar.report.cannot("exec", b"/bin/sh", e)
+        fail btar.report.gone()
+    }
+    let _ = give(mut p, to)?
+    btar.sys.close(to)
+    let end = btar.child.wait(pid)
+    if !o.ignore_command_error { btar.child.judge(pid, end) }
+}
+
+/// Tell the command about the file at hand.
+priv fn describe(p: btar.plan.Planner, o: btar.options.Options, mut all: Vec<Vec<u8>>) needs { std.sys.Clock } {
+    let m: view btar.members.Member = p.m
+    let wall = std.time.wall_ns()
+    let now = btar.dates.Time { sec: wall / 1_000_000_000, nsec: wall % 1_000_000_000 }
+    all.push(btar.child.variable(b"TAR_VERSION", b"1.35"))
+    all.push(btar.child.variable(b"TAR_ARCHIVE", btar.list.archive_of(o)))
+    all.push(btar.child.variable(b"TAR_VOLUME", b"1"))
+    all.push(btar.child.variable(b"TAR_BLOCKING_FACTOR", std.bytes.of_str("${o.blocking}")))
+    all.push(btar.child.variable(b"TAR_FORMAT", std.bytes.of_str(match m.format { .V7 => "v7", .Ustar => "ustar", .Pax => "posix", _ => "gnu" })))
+    all.push(btar.child.variable(b"TAR_FILETYPE", b"f"))
+    all.push(btar.child.variable(b"TAR_FILENAME", p.name))
+    all.push(btar.child.variable(b"TAR_REALNAME", p.name))
+    all.push(btar.child.variable(b"TAR_MODE", octal(m.meta.mode)))
+    all.push(btar.child.variable(b"TAR_UID", std.bytes.of_str("${m.meta.uid}")))
+    all.push(btar.child.variable(b"TAR_GID", std.bytes.of_str("${m.meta.gid}")))
+    if m.user.len() > 0 { all.push(btar.child.variable(b"TAR_UNAME", m.user)) }
+    if m.group.len() > 0 { all.push(btar.child.variable(b"TAR_GNAME", m.group)) }
+    all.push(btar.child.variable(b"TAR_ATIME", moment(if m.has_atime { m.meta.atime } else { now })))
+    all.push(btar.child.variable(b"TAR_MTIME", moment(m.meta.mtime)))
+    all.push(btar.child.variable(b"TAR_CTIME", moment(if m.has_ctime { m.meta.ctime } else { now })))
+    all.push(btar.child.variable(b"TAR_SIZE", std.bytes.of_str("${if m.sparse { m.meta.size } else { m.stored }}")))
+}
+
+priv fn octal(n: u32) -> Vec<u8> {
+    let out: Vec<u8> = ['0']
+    let digits: u32 = 1
+    while digits < 10 && n >> 3 * digits != 0 { digits += 1 }
+    while digits > 0 { digits -= 1; out.push('0' + (n >> 3 * digits & 7).to_u8()) }
+    out
+}
+
+priv fn moment(t: btar.dates.Time) -> Vec<u8> { std.bytes.of_str(btar.header.time_text(t)) }

@@ -1,0 +1,285 @@
+/// Members of an archive on their way to disk. The archive is cut into jobs, which workers do in
+/// any order, except where one needs what another makes.
+namespace btar.crew
+
+@derive(Copy, Eq)
+pub enum What { File, Link, Symlink, Node, Say, Print }
+
+/// Bytes `from..to` of some text.
+@derive(Copy)
+pub struct Part { pub from: u32 = 0, pub to: u32 = 0 }
+
+/// Those bytes.
+@inline
+pub fn Part.of(p: Part, text: Vec<u8>) -> [u8] from { text } { text[p.from.to_u64()..p.to.to_u64()] }
+
+/// One thing to do. Names are in the job's `text`, each with a NUL at its end.
+@derive(Copy)
+pub struct Task {
+    pub what: What
+    pub kind: u8 = 0
+    pub path: Part = Part {}
+    /// How much of the path is there because of `--directory` only.
+    pub base: u32 = 0
+    pub target: Part = Part {}
+    pub wanted: btar.place.Wanted = btar.place.Wanted { mode: 0, uid: 0, gid: 0, mtime: btar.dates.Time { sec: 0 } }
+    pub major: u32 = 0
+    pub minor: u32 = 0
+    /// Where the contents are: in the job's window, or in the archive if they are `far`.
+    pub at: u64 = 0
+    pub len: u64 = 0
+    pub far: bool = false
+    /// For a sparse file, which of the job's `runs` say where contents go, and its size.
+    pub runs: Part = Part {}
+    pub size: u64 = 0
+    pub say: btar.report.Kind = .Note
+    /// Whether the target of a hard link has to be looked at first.
+    pub look: bool = false
+}
+
+pub struct Job {
+    pub id: u64
+    pub window: Vec<u8> = []
+    pub text: Vec<u8> = []
+    pub tasks: Vec<Task> = []
+    pub runs: Vec<btar.board.Run> = []
+    /// Jobs that have to be done before.
+    pub needs: Vec<u64> = []
+    /// Whether all earlier jobs have to be.
+    pub alone: bool = false
+}
+
+/// What is left of a job.
+pub struct Done {
+    pub id: u64
+    pub window: Vec<u8>
+    pub events: Vec<btar.report.Event>
+}
+
+@derive(Copy, Eq)
+priv enum State { Free, Waiting, Running, Done }
+
+priv struct Slot {
+    state: State
+    job: Option<Job>
+    done: Option<Done>
+}
+
+const SLOTS: u64 = 64
+
+priv struct Slots {
+    slots: Vec<Slot>
+    /// The first job whose result nobody has taken yet, and the first that isn't done.
+    first: u64
+    open: u64
+    /// The number of the next job.
+    next: u64
+    sleepers: u64
+    boss_waits: bool
+    closed: bool
+    spare: Vec<Vec<u8>>
+}
+
+pub linear struct Crew {
+    priv all: std.sync.Mutex<Slots>
+    priv work: std.sync.Semaphore
+    priv ready: std.sync.Semaphore
+}
+
+pub fn Worker.new() -> Worker { Worker {} }
+
+/// A crew whose first job has number `first`.
+pub fn Crew.new(first: u64) -> Crew {
+    let slots: Vec<Slot> = []
+    for _ in 0..SLOTS { slots.push(Slot { state: .Free, job: .None, done: .None }) }
+    Crew {
+        all: std.sync.Mutex.new(Slots { slots, first, open: first, next: first, sleepers: 0, boss_waits: false, closed: false, spare: [] }),
+        work: std.sync.Semaphore.new(0), ready: std.sync.Semaphore.new(0),
+    }
+}
+
+pub fn Crew.release(move c: Crew) {
+    let Crew { all, work: _, ready: _ } = move c
+    let _ = all.into_inner()
+}
+
+priv fn Slots.is_done(s: Slots, id: u64) -> bool { id < s.open || s.slots[id % SLOTS].state is .Done }
+
+/// A job that can be done now.
+priv fn Slots.take(mut s: Slots) -> Option<Job> {
+    for id in s.open..s.next {
+        let i = id % SLOTS
+        if !(s.slots[i].state is .Waiting) { continue }
+        let able = true
+        if s.slots[i].job is .Some(j) {
+            if j.alone && id > s.open { able = false }
+            for n in j.needs { if !s.is_done(n) { able = false; break } }
+        }
+        if able {
+            s.slots[i].state = .Running
+            return s.slots[i].job.take()
+        }
+    }
+    .None
+}
+
+/// The next job for a worker, or nothing when the work is over.
+pub fn Crew.take(c: Crew) -> Option<Job> {
+    loop {
+        let (got, closed) = c.all.with { mut s =>
+            let got = s.take()
+            if got is .None && !s.closed { s.sleepers += 1 }
+            (got, s.closed)
+        }
+        if closed || got is .Some(_) { return got }
+        c.work.acquire(1)
+    }
+}
+
+/// Hand in what came of a job.
+pub fn Crew.finish(c: Crew, move done: Done) {
+    let given: Option<Done> = .Some(move done)
+    let (wake, boss) = c.all.with { mut s =>
+        if given.take() is .Some(d) {
+            let i = d.id % SLOTS
+            s.slots[i].state = .Done
+            s.slots[i].done = .Some(d)
+        }
+        while s.open < s.next && s.slots[s.open % SLOTS].state is .Done { s.open += 1 }
+        // Others may have waited for this one.
+        let wake = s.sleepers
+        s.sleepers = 0
+        let boss = s.boss_waits
+        s.boss_waits = false
+        (wake, boss)
+    }
+    if wake > 0 { c.work.release(wake) }
+    if boss { c.ready.release(1) }
+}
+
+/// Whether another job fits.
+pub fn Crew.has_room(c: Crew) -> bool { c.all.with { s => s.next - s.first < SLOTS } }
+
+/// Let workers have a job. There has to be room.
+pub fn Crew.submit(c: Crew, move job: Job) {
+    let given: Option<Job> = .Some(move job)
+    let wake = c.all.with { mut s =>
+        let i = s.next % SLOTS
+        s.next += 1
+        s.slots[i].state = .Waiting
+        s.slots[i].job = given.take()
+        let wake: u64 = if s.sleepers > 0 { 1 } else { 0 }
+        s.sleepers -= wake
+        wake
+    }
+    if wake > 0 { c.work.release(1) }
+}
+
+/// The results of all jobs that are done, up to the first that isn't.
+pub fn Crew.reap(c: Crew) -> Vec<Done> {
+    c.all.with { mut s =>
+        let out: Vec<Done> = []
+        while s.first < s.open {
+            let i = s.first % SLOTS
+            s.slots[i].state = .Free
+            if s.slots[i].done.take() is .Some(d) { out.push(d) }
+            s.first += 1
+        }
+        out
+    }
+}
+
+/// How many jobs nobody works on yet.
+pub fn Crew.waiting(c: Crew) -> u64 {
+    c.all.with { s =>
+        let n: u64 = 0
+        for id in s.open..s.next { if s.slots[id % SLOTS].state is .Waiting { n += 1 } }
+        n
+    }
+}
+
+pub enum Turn { Job { job: Job }, Wait, Idle }
+
+/// Something to do for whoever hands out the jobs, while no more can be handed out.
+pub fn Crew.help(c: Crew) -> Turn {
+    c.all.with { mut s =>
+        if s.take() is .Some(job) { return .Job { job } }
+        if s.open == s.next { return .Idle }
+        s.boss_waits = true
+        .Wait
+    }
+}
+
+/// Wait until some job is done, after `help` said so.
+pub fn Crew.wait(c: Crew) { c.ready.acquire(1) }
+
+/// Send the workers home once all jobs are taken.
+pub fn Crew.close(c: Crew) {
+    let sleepers = c.all.with { mut s =>
+        s.closed = true
+        let n = s.sleepers
+        s.sleepers = 0
+        n
+    }
+    if sleepers > 0 { c.work.release(sleepers) }
+}
+
+/// Does jobs, one after the other.
+pub struct Worker {
+    priv part: Vec<u8> = []
+}
+
+const PART: u64 = 256 << 10
+
+/// Do all that `job` says. Reports are to be collected by whoever calls this.
+pub fn Worker.run(mut w: Worker, r: btar.place.Rules, job: Job) needs { btar.place.Placing } {
+    for t in job.tasks {
+        let path = t.path.of(job.text)
+        let base = t.base.to_u64()
+        match t.what {
+            .Print => btar.report.Report.print(path),
+            .Say => btar.report.Report.say(t.say, path),
+            .File => w.file(r, job, t, path),
+            .Symlink => if btar.place.prepare(r, path, base, t.wanted) { btar.place.symlink(r, path, base, t.target.of(job.text), t.wanted) },
+            .Link => if btar.place.prepare(r, path, base, t.wanted) { btar.place.link(r, path, base, t.target.of(job.text), t.look) },
+            .Node => if btar.place.prepare(r, path, base, t.wanted) { btar.place.node(r, path, base, t.kind, t.major.to_u64(), t.minor.to_u64(), t.wanted) },
+        }
+    }
+}
+
+priv fn Worker.file(mut w: Worker, r: btar.place.Rules, job: Job, t: Task, path: [u8]) needs { btar.place.Placing } {
+    let base = t.base.to_u64()
+    if !btar.place.prepare(r, path, base, t.wanted) { return }
+    let .Some(fd) = btar.place.create(r, path, base, t.wanted) else { return }
+    let failed = try { w.fill(r, job, t, fd)?; Option<std.os.Errno>.None } catch { e => .Some(e) }
+    if failed is .Some(e) { btar.report.cannot("write", path[base..path.len() - 1], e) }
+    btar.place.finish(r, fd, path, base, t.wanted)
+}
+
+/// Write the contents of a file.
+priv fn Worker.fill(mut w: Worker, r: btar.place.Rules, job: Job, t: Task, fd: i32) needs { btar.place.Placing } fails { std.os.Errno } {
+    if t.runs.to == 0 {
+        if t.far { w.carry(r.archive, t.at, fd, 0, t.len, false)? } else if t.len > 0 { btar.sys.write_all(fd, job.window[t.at..t.at + t.len])? }
+        return
+    }
+    let at = t.at
+    for i in t.runs.from..t.runs.to {
+        let run = job.runs[i.to_u64()]
+        if t.far { w.carry(r.archive, at, fd, run.at, run.len, true)? } else { btar.sys.write_at(fd, job.window[at..at + run.len], run.at)? }
+        at += (run.len + 511) / 512 * 512
+    }
+    let _ = btar.sys.Sys.ftruncate(fd, t.size.to_i64())?
+}
+
+/// Copy `len` bytes from one file to another.
+priv fn Worker.carry(mut w: Worker, from: i32, from_at: u64, to: i32, to_at: u64, len: u64, seek: bool) needs { btar.place.Placing } fails { std.os.Errno } {
+    if w.part.len() == 0 { w.part = std.Vec.zeroed_u8(PART) }
+    let done: u64 = 0
+    while done < len {
+        let want = std.num.min<u64>(PART, len - done)
+        let got = try { std.os.Libc.pread(from, mut w.part[0..want], (from_at + done).to_i64())?.to_u64() } catch { e => if e.code == std.os.EINTR { continue } else { fail e } }
+        if got == 0 { fail std.os.Errno { code: std.os.EIO } }
+        if seek { btar.sys.write_at(to, w.part[0..got], to_at + done)? } else { btar.sys.write_all(to, w.part[0..got])? }
+        done += got
+    }
+}

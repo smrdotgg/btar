@@ -347,16 +347,16 @@ priv fn open_directory(dir: i32, name: [u8], follow: bool) -> i32 needs { btar.s
     btar.sys.Sys.openat(dir, name, flags, 0)?
 }
 
-/// Everything in directory `fd`.
-priv fn Walker.read_directory(mut w: Walker, fd: i32) -> btar.board.Entries needs { std.os.Libc } fails { std.os.Errno } {
+/// Everything in directory `fd`. `chunk` is for the system to write to.
+pub fn read_directory(fd: i32, mut chunk: std.bytes.Bytes) -> btar.board.Entries needs { std.os.Libc } fails { std.os.Errno } {
     let all = btar.board.Entries { text: [], list: [] }
     let d = std.os.DirFd.from_raw(fd)
     let cursor = std.os.DirCursor.new()
     let failed = try {
-        while cursor.read_chunk(d, mut w.chunk, 32 << 10)? {
-            while cursor.next_in_chunk(w.chunk)? is .Some(e) {
+        while cursor.read_chunk(d, mut chunk, 32 << 10)? {
+            while cursor.next_in_chunk(chunk)? is .Some(e) {
                 let at = all.text.len().to_u32()
-                all.text.push_bytes(w.chunk.view_range(e.name_off, e.name_off + e.name_len + 1))
+                all.text.push_bytes(chunk.view_range(e.name_off, e.name_off + e.name_len + 1))
                 all.list.push(btar.board.Entry { at, len: e.name_len.to_u32(), kind: e.dtype, ino: e.ino })
             }
         }
@@ -392,7 +392,7 @@ priv fn Walker.directory(mut w: Walker, job: Job, b: btar.board.Board, dir: i32,
     let st = std.sys.zero_stat()
     let all = try {
         let _ = std.os.Libc.fstat(fd, mut st)?
-        if s.recursive { w.read_directory(fd)? } else { btar.board.Entries { text: [], list: [] } }
+        if s.recursive { read_directory(fd, mut w.chunk)? } else { btar.board.Entries { text: [], list: [] } }
     } catch { e => { w.unusable(job, "read", e, s); return } }
     all.sort(job.options.sort)
     let len = w.path.len()

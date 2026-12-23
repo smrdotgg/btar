@@ -62,11 +62,11 @@ priv fn Picker.add(mut p: Picker, text: [u8], flags: btar.glob.Flags) {
 /// Whether all members are asked for.
 pub fn Picker.all(p: Picker) -> bool { p.names.len() == 0 }
 
-/// See to it that each `-C` leads somewhere.
-pub fn Picker.check(p: Picker) needs { btar.sys.Sys, btar.report.Report } fails { btar.report.Stop } {
-    for i in 1..p.bases.len() {
-        try { btar.sys.close(btar.sys.Sys.openat(btar.sys.AT_FDCWD, btar.sys.cpath(p.bases[i]), std.os.O_RDONLY | std.os.o_directory() | std.os.O_CLOEXEC, 0)?) } catch {
-            e => { btar.report.cannot("open", p.bases[i][0..btar.names.trimmed(p.bases[i])], e); fail btar.report.gone() }
+/// See to it that `-C` led somewhere for directory `i`.
+pub fn Picker.check(p: Picker, i: u32) needs { btar.sys.Sys, btar.report.Report } fails { btar.report.Stop } {
+    for b in p.bases[1..i.to_u64() + 1] {
+        try { btar.sys.close(btar.sys.Sys.openat(btar.sys.AT_FDCWD, btar.sys.cpath(b), std.os.O_RDONLY | std.os.o_directory() | std.os.O_CLOEXEC, 0)?) } catch {
+            e => { btar.report.cannot("open", b[0..btar.names.trimmed(b)], e); fail btar.report.gone() }
         }
     }
 }

@@ -28,6 +28,23 @@ pub struct Member {
     pub offset: u64 = 0
 }
 
+/// How far the contents of a member have been read.
+pub struct Flow {
+    priv run: u64 = 0
+    priv done: u64 = 0
+    /// Whether the archive ended before they did.
+    pub cut: bool = false
+}
+
+/// Some of the contents: bytes `from..to` of the archive's window, which belong at `at` in the file.
+@derive(Copy)
+pub struct Piece { pub at: u64, pub from: u64, pub to: u64 }
+
+pub fn Flow.new() -> Flow { Flow {} }
+
+/// Whether the member is a file, or something that's treated like one.
+pub fn Member.is_file(m: Member) -> bool { !(m.meta.kind is '1' | '2' | '3' | '4' | '5' | '6' | 'D') }
+
 pub fn Member.new() -> Member { Member { meta: btar.header.Meta { kind: '0' } } }
 
 /// What comes next in an archive.
@@ -517,6 +534,31 @@ pub fn Reader.check_label(mut r: Reader, o: btar.options.Options) needs { Readin
     } else { out.push_str("Archive not labeled to match ") }
     btar.report.Report.push_quoted(mut out, want)
     fail btar.report.fatal(out.view_of())
+}
+
+/// The next of the contents of `m`. What's left of its last block can't be given.
+pub fn Reader.piece(mut r: Reader, m: Member, mut f: Flow) -> Option<Piece> needs { Reading } fails { btar.report.Stop } {
+    loop {
+        let run = btar.board.Run { at: 0, len: m.stored }
+        if m.sparse {
+            if f.run == m.runs.len() { return .None }
+            run = m.runs[f.run]
+        } else if f.run > 0 { return .None }
+        let left = run.len - f.done
+        if left == 0 { f.run += 1; f.done = 0; continue }
+        if !r.source.need(BLOCK)? {
+            btar.report.failure(b"Unexpected EOF in archive")
+            f.cut = true
+            return .None
+        }
+        let n = std.num.min<u64>(r.source.held() / BLOCK * BLOCK, (left + BLOCK - 1) / BLOCK * BLOCK)
+        let from = r.source.at
+        let at = run.at + f.done
+        r.source.at += n
+        n = std.num.min<u64>(n, left)
+        f.done += n
+        return .Some(Piece { at, from, to: from + n })
+    }
 }
 
 /// Go past the data of `m`, wherever in it we are.

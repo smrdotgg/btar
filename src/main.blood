@@ -15,7 +15,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run(name: Vec<u8>, utf8: bool, status: Shared<Atomic<u8>>, voice: Shared<std.sync.Mutex<btar.report.Voice>>) -> u8 needs { std.sys.Env, std.sys.Clock, std.os.Libc, std.tasks.Tasks, btar.sys.Sys, btar.transform.Regex } fails { btar.report.Stop } {
+priv fn run(name: Vec<u8>, utf8: bool, status: Shared<Atomic<u8>>, voice: Shared<std.sync.Mutex<btar.report.Voice>>) -> u8 needs { std.sys.Env, std.sys.Clock, std.os.Libc, std.tasks.Tasks, btar.sys.Sys, btar.child.Spawn, btar.transform.Regex } fails { btar.report.Stop } {
     let before = btar.quote.Quoting { utf8, also: [':'] }
     let more = std.sys.Env.var_bytes("TAR_OPTIONS")
     let parsed = provide { btar.report.Report.Terminal(name.clone(), move before, status.share(), voice.share()) } {
@@ -29,6 +29,7 @@ priv fn run(name: Vec<u8>, utf8: bool, status: Shared<Atomic<u8>>, voice: Shared
                 match options.mode {
                     .Create => btar.create.create(options)?,
                     .List => btar.list.list(options)?,
+                    .Extract => btar.extract.extract(options)?,
                     .TestLabel => btar.list.test_label(options)?,
                     _ => fail btar.report.fatal(b"This isn't implemented yet"),
                 }

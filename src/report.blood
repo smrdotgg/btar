@@ -83,6 +83,46 @@ pub layer Report.Terminal(move program: Vec<u8>, move quoting: btar.quote.Quotin
     fn redirect(fd: i32) { voice.with_mutex { mut v => { v.fd = fd } } }
 }
 
+/// Something that was said while others were still to be heard.
+pub enum Event {
+    Say { kind: Kind, text: Vec<u8> }
+    Tell { text: str }
+    Print { text: Vec<u8> }
+}
+
+/// Writes down what is said, to be said later.
+pub layer Report.Recorder(move into: Shared<std.sync.Mutex<Vec<Event>>>): Report needs { Report } {
+    fn say(kind: Kind, text: [u8]) { into.with_mutex { mut v => v.push(.Say { kind, text: text.to_vec() }) } }
+    fn style() -> btar.quote.Style { Report.style() }
+    fn push_name(mut out: std.bytes.Bytes, name: [u8]) { Report.push_name(mut out, name) }
+    fn push_quoted(mut out: std.bytes.Bytes, text: [u8]) { Report.push_quoted(mut out, text) }
+    fn hint(short: bool) { Report.hint(short) }
+    fn program() -> str { Report.program() }
+    fn tell(text: str) { into.with_mutex { mut v => v.push(.Tell { text: text.clone() }) } }
+    fn print(text: [u8]) { into.with_mutex { mut v => add_text(mut v, text) } }
+    fn flush() {}
+    fn redirect(fd: i32) { Report.redirect(fd) }
+}
+
+/// Add to the last text, if nothing was said since.
+priv fn add_text(mut v: Vec<Event>, text: [u8]) {
+    if v.len() > 0 && v[v.len() - 1] is .Print { .. } {
+        let last = v.pop() ?? .Print { text: [] }
+        if last is .Print { text: before } { let all = before.clone(); all.push_bytes(text); v.push(.Print { text: all }) }
+        return
+    }
+    v.push(.Print { text: text.to_vec() })
+}
+
+/// Say what was written down.
+pub fn replay(events: Vec<Event>) needs { Report } {
+    for e in events { match e {
+        .Say { kind, text } => Report.say(kind, text),
+        .Tell { text } => Report.tell(text),
+        .Print { text } => Report.print(text),
+    } }
+}
+
 priv fn raise(status: Atomic<u8>, kind: Kind) {
     let to: u8 = match kind { .Note => 0, .Differs => 1, .Failure => 2 }
     let now = status.load(.Relaxed)

@@ -1,0 +1,55 @@
+/// Moving files out of the way instead of deleting them.
+namespace btar.backup
+
+/// Rename what is at `path`, unless it's a directory. False if that can't be done.
+pub fn move_away(r: btar.place.Rules, path: [u8], base: u64) -> bool needs { btar.place.Placing } {
+    let st = std.sys.zero_stat()
+    try { let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, path, mut st, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { .. } => return true }
+    if std.sys.stat_mode(st) & 0o170000 == 0o040000 { return true }
+    let old = path[0..path.len() - 1]
+    let new = old.to_vec()
+    let last: u64 = if r.backup is .Simple { 0 } else { newest(old) }
+    if r.backup is .Simple || r.backup is .Existing && last == 0 { new.push_bytes(r.suffix) } else { new.push_bytes(std.bytes.of_str(".~${last + 1}~")) }
+    new.push(0)
+    let shown_old = old[std.num.min<u64>(base, old.len())..old.len()]
+    let shown_new = new[std.num.min<u64>(base, new.len() - 1)..new.len() - 1]
+    let failed = try { let _ = btar.sys.Sys.renameat(btar.sys.AT_FDCWD, path, btar.sys.AT_FDCWD, new)?; Option<std.os.Errno>.None } catch { e => .Some(e) }
+    if failed is .Some(e) {
+        btar.place.cannot_link("rename", shown_old, shown_new, e)
+        btar.report.failure(btar.report.about("", shown_old, ": Was unable to backup this file: ${btar.sys.message(e.code)}").view_of())
+        return false
+    }
+    if r.verbose > 0 {
+        let out = std.bytes.Bytes.new()
+        out.push_str("Renaming ")
+        btar.report.Report.push_quoted(mut out, shown_old)
+        out.push_str(" to ")
+        btar.report.Report.push_quoted(mut out, shown_new)
+        out.push_byte('\n')
+        btar.report.Report.print(out.view_of())
+    }
+    true
+}
+
+/// The highest number of a backup of `path`, or 0.
+priv fn newest(path: [u8]) -> u64 needs { btar.sys.Sys, std.os.Libc } {
+    let slash: u64 = if std.bytes.rfind_byte(path, '/') is .Some(i) { i + 1 } else { 0 }
+    let name = path[slash..path.len()]
+    let dir = btar.sys.cpath(if slash == 0 { std.bytes.of_str(".") } else { path[0..slash].to_vec() })
+    let fd = btar.sys.Sys.openat(btar.sys.AT_FDCWD, dir, std.os.O_RDONLY | std.os.o_directory() | std.os.O_CLOEXEC, 0) ?? { return 0 }
+    let chunk = std.bytes.Bytes.new()
+    let all = try btar.walk.read_directory(fd, mut chunk)
+    btar.sys.close(fd)
+    let .Ok(in_it) = all else { return 0 }
+    let most: u64 = 0
+    for e in in_it.list {
+        let n = in_it.text[e.at.to_u64()..(e.at + e.len).to_u64()]
+        if n.len() < name.len() + 4 || !std.bytes.starts_with(n, name) { continue }
+        let rest = n[name.len()..n.len()]
+        if rest[0] != '.' || rest[1] != '~' || rest[2] == '0' || rest[rest.len() - 1] != '~' || rest.len() > 21 { continue }
+        let v: u64 = 0
+        for c in rest[2..rest.len() - 1] { if c >= '0' && c <= '9' { v = v * 10 + (c - '0').to_u64() } else { v = 0; break } }
+        most = std.num.max<u64>(most, v)
+    }
+    most
+}

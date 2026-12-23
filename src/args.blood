@@ -235,6 +235,9 @@ priv struct Parser {
     skip_old: bool
     o_given: bool
     one_top_level: bool
+    suffix_given: bool
+    /// Whether backups are asked for without saying of which kind.
+    control: bool
 }
 
 /// What a command line comes to: work to do, or text to print.
@@ -262,7 +265,7 @@ priv fn misspelt(why: [u8]) -> btar.report.Stop needs { btar.report.Report } {
     btar.report.Stop { code: 64 }
 }
 
-pub fn parse(args: Vec<std.bytes.Bytes>, more: Option<Vec<u8>>) -> Parsed needs { btar.report.Report, btar.sys.Sys, std.sys.Clock, std.os.Libc, btar.transform.Regex } fails { btar.report.Stop } {
+pub fn parse(args: Vec<std.bytes.Bytes>, more: Option<Vec<u8>>) -> Parsed needs { btar.report.Report, btar.sys.Sys, std.sys.Env, std.sys.Clock, std.os.Libc, btar.transform.Regex } fails { btar.report.Stop } {
     let words: Vec<Vec<u8>> = []
     if more is .Some(m) { split(m, mut words)? }
     for i in 0..args.len() {
@@ -278,7 +281,7 @@ pub fn parse(args: Vec<std.bytes.Bytes>, more: Option<Vec<u8>>) -> Parsed needs 
     let p = Parser {
         o: btar.options.Options {}, matching: Matching {}, nul: false, verbatim: false, unquote: true,
         dangling: [], names: 0, times: [], pax_given: false, listed: false, lists: [], now: btar.dates.Time { sec: wall / 1_000_000_000, nsec: wall % 1_000_000_000 },
-        warnings_on: 0, warnings_off: 0, keep_old: false, skip_old: false, o_given: false, one_top_level: false,
+        warnings_on: 0, warnings_off: 0, keep_old: false, skip_old: false, o_given: false, one_top_level: false, suffix_given: false, control: false,
     }
     if p.words(words, .None)? is .Some(t) { return .Text(move t) }
     p.finish()?
@@ -449,6 +452,20 @@ priv fn size(s: [u8], unit: u64) -> Option<u64> {
         _ => return .None,
     }
     .Some(v.checked_mul(times) ?? { return .None })
+}
+
+priv fn backup_kind(option: str, v: [u8]) -> btar.options.Backup needs { btar.report.Report } fails { btar.report.Stop } {
+    match choice(option, v, ["none|off", "simple|never", "existing|nil", "numbered|t"])? { 0 => .None, 1 => .Simple, 2 => .Existing, _ => .Numbered }
+}
+
+/// What's left of an archive's name without its directory and the ending that says what it is.
+priv fn top_of(name: [u8]) -> Option<Vec<u8>> {
+    let base = name[(if std.bytes.rfind_byte(name, '/') is .Some(i) { i + 1 } else { 0 })..name.len()]
+    for e in [".tar", ".tar.gz", ".tgz", ".taz", ".tar.Z", ".taZ", ".tar.bz2", ".tz2", ".tbz2", ".tbz", ".tar.xz", ".txz", ".tar.lz", ".tar.lzma", ".tlz", ".tar.lzo", ".tar.zst", ".tzst", ".gz"] {
+        let end = std.bytes.of_str(e)
+        if base.len() > end.len() && std.bytes.eq(base[base.len() - end.len()..base.len()], end) { return .Some(base[0..base.len() - end.len()].to_vec()) }
+    }
+    .None
 }
 
 /// Which of `words` the value `v` of `option` means. Synonyms are separated by `|`.
@@ -884,10 +901,15 @@ priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: s
         "occurrence" => p.o.occurrence = .Some(if given.is_some() { number(v) ?? { fail btar.report.fatal("${text(v)}: Invalid number") } } else { 1 }),
         "starting-file" => p.o.starting_file = .Some(v),
         "preserve-order" => p.o.same_order = true,
-        "backup" => p.o.backup = if given.is_some() {
-            match choice("--backup", v, ["none|off", "simple|never", "existing|nil", "numbered|t"])? { 0 => .None, 1 => .Simple, 2 => .Existing, _ => .Numbered }
-        } else { .Existing },
-        "suffix" => { p.o.suffix = v; if p.o.backup is .None { p.o.backup = .Existing } }
+        "backup" => {
+            p.control = given.is_none()
+            p.o.backup = if given.is_some() { backup_kind("--backup", v)? } else { .Existing }
+        }
+        "suffix" => {
+            p.o.suffix = v
+            p.suffix_given = true
+            if p.o.backup is .None { p.o.backup = .Existing; p.control = true }
+        }
         "interactive" => p.o.interactive = true,
         "acls" => p.o.acls = .Some(true),
         "no-acls" => p.o.acls = .Some(false),
@@ -962,7 +984,7 @@ priv fn Parser.tag(mut p: Parser, name: [u8], rule: btar.options.TagRule, cache:
 }
 
 /// What can only be judged with every option known.
-priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys } fails { btar.report.Stop } {
+priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys, std.sys.Env } fails { btar.report.Stop } {
     let m = p.o.mode
     if m is .None {
         fail usage(b"You must specify one of the '-Acdtrux', '--delete' or '--test-label' options")
@@ -976,6 +998,11 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys } 
     if p.o.occurrence.is_some() {
         if p.names == 0 { fail usage(b"--occurrence is meaningless without a file list") }
         if !(m is .Delete | .Compare | .Extract | .List) { fail usage("'--occurrence' cannot be used with '${letter(m)}'") }
+    }
+    if !(m is .Compare | .Extract | .List) {
+        // These are about archives that are read from start to end.
+        if p.o.starting_file.is_some() { fail usage("'--starting-file' cannot be used with '${letter(m)}'") }
+        if p.o.same_order { fail usage("'--same-order' cannot be used with '${letter(m)}'") }
     }
     if p.o.archives.len() > 1 && !p.o.multi_volume { fail usage(b"Multiple archive files require '-M' option") }
     if p.o.snapshot.is_some() && p.o.newer.is_some() { fail usage(b"Cannot combine --listed-incremental with --newer") }
@@ -1001,6 +1028,16 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys } 
         fail usage(b"GNU features wanted on incompatible archive format")
     }
     if p.o.multi_volume && p.o.tape_length > 0 && p.o.tape_length < p.o.blocking * 512 { fail usage(b"Volume length cannot be less than record size") }
+    if p.one_top_level && !(m is .Compare | .Extract | .List) { fail usage("'--one-top-level' cannot be used with '${letter(m)}'") }
+    if p.one_top_level && p.o.top_level.is_none() {
+        let archive: Vec<u8> = if p.o.archives.len() > 0 { p.o.archives[0].clone() } else { [] }
+        let .Some(top) = top_of(archive) else {
+            fail usage(b"Cannot deduce top-level directory name; please set it explicitly with --one-top-level=DIR")
+        }
+        p.o.top_level = .Some(top)
+    }
+    if p.control { if std.sys.Env.var_bytes("VERSION_CONTROL") is .Some(v) { if v.len() > 0 { p.o.backup = backup_kind("$$VERSION_CONTROL", v.view_of())? } } }
+    if !p.suffix_given { p.o.suffix = if std.sys.Env.var_bytes("SIMPLE_BACKUP_SUFFIX") is .Some(v) { v.view_of().to_vec() } else { std.bytes.of_str("~") } }
     if m is .Create && p.names == 0 && !p.listed && p.o.snapshot.is_none() {
         fail usage(b"Cowardly refusing to create an empty archive")
     }
@@ -1034,5 +1071,5 @@ priv fn note_time(option: str, words: Vec<u8>, t: btar.dates.Time, utc: bool) ne
 }
 
 priv fn letter(m: btar.options.Mode) -> str {
-    match m { .Create => "-c", .Append => "-r", .Update => "-u", .Extract => "-x", .List => "-t", .Compare => "-d", .Concatenate => "-A", .TestLabel => "--test-label", _ => "" }
+    match m { .Create => "-c", .Append => "-r", .Update => "-u", .Extract => "-x", .List => "-t", .Compare => "-d", .Concatenate => "-A", .Delete => "-D", .TestLabel => "--test-label", _ => "" }
 }

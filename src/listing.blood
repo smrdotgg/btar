@@ -67,7 +67,7 @@ pub fn Lister.push(mut s: Lister, mut out: std.bytes.Bytes, m: Line) needs { bta
 }
 
 /// Append the mode as `ls` shows it.
-priv fn push_mode(mut out: std.bytes.Bytes, kind: u8, mode: u32) {
+pub fn push_mode(mut out: std.bytes.Bytes, kind: u8, mode: u32) {
     let first: u8 = match kind {
         '1' => 'h', '2' => 'l', '3' => 'c', '4' => 'b', '5' | 'D' => 'd', '6' => 'p', '7' => 'C', 'V' => 'V', 'M' => 'M', 'L' | 'K' => 'L',
         '0' | 0 | 'S' => '-', _ => '?',

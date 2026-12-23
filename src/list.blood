@@ -7,12 +7,12 @@ pub fn list(o: btar.options.Options) needs { btar.members.Reading, btar.transfor
     let r = btar.members.Reader.new(btar.source.open(archive_of(o), o)?, o)
     let picker = btar.select.Picker.new(o)
     r.check_label(o)?
-    picker.check()?
     let lister = btar.listing.Lister.of(o, o.verbose > 0)
     let namer = btar.names.Namer.new(o)
     let m = btar.members.Member.new()
     let out = std.bytes.Bytes.new()
     let name: Vec<u8> = []
+    let entered: u32 = 0
     let link: Vec<u8> = []
     loop {
         match r.next(mut m)? {
@@ -20,7 +20,9 @@ pub fn list(o: btar.options.Options) needs { btar.members.Reading, btar.transfor
             .End => { if o.block_number { btar.report.Report.print(std.bytes.of_str("block ${r.zeros_at / 512}: ** Block of NULs **\n")) }; break }
             .Cut => { if o.block_number { btar.report.Report.print(std.bytes.of_str("block ${r.source.place() / 512}: ** End of File **\n")) }; break }
         }
-        if m.meta.kind == 'V' || m.meta.kind == 'M' || picker.pick(m) is .Some(_) {
+        let base: Option<u32> = if m.meta.kind == 'V' || m.meta.kind == 'M' { .Some(0) } else { picker.pick(m) }
+        if base is .Some(b) {
+            if b > entered { picker.check(b)?; entered = b }
             if m.meta.kind != 'V' {
                 namer.member(m.name, mut name)
                 if m.meta.kind == '1' || m.meta.kind == '2' { namer.link(m.link, m.meta.kind == '2', mut link) }

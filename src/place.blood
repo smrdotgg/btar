@@ -1,0 +1,424 @@
+/// Putting files where they belong: around what is there already, and with all that the archive
+/// says about them. Paths passed here end with a NUL.
+namespace btar.place
+
+pub bundle Placing = { btar.sys.Sys, std.os.Libc, btar.report.Report }
+
+/// What everyone who puts files in place goes by.
+pub struct Rules {
+    pub existing: btar.options.Existing
+    pub recursive_unlink: bool
+    pub keep_directory_symlink: bool
+    pub umask: u32
+    pub same_owner: bool
+    pub same_permissions: bool
+    pub touch: bool
+    pub verbose: u64
+    pub warnings: u64
+    pub now: btar.dates.Time
+    pub uid: u32
+    pub gid: u32
+    /// Where to read the archive from, for contents that weren't read yet.
+    pub archive: i32
+    pub backup: btar.options.Backup
+    pub suffix: Vec<u8>
+}
+
+/// What a file is to become.
+@derive(Copy)
+pub struct Wanted {
+    pub mode: u32
+    pub uid: u32
+    pub gid: u32
+    pub mtime: btar.dates.Time
+}
+
+/// What came of making a directory.
+@derive(Copy, Eq)
+pub enum Made {
+    /// It's left as it is, or there is none.
+    Nothing
+    /// It's new, and has these permissions for now.
+    New { mode: u32 }
+    /// It was there, and is to change.
+    Old
+}
+
+@derive(Copy, Eq)
+priv enum Way { Again, Skip, Blocked }
+
+priv fn shown(path: [u8], base: u64) -> [u8] from { path } { path[std.num.min<u64>(base, path.len() - 1)..path.len() - 1] }
+
+/// `path` as messages show directories: without a slash at its end.
+priv fn shown_trimmed(path: [u8], base: u64) -> [u8] from { path } {
+    let s = shown(path, base)
+    s[0..btar.names.trimmed(s)]
+}
+
+/// The permissions a file of `mode` gets.
+pub fn Rules.mode(r: Rules, mode: u32) -> u32 { if r.same_permissions { mode & 0o7777 } else { mode & 0o777 & ~r.umask } }
+
+/// Say that something can't be done to a file.
+pub fn cannot(what: str, name: [u8], e: std.os.Errno) needs { btar.report.Report, btar.sys.Sys } { btar.report.cannot(what, name, e) }
+
+/// Take away what is at `path`. A directory has to be empty, unless all in it may go.
+pub fn remove(r: Rules, path: [u8]) needs { btar.sys.Sys, std.os.Libc } fails { std.os.Errno } {
+    let failed = try { let _ = btar.sys.Sys.unlinkat(btar.sys.AT_FDCWD, path, 0)?; return } catch { e => e }
+    if failed.code == std.os.ENOENT { return }
+    if failed.code != std.os.EISDIR && failed.code != std.os.EPERM { fail failed }
+    let st = std.sys.zero_stat()
+    let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, path, mut st, std.os.AT_SYMLINK_NOFOLLOW)?
+    if std.sys.stat_mode(st) & 0o170000 != 0o040000 { fail failed }
+    let full = try { let _ = btar.sys.Sys.unlinkat(btar.sys.AT_FDCWD, path, std.os.AT_REMOVEDIR)?; return } catch { e => e }
+    if !r.recursive_unlink || full.code != std.os.ENOTEMPTY && full.code != std.os.EEXIST { fail full }
+    remove_tree(path)?
+}
+
+/// Delete a directory with all that's in it. Links in it aren't followed.
+priv fn remove_tree(path: [u8]) needs { btar.sys.Sys, std.os.Libc } fails { std.os.Errno } {
+    let fd = btar.sys.Sys.openat(btar.sys.AT_FDCWD, path, std.os.O_RDONLY | std.os.o_directory() | std.os.o_nofollow() | std.os.O_CLOEXEC, 0)?
+    let chunk = std.bytes.Bytes.new()
+    let all = try btar.walk.read_directory(fd, mut chunk)
+    btar.sys.close(fd)
+    let in_it = match all { .Ok(a) => a, .Err(e) => fail e }
+    let below = path[0..path.len() - 1].to_vec()
+    if below[below.len() - 1] != '/' { below.push('/') }
+    for e in in_it.list {
+        let p = below.clone()
+        p.push_bytes(in_it.text[e.at.to_u64()..(e.at + e.len).to_u64() + 1])
+        try { let _ = btar.sys.Sys.unlinkat(btar.sys.AT_FDCWD, p, 0)? } catch {
+            e => if e.code == std.os.EISDIR || e.code == std.os.EPERM { remove_tree(p)? } else { fail e },
+        }
+    }
+    let _ = btar.sys.Sys.unlinkat(btar.sys.AT_FDCWD, path, std.os.AT_REMOVEDIR)?
+}
+
+/// Make the directories that lead to `path`. True if they are there now. If one is something else,
+/// `why` says so.
+priv fn make_parents(r: Rules, path: [u8], base: u64, mut why: std.os.Errno) -> bool needs { Placing } {
+    let p = path.to_vec()
+    let failed: Option<std.os.Errno> = .None
+    let at: u64 = 0
+    // What comes after the last slash is no parent, and neither are slashes at the end.
+    let end = btar.names.trimmed(path[0..path.len() - 1])
+    for i in 1..end {
+        if p[i] != '/' || p[i - 1] == '/' { continue }
+        let part = p[(if std.bytes.rfind_byte(p[0..i], '/') is .Some(s) { s + 1 } else { 0 })..i]
+        if std.bytes.eq(part, b".") || std.bytes.eq(part, b"..") { continue }
+        p[i] = 0
+        try {
+            let _ = btar.sys.Sys.mkdirat(btar.sys.AT_FDCWD, p[0..i + 1], 0o777 & ~r.umask)?
+            if r.verbose > 1 { creating(p[std.num.min<u64>(base, i)..i], r.umask) }
+        } catch { e => {
+            let st = std.sys.zero_stat()
+            let seen: i32 = if e.code == std.os.EEXIST { try { btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, p[0..i + 1], mut st, 0)? } catch { x => x.code } } else { std.os.ENOENT }
+            if seen == 0 && std.sys.stat_mode(st) & 0o170000 != 0o040000 { seen = std.os.ENOTDIR }
+            if seen != 0 && seen != std.os.ENOENT { why.code = seen; return false }
+            if seen != 0 { failed = .Some(e); at = i }
+        } }
+        p[i] = '/'
+        // Without this one, there's no hope for the next.
+        if failed is .Some(e) { if e.code == std.os.ENOENT { break } }
+    }
+    if failed is .Some(e) { btar.report.cannot("mkdir", path[std.num.min<u64>(base, at)..at], e); return false }
+    true
+}
+
+/// List a directory that no member asked for.
+pub fn creating(name: [u8], umask: u32) needs { btar.report.Report } {
+    let out = std.bytes.Bytes.new()
+    btar.listing.push_mode(mut out, '5', 0o777 & ~umask)
+    out.push_str("                  Creating directory: ")
+    btar.report.Report.push_name(mut out, name)
+    out.push_byte('\n')
+    btar.report.Report.print(out.view_of())
+}
+
+/// Making a file at `path` failed with `e`. See to what's in the way, if that's allowed.
+priv fn recover(r: Rules, path: [u8], base: u64, mut e: std.os.Errno, mut tries: u32) -> Way needs { Placing } {
+    tries += 1
+    if tries > 4 { return .Blocked }
+    if e.code == std.os.ENOENT { return if tries < 3 && make_parents(r, path, base, mut e) { .Again } else { .Blocked } }
+    if e.code != std.os.EEXIST { return .Blocked }
+    match r.existing {
+        .Keep => .Blocked,
+        .Skip => { skipping(r, path, base); .Skip }
+        _ => try { remove(r, path)?; .Again } catch { std.os.Errno { .. } => .Blocked },
+    }
+}
+
+pub fn skipping(r: Rules, path: [u8], base: u64) needs { btar.report.Report } {
+    if r.warnings & btar.warnings.EXISTING_FILE != 0 { btar.report.note(btar.report.about("", shown_trimmed(path, base), ": skipping existing file").view_of()) }
+}
+
+/// What has to happen before a file can be made, whatever kind it is. False if there's no file to be made.
+pub fn prepare(r: Rules, path: [u8], base: u64, w: Wanted) -> bool needs { Placing } {
+    if r.existing is .KeepNewer {
+        let st = std.sys.zero_stat()
+        let there = try { btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, path, mut st, std.os.AT_SYMLINK_NOFOLLOW)? == 0 } catch { std.os.Errno { .. } => false }
+        if there && std.sys.stat_mode(st) & 0o170000 != 0o040000 && !btar.sys.mtime(st).before(w.mtime) {
+            let out = std.bytes.Bytes.new()
+            out.push_str("Current ")
+            btar.report.Report.push_quoted(mut out, shown_trimmed(path, base))
+            out.push_str(" is newer or same age")
+            btar.report.note(out.view_of())
+            return false
+        }
+    }
+    if !(r.backup is .None) && !btar.backup.move_away(r, path, base) { return false }
+    if r.existing is .UnlinkFirst {
+        return try { remove(r, path)?; true } catch { e => { btar.report.cannot("unlink", shown_trimmed(path, base), e); false } }
+    }
+    true
+}
+
+/// Create a file to write to.
+pub fn create(r: Rules, path: [u8], base: u64, w: Wanted) -> Option<i32> needs { Placing } {
+    let how = if r.existing is .Overwrite { std.os.O_TRUNC | std.os.o_nofollow() | std.os.O_NONBLOCK } else { std.os.O_EXCL }
+    let mode = r.mode(w.mode) & 0o777
+    // Until it has the right owner, nobody else has any business with it.
+    if r.same_owner && (w.uid != r.uid || w.gid != r.gid) { mode &= 0o700 }
+    let tries: u32 = 0
+    loop {
+        let failed = try { return .Some(btar.sys.Sys.openat(btar.sys.AT_FDCWD, path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_CLOEXEC | how, mode)?) } catch { e => e }
+        // This is what a link looks like when it isn't followed.
+        let seen = if r.existing is .Overwrite && failed.code == std.os.ELOOP { std.os.Errno { code: std.os.EEXIST } } else { failed }
+        match recover(r, path, base, mut seen, mut tries) {
+            .Again => {}
+            .Skip => return .None,
+            .Blocked => { btar.report.cannot("open", shown(path, base), if failed.code == std.os.ELOOP { failed } else { seen }); return .None }
+        }
+    }
+}
+
+/// Give an open file all but its contents, and close it.
+pub fn finish(r: Rules, fd: i32, path: [u8], base: u64, w: Wanted) needs { Placing } {
+    let name = shown(path, base)
+    let mode = r.mode(w.mode)
+    if r.same_owner { try { let _ = btar.sys.Sys.fchown(fd, w.uid, w.gid)? } catch { e => no_owner(name, w, e) } }
+    if mode & 0o7000 != 0 || r.existing is .Overwrite || r.same_owner && (w.uid != r.uid || w.gid != r.gid) {
+        try { let _ = btar.sys.Sys.fchmod(fd, mode)? } catch { e => no_mode(name, mode, e) }
+    }
+    if !r.touch {
+        odd_time(r, name, w.mtime)
+        try { let _ = btar.sys.Sys.futimens(fd, times(w.mtime))? } catch { e => btar.report.cannot("utime", name, e) }
+    }
+    try { let _ = btar.sys.Sys.close(fd)? } catch { e => btar.report.cannot("close", name, e) }
+}
+
+pub fn times(t: btar.dates.Time) -> std.os.FileTimes {
+    std.os.FileTimes { access: std.os.Timespec { sec: 0, nsec: std.os.UTIME_OMIT }, modified: std.os.Timespec { sec: t.sec, nsec: t.nsec } }
+}
+
+priv fn no_owner(name: [u8], w: Wanted, e: std.os.Errno) needs { btar.report.Report, btar.sys.Sys } {
+    btar.report.cannot("change ownership to uid ${w.uid}, gid ${w.gid}", name, e)
+}
+
+priv fn no_mode(name: [u8], mode: u32, e: std.os.Errno) needs { btar.report.Report, btar.sys.Sys } {
+    let out = std.bytes.Bytes.new()
+    btar.listing.push_mode(mut out, '0', mode)
+    let text = out.view_of()
+    btar.report.cannot("change mode to ${std.text.from_utf8_lossy(text[1..text.len()])}", name, e)
+}
+
+/// Remark on a time that can't be right.
+priv fn odd_time(r: Rules, name: [u8], t: btar.dates.Time) needs { btar.report.Report, btar.sys.Sys } {
+    if t.sec >= 0 && t.sec <= r.now.sec || r.warnings & btar.warnings.TIMESTAMP == 0 { return }
+    let when = std.bytes.Bytes.new()
+    btar.dates.push_time(mut when, t, true, false)
+    let text = std.text.from_utf8_lossy(when.view_of())
+    if t.sec < 0 { btar.report.note(btar.report.about("", name, ": implausibly old time stamp $text").view_of()); return }
+    let sec = t.sec - r.now.sec
+    let nsec = t.nsec - r.now.nsec
+    if nsec < 0 { sec -= 1; nsec += 1_000_000_000 }
+    if sec < 0 { return }
+    let digits = std.bytes.of_str("${1_000_000_000 + nsec}")
+    btar.report.note(btar.report.about("", name, ": time stamp $text is $sec.${std.text.from_utf8_lossy(digits[1..10])} s in the future").view_of())
+}
+
+/// Set owner, mode and time by name. For what can't be opened, or needn't be.
+priv fn settle(r: Rules, path: [u8], base: u64, w: Wanted, symbolic: bool) needs { Placing } {
+    let name = shown(path, base)
+    if r.same_owner {
+        try { let _ = btar.sys.Sys.fchownat(btar.sys.AT_FDCWD, path, w.uid, w.gid, std.os.AT_SYMLINK_NOFOLLOW)? } catch { e => no_owner(name, w, e) }
+        if !symbolic { try { let _ = btar.sys.Sys.fchmodat(btar.sys.AT_FDCWD, path, r.mode(w.mode), 0)? } catch { e => no_mode(name, r.mode(w.mode), e) } }
+    }
+    if !r.touch {
+        odd_time(r, name, w.mtime)
+        try { let _ = btar.sys.Sys.utimensat(btar.sys.AT_FDCWD, path, times(w.mtime), std.os.AT_SYMLINK_NOFOLLOW)? } catch { e => btar.report.cannot("utime", name, e) }
+    }
+}
+
+/// Make a symbolic link to `target`, which ends with a NUL too. `held` is for one that comes after
+/// everything else, when complaints are about a file that would have held its place.
+pub fn symlink(r: Rules, path: [u8], base: u64, target: [u8], w: Wanted) needs { Placing } {
+    let tries: u32 = 0
+    loop {
+        let failed = try { let _ = btar.sys.Sys.symlinkat(target, btar.sys.AT_FDCWD, path)?; settle(r, path, base, w, true); return } catch { e => e }
+        match recover(r, path, base, mut failed, mut tries) {
+            .Again => {}
+            .Skip => return,
+            .Blocked => { cannot_link("create symlink", shown(path, base), target[0..target.len() - 1], failed); return }
+        }
+    }
+}
+
+pub fn cannot_link(what: str, name: [u8], target: [u8], e: std.os.Errno) needs { btar.report.Report, btar.sys.Sys } {
+    let out = btar.report.about("", name, ": Cannot $what to ")
+    btar.report.Report.push_quoted(mut out, target)
+    out.push_str(": ")
+    out.push_str(btar.sys.message(e.code))
+    btar.report.failure(out.view_of())
+}
+
+/// Make `path` another name of `target`. With `look`, it's said if the target can't be looked at.
+pub fn link(r: Rules, path: [u8], base: u64, target: [u8], look: bool) needs { Placing } {
+    let tries: u32 = 0
+    loop {
+        let failed = try { let _ = btar.sys.Sys.linkat(btar.sys.AT_FDCWD, target, btar.sys.AT_FDCWD, path, 0)?; return } catch { e => e }
+        if failed.code == std.os.EEXIST && same(path, target) { return }
+        // This may be about the target, so directories could be missing too.
+        if tries == 0 && (failed.code == std.os.ENOTDIR || failed.code == std.os.ELOOP) {
+            tries = 1
+            let why = std.os.Errno { code: std.os.ENOENT }
+            if make_parents(r, path, base, mut why) { continue }
+            failed = why
+            tries = 4
+        }
+        match recover(r, path, base, mut failed, mut tries) {
+            .Again => {}
+            .Skip => return,
+            .Blocked => {
+                let st = std.sys.zero_stat()
+                if look {
+                    try { let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, target, mut st, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+                        e => if e.code != std.os.ENOENT { btar.report.cannot("stat", shown(target, base), e) },
+                    }
+                }
+                cannot_link("hard link", shown(path, base), shown(target, base), failed)
+                return
+            }
+        }
+    }
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool needs { btar.sys.Sys } {
+    let x = std.sys.zero_stat()
+    let y = std.sys.zero_stat()
+    try {
+        let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, a, mut x, std.os.AT_SYMLINK_NOFOLLOW)?
+        let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, b, mut y, std.os.AT_SYMLINK_NOFOLLOW)?
+        std.sys.stat_ino(x) == std.sys.stat_ino(y) && std.sys.stat_dev(x) == std.sys.stat_dev(y)
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// Make a device or a FIFO.
+pub fn node(r: Rules, path: [u8], base: u64, kind: u8, major: u64, minor: u64, w: Wanted) needs { Placing } {
+    let bits: u32 = match kind { '3' => 0o020000, '4' => 0o060000, _ => 0o010000 }
+    let tries: u32 = 0
+    loop {
+        let failed = try { btar.sys.make_node(path, bits | (r.mode(w.mode) & (if r.same_owner { 0o700 } else { 0o7777 })), major, minor)?; settle(r, path, base, w, false); return } catch { e => e }
+        match recover(r, path, base, mut failed, mut tries) {
+            .Again => {}
+            .Skip => return,
+            .Blocked => { btar.report.cannot(if kind == '6' { "mkfifo" } else { "mknod" }, shown(path, base), failed); return }
+        }
+    }
+}
+
+/// Whether there is nothing at `path`, and something can be made there.
+pub fn vacant(path: [u8]) -> bool needs { btar.sys.Sys } {
+    let st = std.sys.zero_stat()
+    let failed = try { let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, path, mut st, std.os.AT_SYMLINK_NOFOLLOW)?; return false } catch { e => e }
+    failed.code == std.os.ENOENT && (btar.sys.Sys.faccessat(btar.sys.AT_FDCWD, parent_of(path), 3, 0) ?? -1) == 0
+}
+
+/// See whether a link can be made at `path` later. If not, that's said as if it were a file.
+pub fn hold(r: Rules, path: [u8], base: u64) -> bool needs { Placing } {
+    let st = std.sys.zero_stat()
+    let tries: u32 = 0
+    loop {
+        let failed = try { let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, path, mut st, std.os.AT_SYMLINK_NOFOLLOW)?; std.os.Errno { code: std.os.EEXIST } } catch { e => e }
+        // Nothing is in the way. Can something be made there?
+        if failed.code == std.os.ENOENT { failed = try { let _ = btar.sys.Sys.faccessat(btar.sys.AT_FDCWD, parent_of(path), 3, 0)?; return true } catch { e => e } }
+        match recover(r, path, base, mut failed, mut tries) {
+            .Again => {}
+            .Skip => return false,
+            .Blocked => { btar.report.cannot("open", shown(path, base), failed); return false }
+        }
+    }
+}
+
+/// The directory that `path` is in.
+priv fn parent_of(path: [u8]) -> Vec<u8> {
+    let end = btar.names.trimmed(path[0..path.len() - 1])
+    match std.bytes.rfind_byte(path[0..end], '/') { .Some(i) => btar.sys.cpath(path[0..std.num.max<u64>(i, 1)]), .None => btar.sys.cpath(b".") }
+}
+
+/// Make a directory. What it is to be like has to wait until all is in it.
+pub fn directory(r: Rules, path: [u8], base: u64, w: Wanted) -> Made needs { Placing } {
+    let mode = (r.mode(w.mode) | 0o700) & (if r.same_owner { 0o700 } else { 0o777 })
+    let tries: u32 = 0
+    loop {
+        let failed = try { let _ = btar.sys.Sys.mkdirat(btar.sys.AT_FDCWD, path, mode)?; return .New { mode } } catch { e => e }
+        if failed.code == std.os.EEXIST {
+            let st = std.sys.zero_stat()
+            let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, trimmed_path(path), mut st, std.os.AT_SYMLINK_NOFOLLOW) ?? 0
+            let kind = std.sys.stat_mode(st) & 0o170000
+            if r.existing is .Skip { skipping(r, path, base); return .Nothing }
+            if r.existing is .Keep { return .Nothing }
+            if kind == 0o040000 {
+                if r.existing is .NoOverwriteDir { return .Nothing }
+                if !r.recursive_unlink && !(r.existing is .KeepNewer | .UnlinkFirst) { return .Old }
+                let gone = try { remove(r, path)?; true } catch { std.os.Errno { .. } => false }
+                if gone && tries < 3 { tries += 1; continue }
+                btar.report.failure(btar.report.about("", shown_trimmed(path, base), ": Unexpected inconsistency when making directory").view_of())
+                return .Nothing
+            }
+            if kind == 0o120000 && r.keep_directory_symlink {
+                let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, path, mut st, 0) ?? 0
+                if std.sys.stat_mode(st) & 0o170000 == 0o040000 { return .Nothing }
+            }
+        }
+        match recover(r, trimmed_path(path), base, mut failed, mut tries) {
+            .Again => {}
+            .Skip => return .Nothing,
+            .Blocked => { btar.report.cannot("mkdir", shown_trimmed(path, base), failed); return .Nothing }
+        }
+    }
+}
+
+/// `path` without slashes at its end, which would lead through a symbolic link.
+priv fn trimmed_path(path: [u8]) -> Vec<u8> { btar.sys.cpath(path[0..btar.names.trimmed(path[0..path.len() - 1])]) }
+
+/// Give a directory its owner, mode and time, now that nothing more happens in it.
+pub fn settle_directory(r: Rules, path: [u8], base: u64, w: Wanted, made: Made) needs { Placing } {
+    let name = shown_trimmed(path, base)
+    let mode = r.mode(w.mode)
+    let now: Option<u32> = if made is .New { mode: m } { .Some(m) } else { .None }
+    let change = if now is .Some(m) { m != mode } else { true }
+    if !change && !r.same_owner {
+        // Nothing but the time.
+        if r.touch { return }
+        odd_time(r, name, w.mtime)
+        try { let _ = btar.sys.Sys.utimensat(btar.sys.AT_FDCWD, path, times(w.mtime), std.os.AT_SYMLINK_NOFOLLOW)? } catch { e => btar.report.cannot("utime", name, e) }
+        return
+    }
+    // By its name, this could end up at a link that took its place.
+    let fd = try { btar.sys.Sys.openat(btar.sys.AT_FDCWD, trimmed_path(path), std.os.O_RDONLY | std.os.o_directory() | std.os.o_nofollow() | std.os.O_CLOEXEC, 0)? } catch {
+        e => { if e.code == std.os.ENOTDIR || e.code == std.os.ELOOP { return }; -1 }
+    }
+    if fd < 0 {
+        // It may be one that can't be read.
+        settle(r, path, base, w, true)
+        try { let _ = btar.sys.Sys.fchmodat(btar.sys.AT_FDCWD, path, mode, 0)? } catch { e => no_mode(name, mode, e) }
+        return
+    }
+    if r.same_owner { try { let _ = btar.sys.Sys.fchown(fd, w.uid, w.gid)? } catch { e => no_owner(name, w, e) } }
+    if !r.touch {
+        odd_time(r, name, w.mtime)
+        try { let _ = btar.sys.Sys.futimens(fd, times(w.mtime))? } catch { e => btar.report.cannot("utime", name, e) }
+    }
+    try { let _ = btar.sys.Sys.fchmod(fd, mode)? } catch { e => no_mode(name, mode, e) }
+    btar.sys.close(fd)
+}

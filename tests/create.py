@@ -4,7 +4,9 @@
 usage: create.py BTAR [GNU_TAR] [-k TEXT]
 
 What both say and how they exit is compared too."""
-import concurrent.futures, os, random, shutil, socket, subprocess, sys, tempfile
+import concurrent.futures, os, shutil, subprocess, sys, tempfile
+
+from trees import TREES, write
 
 args = sys.argv[1:]
 only = ""
@@ -15,98 +17,8 @@ if "-k" in args:
 btar = os.path.abspath(args[0])
 gnu = shutil.which(args[1] if len(args) > 1 else "tar")
 work = tempfile.mkdtemp(prefix="btar-create.")
-random.seed(5)
 
 
-def write(path, data=b"", mtime=None):
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "wb") as f:
-        f.write(data)
-
-
-def settle(top):
-    """Give everything a time that reading it won't change."""
-    import time
-    now = time.time_ns()
-    n = 0
-    for base, dirs, files in os.walk(top, topdown=False):
-        for name in files + dirs:
-            n += 1
-            mtime = 1_600_000_000_000_000_000 + n * 3_333_333_333_337
-            if n % 5 == 0:
-                mtime -= mtime % 1_000_000_000
-            os.utime(os.path.join(base, name), ns=(now, mtime), follow_symlinks=False)
-    os.utime(top, ns=(now, 1_600_000_000_000_000_000))
-
-
-def make_mixed(t):
-    os.mkdir(t)
-    for size in (0, 1, 511, 512, 513, 10240, 262143, 262144, 262145, 300000, 700000):
-        write(f"{t}/size/{size}", random.randbytes(size))
-    for n in (98, 99, 100, 101, 102, 154, 155, 156, 157, 200, 254, 255):
-        write(f"{t}/names/{'n' * n}", b"x")
-        os.symlink("t" * n, f"{t}/names/link{n}")
-        if n < 200:
-            os.makedirs(f"{t}/names/{'d' * n}/{'e' * (n - 40)}")
-            write(f"{t}/names/{'d' * n}/{'e' * (n - 40)}/f", b"deep")
-    for name in ("tab\there", "new\nline", "quo'te", 'dou"ble', "back\\slash", "sp ace", "caf\u00e9", "\u65e5\u672c", "col:on", "*", "?", "[a]", "-dash", "~", "#", "$HOME"):
-        write(f"{t}/odd/{name}", name.encode())
-    write(f"{t}/odd/" + os.fsdecode(b"bad\xff\xfe"), b"not text")
-    write(f"{t}/links/a", b"first")
-    for name in ("b", "c", "sub/d"):
-        os.makedirs(os.path.dirname(f"{t}/links/{name}"), exist_ok=True)
-        os.link(f"{t}/links/a", f"{t}/links/{name}")
-    write(f"{t}/links/big1", random.randbytes(900_000))
-    os.link(f"{t}/links/big1", f"{t}/links/big2")
-    os.symlink("a", f"{t}/links/soft")
-    os.link(f"{t}/links/soft", f"{t}/links/soft2", follow_symlinks=False)
-    os.symlink("nowhere", f"{t}/links/dangling")
-    os.symlink("sub", f"{t}/links/todir")
-    os.makedirs(f"{t}/special")
-    os.mkfifo(f"{t}/special/fifo")
-    s = socket.socket(socket.AF_UNIX)
-    here = os.getcwd()
-    os.chdir(f"{t}/special")
-    s.bind("sock")
-    os.chdir(here)
-    for mode in (0o000, 0o400, 0o644, 0o755, 0o4755, 0o2755, 0o1777, 0o7777, 0o111):
-        write(f"{t}/modes/{mode:o}", b"m")
-        os.chmod(f"{t}/modes/{mode:o}", mode)
-        os.makedirs(f"{t}/modes/d{mode | 0o500:o}", exist_ok=True)
-        os.chmod(f"{t}/modes/d{mode | 0o500:o}", mode | 0o500)
-    settle(t)
-
-
-def make_many(t):
-    os.mkdir(t)
-    for i in range(60):
-        d = t + "".join(f"/{random.randrange(4)}" for _ in range(random.randrange(5)))
-        for j in range(random.randrange(40)):
-            write(f"{d}/f{i}-{j}", random.randbytes(random.choice((0, 10, 1000, 5000, 20000))))
-    for i in range(3000):
-        write(f"{t}/flat/{i:x}", b"%d" % i)
-    settle(t)
-
-
-def make_tags(t):
-    os.mkdir(t)
-    for name in ("cache/x", "cache/sub/y", "tagged/x", "tagged/sub/y", "plain/x", "plain/TAG/z"):
-        write(f"{t}/{name}", b"1")
-    write(f"{t}/cache/CACHEDIR.TAG", b"Signature: 8a477f597d28d172789f06886806bc55\n# comment\n")
-    write(f"{t}/plain/CACHEDIR.TAG", b"Signature: nope")
-    write(f"{t}/tagged/TAG")
-    settle(t)
-
-
-def make_times(t):
-    os.mkdir(t)
-    for i, ns in enumerate((0, 1, -1, -1_000_000_000, -1_500_000_000, 1_500_000_000, 10, 100_000_000, 8_589_934_591_000_000_000, 8_589_934_592_000_000_000, 9_000_000_000_123_000_000, 1_234_567_890_120_000_000)):
-        write(f"{t}/{i}", b"t")
-        import time
-        os.utime(f"{t}/{i}", ns=(time.time_ns(), ns))
-
-
-TREES = {"mixed": make_mixed, "many": make_many, "tags": make_tags, "times": make_times}
 FORMATS = ["--format=gnu", "--format=oldgnu", "--format=ustar", "--format=v7", "--format=pax"]
 
 # Each case is a list of arguments. `A` stands for the archive.
@@ -196,19 +108,21 @@ def difference(a, b):
     return f"byte {n} of {len(a)}/{len(b)} (block {n // 512}, offset {n % 512})\n    GNU  {a[max(block, n - 40):n + 60]!r}\n    btar {b[max(block, n - 40):n + 60]!r}"
 
 
-def check(job):
-    n, case = job
+def compare(n, case):
     want = run(gnu, case, n, "gnu")
     if want[3] < 0:
-        return case, []  # GNU tar crashed.
+        return []  # GNU tar crashed.
     got = run(btar, case, n, "btar")
-    wrong = []
-    for what, a, b in zip(("archive", "stdout", "stderr"), want, got):
-        if a != b:
-            wrong.append(f"  {what}: {difference(a, b)}")
+    wrong = [f"  {what}: {difference(a, b)}" for what, a, b in zip(("archive", "stdout", "stderr"), want, got) if a != b]
     if want[3] != got[3]:
         wrong.append(f"  exit status: GNU {want[3]}, btar {got[3]}")
-    return case, wrong
+    return wrong
+
+
+def check(job):
+    n, case = job
+    # Another case may have changed the times of the files in between.
+    return case, compare(n, case) and compare(n, case) and compare(n, case)
 
 
 try:

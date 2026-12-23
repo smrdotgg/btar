@@ -9,9 +9,10 @@ pub shareable extern service Sys {
     fn symlinkat(@ptr target: [u8], dir: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "symlinkat";
     fn linkat(from: i32, @ptr old: [u8], to: i32, @ptr new: [u8], flags: i32) -> i32 fails { std.os.Errno } = "linkat";
     fn mkdirat(dir: i32, @ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdirat";
-    @target(os: "linux") fn mknodat(dir: i32, @ptr path: [u8], mode: u32, dev: u64) -> i32 fails { std.os.Errno } = "mknodat";
-    @target(os: "macos") fn mknodat_mac(dir: i32, @ptr path: [u8], mode: u32, dev: i32) -> i32 fails { std.os.Errno } = "mknodat";
+    fn mknodat(dir: i32, @ptr path: [u8], mode: u32, dev: u64) -> i32 fails { std.os.Errno } = "mknodat";
     fn unlinkat(dir: i32, @ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "unlinkat";
+    fn faccessat(dir: i32, @ptr path: [u8], mode: i32, flags: i32) -> i32 fails { std.os.Errno } = "faccessat";
+    fn pathconf(@ptr path: [u8], name: i32) -> i64 = "pathconf";
     fn renameat(from: i32, @ptr old: [u8], to: i32, @ptr new: [u8]) -> i32 fails { std.os.Errno } = "renameat";
     fn fchmodat(dir: i32, @ptr path: [u8], mode: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchmodat";
     fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
@@ -132,7 +133,7 @@ pub fn codeset() -> str needs { Sys } {
 }
 
 /// Everything the program may use.
-pub layer System = { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, std.tasks.PoolTasks, btar.transform.Regex }
+pub layer System = { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, btar.child.Spawn, std.tasks.PoolTasks, btar.transform.Regex }
 
 /// `path` with a NUL after it.
 pub fn cpath(path: [u8]) -> Vec<u8> {
@@ -147,6 +148,16 @@ pub fn write_all(fd: i32, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errn
     let at: u64 = 0
     while at < bytes.len() {
         at += try { std.os.Libc.write(fd, bytes[at..bytes.len()])?.to_u64() } catch {
+            e => if e.code == std.os.EINTR { 0 } else { fail e },
+        }
+    }
+}
+
+/// Write all of `bytes` from `offset` on.
+pub fn write_at(fd: i32, bytes: [u8], offset: u64) needs { Sys } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        at += try { Sys.pwrite(fd, bytes[at..bytes.len()], (offset + at).to_i64())?.to_u64() } catch {
             e => if e.code == std.os.EINTR { 0 } else { fail e },
         }
     }
@@ -176,6 +187,11 @@ pub fn read_file(path: [u8]) -> Vec<u8> needs { Sys, std.os.Libc } fails { std.o
 
 /// Close `fd`. There's nothing to do about a failure when it was only read from.
 pub fn close(fd: i32) needs { Sys } { let _ = Sys.close(fd) ?? 0 }
+
+/// Make a device or a FIFO at `path`. `mode` has its type too.
+pub fn make_node(path: [u8], mode: u32, major: u64, minor: u64) needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.mknodat(AT_FDCWD, path, mode, if std.os.linux() { (major & 0xffff_f000) << 32 | (major & 0xfff) << 8 | (minor & 0xffff_ff00) << 12 | minor & 0xff } else { (major & 0xff) << 24 | minor & 0xff_ffff })?
+}
 
 /// The parts of a device number.
 pub fn major(d: u64) -> u64 { if std.os.linux() { (d >> 8 & 0xfff) | (d >> 32 & 0xffff_f000) } else { d >> 24 & 0xff } }

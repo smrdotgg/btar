@@ -1,0 +1,126 @@
+/// Taking files out of archives.
+namespace btar.extract
+
+pub fn extract(o: btar.options.Options) needs { btar.pour.Pouring, std.tasks.Tasks } fails { btar.report.Stop } {
+    if o.to_stdout { btar.report.Report.redirect(2) }
+    let started = std.time.wall_ns()
+    let source = btar.source.open(btar.list.archive_of(o), o)?
+    source.keep = true
+    let root = btar.sys.Sys.geteuid() == 0
+    let rules = btar.place.Rules {
+        existing: o.existing, recursive_unlink: o.recursive_unlink, keep_directory_symlink: o.keep_directory_symlink, umask: btar.sys.Sys.umask(0),
+        same_owner: o.same_owner ?? root, same_permissions: o.same_permissions ?? root, touch: o.touch, verbose: o.verbose, warnings: o.warnings,
+        now: btar.dates.Time { sec: started / 1_000_000_000, nsec: started % 1_000_000_000 }, uid: btar.sys.Sys.geteuid(), gid: btar.sys.Sys.getegid(),
+        archive: source.fd, backup: o.backup, suffix: o.suffix.clone(),
+    }
+    let r = btar.members.Reader.new(source, o)
+    r.check_label(o)?
+    let p = btar.plan.Planner.new(r, o, rules)
+    if o.to_stdout || o.to_command.is_some() {
+        p.reader.source.keep = false
+        btar.pour.pour(mut p, o)?
+    } else {
+        let log = Shared.new_mutex<Vec<btar.report.Event>>([])
+        let done = work(move p, rules, log)
+        log.release_mutex()
+        p = done.0
+        p.settle()
+        if done.1 != 0 { fail btar.report.Stop { code: done.1 } }
+    }
+    p.picker.report()
+    if o.totals { btar.totals.say("read", p.reader.source.records(), std.time.wall_ns() - started) }
+}
+
+/// Do all there is to do. Returns the exit status if that has to end early.
+priv fn work(move p: btar.plan.Planner, rules: btar.place.Rules, log: Shared<std.sync.Mutex<Vec<btar.report.Event>>>) -> (btar.plan.Planner, u8) needs { btar.plan.Planning, std.tasks.Tasks } {
+    let width = std.num.min<u64>(std.tasks.Tasks.width(), 63)
+    let w = btar.crew.Worker.new()
+    // A small archive is done before other threads would have started.
+    loop {
+        let step = advance(mut p, log)
+        for job in move std.mem.take(mut p.ready) { take_in(mut p, do_job(mut w, rules, job, log)) }
+        match step {
+            .End => return (p, 0),
+            .Failed { code } => return (p, code),
+            .Drain => {}
+            .Jobs => if width > 1 { break },
+        }
+        p.clear = true
+    }
+    let crew = btar.crew.Crew.new(p.next())
+    defer crew.release()
+    let desk = std.sync.Mutex.new(move p)
+    let results = std.tasks.run_workers(width) { i => if i == 0 { at_desk(desk, crew, rules, log, width) } else { labour(crew, rules); 0 } }
+    (desk.into_inner(), results[0])
+}
+
+/// Plan on, writing down what is said on the way.
+priv fn advance(mut p: btar.plan.Planner, log: Shared<std.sync.Mutex<Vec<btar.report.Event>>>) -> btar.plan.Step needs { btar.plan.Planning } {
+    let step = provide { btar.report.Report.Recorder(log.share()) } {
+        try { p.step(log)? } catch { btar.report.Stop { code } => .Failed { code } }
+    }
+    p.hear(log)
+    if step is .End | .Failed { .. } { p.end() }
+    step
+}
+
+/// Do a job, and write down what is said.
+priv fn do_job(mut w: btar.crew.Worker, rules: btar.place.Rules, move job: btar.crew.Job, log: Shared<std.sync.Mutex<Vec<btar.report.Event>>>) -> btar.crew.Done needs { btar.place.Placing } {
+    provide { btar.report.Report.Recorder(log.share()) } { w.run(rules, job) }
+    let events = log.with_mutex { mut v => std.mem.take(mut v) }
+    btar.crew.Done { id: job.id, window: job.window, events }
+}
+
+/// Say what came of a job, and use its window again.
+priv fn take_in(mut p: btar.plan.Planner, move d: btar.crew.Done) needs { btar.report.Report } {
+    btar.report.replay(d.events)
+    p.done = d.id + 1
+    if d.window.len() > 0 { p.reader.source.spare.push(d.window) }
+}
+
+priv fn at_desk(desk: std.sync.Mutex<btar.plan.Planner>, crew: btar.crew.Crew, rules: btar.place.Rules, log: Shared<std.sync.Mutex<Vec<btar.report.Event>>>, width: u64) -> u8 needs { btar.plan.Planning } {
+    desk.with { mut p => conduct(mut p, crew, rules, log, width) }
+}
+
+/// Hand out jobs until the archive ends.
+priv fn conduct(mut p: btar.plan.Planner, crew: btar.crew.Crew, rules: btar.place.Rules, log: Shared<std.sync.Mutex<Vec<btar.report.Event>>>, width: u64) -> u8 needs { btar.plan.Planning } {
+    let w = btar.crew.Worker.new()
+    loop {
+        let step = advance(mut p, log)
+        for job in move std.mem.take(mut p.ready) {
+            // When there's enough for everyone, lend a hand.
+            while !crew.has_room() || crew.waiting() >= 2 * width { let _ = lend(crew, mut w, rules, log); report(mut p, crew) }
+            crew.submit(job)
+            p.clear = false
+        }
+        report(mut p, crew)
+        if step is .Jobs { continue }
+        while lend(crew, mut w, rules, log) {}
+        report(mut p, crew)
+        p.clear = true
+        match step {
+            .End => { crew.close(); return 0 }
+            .Failed { code } => { crew.close(); return code }
+            _ => {}
+        }
+    }
+}
+
+priv fn report(mut p: btar.plan.Planner, crew: btar.crew.Crew) needs { btar.report.Report } { for d in move crew.reap() { take_in(mut p, d) } }
+
+/// Do a job, or wait for one to be done. False if there's none left.
+priv fn lend(crew: btar.crew.Crew, mut w: btar.crew.Worker, rules: btar.place.Rules, log: Shared<std.sync.Mutex<Vec<btar.report.Event>>>) -> bool needs { btar.place.Placing } {
+    match crew.help() {
+        .Job { job } => crew.finish(do_job(mut w, rules, job, log)),
+        .Wait => crew.wait(),
+        .Idle => return false,
+    }
+    true
+}
+
+priv fn labour(crew: btar.crew.Crew, rules: btar.place.Rules) needs { btar.place.Placing } {
+    let log = Shared.new_mutex<Vec<btar.report.Event>>([])
+    let w = btar.crew.Worker.new()
+    while crew.take() is .Some(job) { crew.finish(do_job(mut w, rules, job, log)) }
+    log.release_mutex()
+}

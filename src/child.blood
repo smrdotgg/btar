@@ -1,0 +1,98 @@
+/// Running other programs.
+namespace btar.child
+
+pub shareable extern service Spawn {
+    fn actions_init(@ptr mut actions: [u64]) -> i32 = "posix_spawn_file_actions_init";
+    fn actions_destroy(@ptr mut actions: [u64]) -> i32 = "posix_spawn_file_actions_destroy";
+    fn actions_dup(@ptr mut actions: [u64], from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2";
+    fn attributes_init(@ptr mut attributes: [u64]) -> i32 = "posix_spawnattr_init";
+    fn attributes_destroy(@ptr mut attributes: [u64]) -> i32 = "posix_spawnattr_destroy";
+    fn attributes_flags(@ptr mut attributes: [u64], flags: i16) -> i32 = "posix_spawnattr_setflags";
+    fn attributes_default(@ptr mut attributes: [u64], @ptr signals: [u64]) -> i32 = "posix_spawnattr_setsigdefault";
+    fn spawn(@ptr mut pid: [i32], @ptr path: [u8], @ptr actions: [u64], @ptr attributes: [u64], @ptr words: [u64], @ptr variables: [u64]) -> i32 = "posix_spawnp";
+    fn wait(pid: i32, @ptr mut status: [i32], options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    fn signal(which: i32, handler: u64) -> u64 = "signal";
+    fn pipe(@ptr mut ends: [i32]) -> i32 fails { std.os.Errno } = "pipe";
+    fn fcntl(fd: i32, what: i32, ...value: i32) -> i32 = "fcntl";
+}
+
+const SIGPIPE: i32 = 13
+
+/// From here on, writing where nobody reads fails, and doesn't end this program. Programs that it
+/// starts still end that way.
+pub fn survive_closed_pipes() needs { Spawn } { let _ = Spawn.signal(SIGPIPE, 1) }
+
+/// A pipe that programs don't get unless they are given it: the end to read from, and the other.
+pub fn pipe() -> (i32, i32) needs { Spawn } fails { std.os.Errno } {
+    let ends: [i32; 2] = [0, 0]
+    let _ = Spawn.pipe(mut ends)?
+    for fd in ends { let _ = Spawn.fcntl(fd, 2, 1) }
+    (ends[0], ends[1])
+}
+
+/// Start the program `words[0]`, with `from` as its standard input and `to` as its standard output.
+/// Every word and every one of the `variables`, which are its environment, ends with a NUL.
+pub fn start(words: Vec<Vec<u8>>, variables: Vec<Vec<u8>>, from: i32, to: i32) -> i32 needs { Spawn, btar.sys.Sys } fails { std.os.Errno } {
+    let actions: [u64; 12] = [0; 12]
+    let attributes: [u64; 48] = [0; 48]
+    let _ = Spawn.actions_init(mut actions)
+    let _ = Spawn.attributes_init(mut attributes)
+    if from != 0 { let _ = Spawn.actions_dup(mut actions, from, 0) }
+    if to != 1 { let _ = Spawn.actions_dup(mut actions, to, 1) }
+    let signals: [u64; 16] = [0; 16]
+    signals[0] = 1 << (SIGPIPE - 1).to_u64()
+    let _ = Spawn.attributes_default(mut attributes, signals)
+    // On both systems, 4 is what makes the signals count.
+    let _ = Spawn.attributes_flags(mut attributes, 4)
+    let pid: [i32; 1] = [0]
+    let code = Spawn.spawn(mut pid, words[0], actions, attributes, addresses(words), addresses(variables))
+    let _ = Spawn.actions_destroy(mut actions)
+    let _ = Spawn.attributes_destroy(mut attributes)
+    if code != 0 { fail std.os.Errno { code } }
+    pid[0]
+}
+
+/// Where each of `all` starts, and a zero.
+priv fn addresses(all: Vec<Vec<u8>>) -> Vec<u64> needs { btar.sys.Sys } {
+    let out: Vec<u64> = Vec.with_capacity(all.len() + 1)
+    for a in all { out.push(btar.sys.address(a)) }
+    out.push(0)
+    out
+}
+
+/// This program's environment, each variable with a NUL at its end.
+pub fn environment() -> Vec<Vec<u8>> needs { std.sys.Env } {
+    let out: Vec<Vec<u8>> = []
+    for v in std.sys.Env.vars_bytes() { out.push(variable(v.key.view_of(), v.value.view_of())) }
+    out
+}
+
+pub fn variable(name: [u8], value: [u8]) -> Vec<u8> {
+    let v = name.to_vec()
+    v.push('=')
+    v.push_bytes(value)
+    v.push(0)
+    v
+}
+
+/// How a program ended.
+@derive(Copy, Eq)
+pub enum End { Status { code: i32 }, Signal { number: i32 } }
+
+/// Wait for a program to end.
+pub fn wait(pid: i32) -> End needs { Spawn } {
+    let status: [i32; 1] = [0]
+    loop {
+        let failed = try { let _ = Spawn.wait(pid, mut status, 0)?; break } catch { e => e }
+        if failed.code != std.os.EINTR { return .Status { code: 127 } }
+    }
+    if status[0] & 0x7f == 0 { .Status { code: status[0] >> 8 & 0xff } } else { .Signal { number: status[0] & 0x7f } }
+}
+
+/// Complain about how a program ended, if there's reason to.
+pub fn judge(pid: i32, end: End) needs { btar.report.Report } {
+    match end {
+        .Status { code } => if code != 0 { btar.report.failure(std.bytes.of_str("$pid: Child returned status $code")) },
+        .Signal { number } => btar.report.note(std.bytes.of_str("$pid: Child terminated on signal $number")),
+    }
+}

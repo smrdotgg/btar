@@ -33,6 +33,16 @@ xbf
 -tf x.tar --occurrence=x a
 -tf x.tar --occurrence
 -cf /dev/null --occurrence a
+-cf /dev/null --starting-file=a a
+-cf /dev/null --same-order --one-top-level a
+-cf /dev/null --one-top-level=b a
+-cf /dev/null --one-top-level --clamp-mtime a
+--delete -f x.tar --one-top-level a
+-xf nothing --one-top-level
+-xf nothing.TAR --one-top-level
+-x --one-top-level
+-xf nothing.tar --backup=zz
+-xf nothing.tar --backup=n
 -cf /dev/null --mode=zz a
 -cf /dev/null --owner=foo:x a
 -cf /dev/null --hole-detection=x a
