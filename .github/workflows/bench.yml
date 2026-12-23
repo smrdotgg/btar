@@ -53,7 +53,7 @@ jobs:
         run: |
           for ref in $BASE; do
             git worktree add -q "../other-$ref" "$ref"
-            (cd "../other-$ref" && blood build -o "$GITHUB_WORKSPACE/build/btar-$ref")
+            (cd "../other-$ref" && { blood pkg fetch || true; } && blood build -o "$GITHUB_WORKSPACE/build/btar-$ref")
           done
       - uses: actions/cache@v4
         id: rivals
