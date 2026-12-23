@@ -31,9 +31,17 @@ pub enum Backup { None, Simple, Existing, Numbered }
 
 /// A file, member or directory from the command line or a list, in the order given.
 pub enum Item {
-    /// The first `patterns` patterns to exclude apply to it.
-    Name { text: Vec<u8>, flags: btar.glob.Flags, patterns: u64 }
+    Name { text: Vec<u8>, flags: btar.glob.Flags, reach: Reach }
     Directory { path: Vec<u8> }
+}
+
+/// How many of the patterns, tags and ignore files count for a name. They are the ones given
+/// before it.
+@derive(Copy)
+pub struct Reach {
+    pub patterns: u64 = 0
+    pub tags: u64 = 0
+    pub ignore_files: u64 = 0
 }
 
 /// Whose files they become. Either part may be left as it is.
@@ -154,6 +162,8 @@ pub struct Options {
     pub ignore_command_error: bool = false
     pub occurrence: Option<u64> = .None
     pub starting_file: Option<Vec<u8>> = .None
+    /// Whether something was said about wildcards.
+    pub wildcards_given: bool = false
     pub same_order: bool = false
     pub backup: Backup = .None
     pub suffix: Vec<u8> = []

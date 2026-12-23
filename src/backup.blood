@@ -1,11 +1,17 @@
 /// Moving files out of the way instead of deleting them.
 namespace btar.backup
 
-/// Rename what is at `path`, unless it's a directory. False if that can't be done.
-pub fn move_away(r: btar.place.Rules, path: [u8], base: u64) -> bool needs { btar.place.Placing } {
+/// Rename what is at `path`, unless it's a directory.
+pub fn move_away(r: btar.place.Rules, path: [u8], base: u64) -> btar.place.Ready needs { btar.place.Placing } {
     let st = std.sys.zero_stat()
-    try { let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, path, mut st, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { .. } => return true }
-    if std.sys.stat_mode(st) & 0o170000 == 0o040000 { return true }
+    try { let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, path, mut st, if r.follow { 0 } else { std.os.AT_SYMLINK_NOFOLLOW })? } catch { e => {
+        if e.code == std.os.ENOENT { return .Yes }
+        let name = path[std.num.min<u64>(base, path.len() - 1)..path.len() - 1]
+        btar.report.cannot("stat", name, e)
+        unable(name, e)
+        return .No
+    } }
+    if std.sys.stat_mode(st) & 0o170000 == 0o040000 { return .Yes }
     let old = path[0..path.len() - 1]
     let new = old.to_vec()
     let last: u64 = if r.backup is .Simple { 0 } else { newest(old) }
@@ -16,19 +22,34 @@ pub fn move_away(r: btar.place.Rules, path: [u8], base: u64) -> bool needs { bta
     let failed = try { let _ = btar.sys.Sys.renameat(btar.sys.AT_FDCWD, path, btar.sys.AT_FDCWD, new)?; Option<std.os.Errno>.None } catch { e => .Some(e) }
     if failed is .Some(e) {
         btar.place.cannot_link("rename", shown_old, shown_new, e)
-        btar.report.failure(btar.report.about(shown_old, ": Was unable to backup this file: ${btar.sys.message(e.code)}").view_of())
-        return false
+        unable(shown_old, e)
+        return .No
     }
-    if r.verbose > 0 {
-        let out = std.bytes.Bytes.new()
-        out.push_str("Renaming ")
-        btar.report.Report.push_quoted(mut out, shown_old)
-        out.push_str(" to ")
-        btar.report.Report.push_quoted(mut out, shown_new)
-        out.push_byte('\n')
-        btar.report.Report.print(out.view_of())
-    }
-    true
+    tell(r, shown_old, " to ", shown_new)
+    .Moved { to: new }
+}
+
+/// Give what was at `path` its name back, since nothing came in its place.
+pub fn move_back(r: btar.place.Rules, path: [u8], base: u64, to: [u8]) needs { btar.place.Placing } {
+    let shown_old = path[std.num.min<u64>(base, path.len() - 1)..path.len() - 1]
+    let shown_new = to[std.num.min<u64>(base, to.len() - 1)..to.len() - 1]
+    try { let _ = btar.sys.Sys.renameat(btar.sys.AT_FDCWD, to, btar.sys.AT_FDCWD, path)? } catch { e => { btar.place.cannot_link("rename", shown_new, shown_old, e); return } }
+    tell(r, shown_new, " back to ", shown_old)
+}
+
+priv fn unable(name: [u8], e: std.os.Errno) needs { btar.report.Report, btar.sys.Sys } {
+    btar.report.failure(btar.report.about(name, ": Was unable to backup this file: ${btar.sys.message(e.code)}").view_of())
+}
+
+priv fn tell(r: btar.place.Rules, from: [u8], how: str, to: [u8]) needs { btar.report.Report } {
+    if r.verbose == 0 { return }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Renaming ")
+    btar.report.Report.push_quoted(mut out, from)
+    out.push_str(how)
+    btar.report.Report.push_quoted(mut out, to)
+    out.push_byte('\n')
+    btar.report.Report.print(out.view_of())
 }
 
 /// The highest number of a backup of `path`, or 0.

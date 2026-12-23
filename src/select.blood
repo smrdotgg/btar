@@ -23,6 +23,9 @@ pub struct Picker {
     priv newer: Option<btar.dates.Time>
     /// The directories that `-C` leads to. The first is where we are.
     pub bases: Vec<Vec<u8>>
+    /// What they were called on the command line, and whether we were there.
+    priv given: Vec<Vec<u8>>
+    priv entered: Vec<bool>
     /// The one for members nobody named.
     priv base: u32
 }
@@ -30,7 +33,11 @@ pub struct Picker {
 pub fn Picker.new(o: btar.options.Options) -> Picker {
     let p = Picker {
         names: [], whole: Map.new(), exact: Map.new(), slow: [], occurrence: o.occurrence ?? 0, start: .None,
-        exclude: btar.glob.Patterns.new(o.exclude.clone()), newer: o.newer, bases: [[]], base: 0,
+        exclude: btar.glob.Patterns.new(o.exclude.clone()), newer: o.newer, bases: [[]], given: [[]], entered: [true], base: 0,
+    }
+    if o.starting_file is .Some(s) {
+        p.start = .Some(s.clone())
+        p.add(s, btar.glob.Flags { wildcards: false, anchored: true, slash: false, given: o.wildcards_given })
     }
     for item in o.items {
         match item {
@@ -40,13 +47,11 @@ pub fn Picker.new(o: btar.options.Options) -> Picker {
                 if path.len() > 0 && path[path.len() - 1] != '/' { to.push('/') }
                 p.base = p.bases.len().to_u32()
                 p.bases.push(to)
+                p.given.push(path[0..btar.names.trimmed(path)].to_vec())
+                p.entered.push(false)
             }
             .Name { text, flags, .. } => if text.len() > 0 { p.add(text[0..btar.names.trimmed(text)], flags) },
         }
-    }
-    if o.starting_file is .Some(s) {
-        p.start = .Some(s.clone())
-        p.add(s, btar.glob.Flags { wildcards: false, anchored: true, slash: false, given: true })
     }
     p
 }
@@ -63,10 +68,16 @@ priv fn Picker.add(mut p: Picker, text: [u8], flags: btar.glob.Flags) {
 pub fn Picker.all(p: Picker) -> bool { p.names.len() == 0 }
 
 /// See to it that `-C` led somewhere for directory `i`.
-pub fn Picker.check(p: Picker, i: u32) needs { btar.sys.Sys, btar.report.Report } fails { btar.report.Stop } {
-    for b in p.bases[1..i.to_u64() + 1] {
-        try { btar.sys.close(btar.sys.Sys.openat(btar.sys.AT_FDCWD, btar.sys.cpath(b), std.os.O_RDONLY | std.os.o_directory() | std.os.O_CLOEXEC, 0)?) } catch {
-            e => { btar.report.cannot("open", b[0..btar.names.trimmed(b)], e); fail btar.report.gone() }
+priv fn Picker.enter(mut p: Picker, i: u32) needs { btar.sys.Sys, btar.report.Report } fails { btar.report.Stop } {
+    if p.entered[i.to_u64()] { return }
+    let from: u64 = 1
+    // From an absolute one on, those before don't matter.
+    for n in 1..i.to_u64() + 1 { if p.given[n].len() > 0 && p.given[n][0] == '/' { from = n } }
+    for n in from..i.to_u64() + 1 {
+        if p.entered[n] { continue }
+        p.entered[n] = true
+        try { btar.sys.close(btar.sys.Sys.openat(btar.sys.AT_FDCWD, btar.sys.cpath(p.bases[n]), std.os.O_RDONLY | std.os.o_directory() | std.os.O_CLOEXEC, 0)?) } catch {
+            e => { btar.report.cannot("open", p.given[n], e); fail btar.report.gone() }
         }
     }
 }
@@ -94,11 +105,22 @@ priv fn Picker.find(p: Picker, name: [u8]) -> Option<u64> {
     if best == p.names.len() { .None } else { .Some(best) }
 }
 
-/// Whether member `m` is asked for, and which of `bases` it belongs in.
-pub fn Picker.pick(mut p: Picker, m: btar.members.Member) -> Option<u32> {
+/// Whether member `m` is asked for.
+pub fn Picker.pick(mut p: Picker, m: btar.members.Member) -> bool { p.look(m) is .Some(found) && found.1 }
+
+/// The same, and which of `bases` it belongs in. It's an error if that isn't there, also for members
+/// that aren't wanted for another reason than their name.
+pub fn Picker.place(mut p: Picker, m: btar.members.Member) -> Option<u32> needs { btar.sys.Sys, btar.report.Report } fails { btar.report.Stop } {
+    let .Some(found) = p.look(m) else { return .None }
+    p.enter(found.0)?
+    if found.1 { .Some(found.0) } else { .None }
+}
+
+/// The directory for `m` if its name was given, and whether it's wanted.
+priv fn Picker.look(mut p: Picker, m: btar.members.Member) -> Option<(u32, bool)> {
     let name = m.name[0..btar.names.trimmed(m.name)]
     if p.start is .Some(s) {
-        if !std.bytes.eq(s, name) { return .None }
+        if !std.bytes.starts_with(name, s) || name.len() > s.len() && name[s.len()] != '/' { return .None }
         p.start = .None
     }
     let base = p.base
@@ -106,14 +128,13 @@ pub fn Picker.pick(mut p: Picker, m: btar.members.Member) -> Option<u32> {
         let .Some(i) = p.find(name) else { return .None }
         let n: view Name = p.names[i]
         // What's in a directory counts with it.
-        let inside = n.flags.recursive && !n.flags.wildcards && name.len() > n.text.len()
+        let inside = n.flags.recursive && !(n.flags.wildcards && btar.glob.has_wildcards(n.text)) && name.len() > n.text.len()
         if !inside || n.found == 0 { p.names[i].found += 1 }
-        if p.occurrence > 0 && p.names[i].found != p.occurrence { return .None }
         base = p.names[i].base
+        if p.occurrence > 0 && p.names[i].found != p.occurrence { return .Some((base, false)) }
     }
-    if p.newer is .Some(t) { if m.meta.kind != '5' && m.meta.mtime.before(t) { return .None } }
-    if p.exclude.match_any(name, p.exclude.len()) { return .None }
-    .Some(base)
+    if p.newer is .Some(t) && m.meta.mtime.before(t) { return .Some((base, false)) }
+    .Some((base, !p.exclude.match_any(name, p.exclude.len())))
 }
 
 /// Whether nothing that's asked for can come after a member called `name`.
@@ -135,13 +156,9 @@ pub fn warn() needs { btar.report.Report } {
 
 /// Name what wasn't in the archive.
 pub fn Picker.report(p: Picker) needs { btar.report.Report } {
-    let warned = false
     for n in p.names {
         if n.found > 0 && n.found >= p.occurrence { continue }
-        if !warned && !n.flags.given && btar.glob.has_wildcards(n.text) {
-            warned = true
-            warn()
-        }
+        if !n.flags.given && btar.glob.is_pattern(n.text) { warn() }
         btar.report.failure(btar.report.about(n.text, if p.occurrence > 0 && n.found > 0 { ": Required occurrence not found in archive" } else { ": Not found in archive" }).view_of())
     }
 }

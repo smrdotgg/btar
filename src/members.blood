@@ -68,6 +68,10 @@ pub struct Reader {
     priv ignore_zeros: bool
     /// Whether block numbers are listed.
     priv blocks: bool
+    /// Whether blocks without anything in them are listed, too.
+    pub tells: bool = false
+    /// Whether it's worth a warning, if there's one, that the archive has no end mark.
+    pub minds: bool = false
     /// Whether names of users and groups don't count.
     priv numeric: bool
     priv warnings: u64
@@ -243,10 +247,13 @@ priv fn Reader.find(mut r: Reader, mut m: Member) -> Step needs { Reading } fail
                 if !r.source.packed() { btar.report.failure(b"This does not look like a tar archive") }
                 r.found = true
             }
+            if r.minds && r.warnings & btar.warnings.MISSING_ZERO_BLOCKS != 0 { btar.report.note("Terminating zero blocks missing at ${r.source.place() / BLOCK}") }
+            if r.tells { btar.report.Report.print(std.bytes.of_str("block ${r.source.place() / BLOCK}: ** End of File **\n")) }
             return .Cut
         }
         let at = r.source.at
         if is_blank(r.source.data[at..at + BLOCK]) {
+            if r.tells { btar.report.Report.print(std.bytes.of_str("block ${r.source.place() / BLOCK}: ** Block of NULs **\n")) }
             if r.ignore_zeros { r.found = true; r.source.at += BLOCK; continue }
             r.zeros_at = r.source.place()
             r.source.at += BLOCK

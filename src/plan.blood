@@ -125,7 +125,6 @@ pub struct Planner {
     priv at: u32 = 0
     /// Which of them was given with `--directory` before the name that asked for `m`.
     priv home: u32 = 0
-    priv entered: Vec<bool>
     /// Whether a member was dealt with before.
     priv placed: bool = false
     priv job: btar.crew.Job
@@ -186,10 +185,10 @@ const AHEAD: u64 = 64 << 20
 
 pub fn Planner.new(move reader: btar.members.Reader, o: btar.options.Options, rules: btar.place.Rules) -> Planner needs { btar.sys.Sys, btar.report.Report } fails { btar.report.Stop } {
     let picker = btar.select.Picker.new(o)
-    let entered: Vec<bool> = []
-    for i in 0..picker.bases.len() { entered.push(i == 0) }
+    reader.tells = o.block_number && !o.verify
+    reader.minds = !o.verify && !o.ignore_zeros
     Planner {
-        reader, picker, entered, answers: if o.interactive && o.mode is .Extract { .Some(btar.archive.answers(o)?) } else { .None }, o: o.clone(), rules: rules.clone(), namer: btar.names.Namer.new(o),
+        reader, picker, answers: if o.interactive && o.mode is .Extract { .Some(btar.archive.answers(o)?) } else { .None }, o: o.clone(), rules: rules.clone(), namer: btar.names.Namer.new(o),
         lister: btar.listing.Lister.of(o, o.verbose > 1), m: btar.members.Member.new(), job: btar.crew.Job { id: 0 }, seen: Map.new(), lists: Map.new(),
         folds: std.os.macos() && btar.sys.Sys.pathconf(b".\0", 11) == 0,
     }
@@ -211,7 +210,6 @@ pub fn Planner.step(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.E
             p.turn()
             p.hear(log)
             if !(next is .Member) {
-                if p.o.block_number && !p.o.verify { p.blocks(next) }
                 p.hear(log)
                 return .End
             }
@@ -300,19 +298,11 @@ pub fn Planner.end(mut p: Planner) {
     p.cut()
 }
 
-priv fn Planner.blocks(mut p: Planner, next: btar.members.Step) needs { btar.report.Report } {
-    let text = if next is .End { "block ${p.reader.zeros_at / BLOCK}: ** Block of NULs **\n" } else { "block ${p.reader.source.place() / BLOCK}: ** End of File **\n" }
-    btar.report.Report.print(std.bytes.of_str(text))
-}
-
 /// Go on to the next member that's asked for. For those who do all at once. False at the end.
 pub fn Planner.advance(mut p: Planner) -> bool needs { Planning } fails { btar.report.Stop } {
     loop {
         let next = p.reader.next(mut p.m)?
-        if !(next is .Member) {
-            if p.o.block_number { p.blocks(next) }
-            return false
-        }
+        if !(next is .Member) { return false }
         p.told = false
         if p.choose()? { return true }
         if p.picker.done(p.m.name) { p.early = true; return false }
@@ -327,12 +317,11 @@ priv fn Planner.choose(mut p: Planner) -> bool needs { Planning } fails { btar.r
     p.name.clear()
     p.link.clear()
     if kind == 'V' { p.name.push_bytes(p.m.name) } else {
-        let .Some(b) = p.picker.pick(p.m) else {
+        let .Some(b) = p.picker.place(p.m)? else {
             if p.o.show_omitted && kind == '5' { btar.report.note(btar.report.about(p.m.name[0..btar.names.trimmed(p.m.name)], ": Omitting").view_of()) }
             return false
         }
         base = b
-        if !p.entered[b.to_u64()] { p.picker.check(b)?; p.entered[b.to_u64()] = true }
         p.namer.member(p.m.name, mut p.name)
         if !p.o.absolute_names && !(p.o.mode is .Compare) && has_dots(p.m.name) {
             btar.report.failure(btar.report.about(p.m.name, ": Member name contains '..'").view_of())
@@ -349,7 +338,7 @@ priv fn Planner.choose(mut p: Planner) -> bool needs { Planning } fails { btar.r
         let out = std.bytes.Bytes.new()
         if p.o.verify { out.push_str("Verify ") }
         p.lister.push(mut out, btar.listing.Line {
-            meta: p.m.meta, user: p.m.user.clone(), group: p.m.group.clone(), name: if p.o.show_transformed { if kind == 'V' { p.name.clone() } else { btar.names.placed(p.o.top_level, p.name) } } else { p.m.name.clone() },
+            meta: p.m.meta, user: p.m.user.clone(), group: p.m.group.clone(), name: if p.o.show_transformed { if kind == 'V' { p.name.clone() } else { btar.names.placed(p.o.top_level, p.name) } } else { p.m.name.clone() }, outside: p.o.show_transformed && btar.names.trimmed(p.m.name) < p.m.name.len(),
             link: p.link.clone(), block: p.m.header_at / BLOCK + (if p.o.verify { 0 } else { 1 }), offset: p.m.offset, mark: btar.attributes.mark(p.o, p.m.records),
         })
         if p.o.verbose > 2 { btar.attributes.describe(p.o, p.m.records, mut out) }
@@ -396,12 +385,8 @@ priv fn after_slashes(name: Vec<u8>) -> Vec<u8> {
 
 /// What `name` is called in directory `top`, where all is that isn't said to be there.
 priv fn within(top: Vec<u8>, name: Vec<u8>) -> Vec<u8> {
-    let from: u64 = if std.bytes.starts_with(top, b"./") { 2 } else { 0 }
-    let n = btar.names.trimmed(top)
-    if n < from || name.len() < n - from || !std.bytes.starts_with(name, top[from..n]) { return name.clone() }
-    let rest = name[n - from..name.len()].to_vec()
-    if rest.len() > 0 && rest[0] != '/' { return name.clone() }
-    let left = after_slashes(rest)
+    let .Some(rest) = btar.names.after(top, name) else { return name.clone() }
+    let left = after_slashes(rest.to_vec())
     if left.len() == 0 { b".".to_vec() } else { left }
 }
 
@@ -481,14 +466,17 @@ priv fn Planner.deal(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
     }
     let k = key_of(path, p.folds)
     if k.dots > base.to_u64() { p.alias = true }
+    // The way to "a/." makes that, too.
+    let made = (kind == '5' || kind == 'D') && (p.rules.replaces() || p.rules.existing is .Skip) && std.bytes.ends_with(path, b"/.") && btar.place.is_free(btar.sys.cpath(path))
     let lead = p.lead_to(path, k.parent, true)
     if lead is .Wait { return false }
     p.hear(log)
+    if made && btar.place.is_free(btar.sys.cpath(path)) { made = false }
     let before: Option<Seen> = if p.seen.index_of_opt(k.own) is .Some(i) { .Some(p.seen.values_view()[i]) } else { .None }
     path.push(0)
     if kind == '5' || kind == 'D' {
-        if !p.idle() && (p.alias || lead is .After { .. } || before is .Some(b) && !(b.is is .Directory)) { return false }
-        p.directory(path, base, k.own, lead, before)
+        if !p.idle() && (p.alias || lead is .After { .. } || before is .Some(b) && (p.rules.replaces() || !(b.is is .Directory) || !btar.place.is_directory(path.clone()))) { return false }
+        p.directory(path, base, k.own, lead, before, made)
         return true
     }
     // If nothing that's still to be done can be in its way, a large file is made right now.
@@ -838,6 +826,8 @@ priv fn Planner.hard_link(mut p: Planner, path: Vec<u8>, base: u32, own: u64, le
         btar.place.cannot_link("hard link", p.name, p.link, e)
         return true
     }
+    // It's there already, or will be.
+    if held && own == l.own { return true }
     if held { return p.hold(path, base, own, lead, before, target, start.to_u32(), true, wanted) }
     if to is .After { job } { p.need(job) }
     if known is .Some(s) { p.need(s.job) } else { p.job.alone = true }
@@ -871,7 +861,9 @@ priv fn Planner.hold(mut p: Planner, path: Vec<u8>, base: u32, own: u64, lead: L
     let certain = lead is .Fine && !p.alias && (before is .None || before is .Some(b) && b.is is .Held)
     if !certain || !btar.place.vacant(path) {
         if !p.idle() { return false }
-        if !btar.place.prepare(p.rules, path, base.to_u64(), wanted) || !btar.place.hold(p.rules, path, base.to_u64()) { return true }
+        let ready = btar.place.prepare(p.rules, path, base.to_u64(), wanted)
+        if ready is .No { return true }
+        if !btar.place.hold(p.rules, path, base.to_u64()) { ready.undo(p.rules, path, base.to_u64()); return true }
     }
     p.led = 0
     if before is .Some(b) { match b.is {
@@ -991,15 +983,17 @@ priv fn Planner.look_at(mut p: Planner, path: Vec<u8>) needs { Planning } {
     } }
 }
 
-/// Make the directory at hand.
-priv fn Planner.directory(mut p: Planner, path: Vec<u8>, base: u32, own: u64, lead: Lead, before: Option<Seen>) needs { Planning } {
+/// Make the directory at hand, unless it's `there` already since it's a part of its own name.
+priv fn Planner.directory(mut p: Planner, path: Vec<u8>, base: u32, own: u64, lead: Lead, before: Option<Seen>, there: bool) needs { Planning } {
     if refusal(lead) is .Some(code) { p.refuse(path, base.to_u64(), code); return }
     let earlier = NONE
     if before is .Some(b) {
         if b.is is .Directory { earlier = b.index } else if b.is is .Held { p.held[b.index.to_u64()].void = true }
     }
     let wanted = p.wanted()
-    let made: btar.place.Made = if btar.place.prepare(p.rules, path, base.to_u64(), wanted) { btar.place.directory(p.rules, path, base.to_u64(), wanted) } else { .Nothing }
+    let ready: btar.place.Ready = if there { .Yes } else { btar.place.prepare(p.rules, path, base.to_u64(), wanted) }
+    let made: btar.place.Made = if there { .Old } else if ready is .No { .Nothing } else { btar.place.directory(p.rules, path, base.to_u64(), wanted) }
+    if made is .Nothing { ready.undo(p.rules, path, base.to_u64()) }
     let index = NONE
     let is: Is = .Directory
     if made is .Nothing {
@@ -1089,8 +1083,7 @@ pub fn Planner.cast(mut p: Planner) needs { btar.report.Report } {
 
 /// Create a file that others are to write.
 priv fn Planner.begin(mut p: Planner, path: Vec<u8>, base: u32, own: u64, wanted: btar.place.Wanted, far: bool) needs { Planning } {
-    if !btar.place.prepare(p.rules, path, base.to_u64(), wanted) { return }
-    let .Some(fd) = btar.place.create(p.rules, path, base.to_u64(), wanted) else { return }
+    let .Some(fd) = btar.place.make(p.rules, path, base.to_u64(), wanted) else { return }
     if far { btar.sys.reserve(fd, 0, p.m.stored) }
     let f = Flowing { fd, number: p.flowed + 1, path: path.clone(), base, own, wanted, more: std.mem.take(mut p.more), flow: btar.members.Flow.new(), far, at: p.m.data_at, left: p.m.stored, first: 0, in_order: !far || !btar.sys.in_any_order(fd) }
     p.flowed += 1
@@ -1180,8 +1173,7 @@ priv fn Planner.share_out(mut p: Planner, move t: btar.crew.Task, log: Shared<st
 
 /// Write a file while reading it. Everything before it is done.
 priv fn Planner.stream(mut p: Planner, path: Vec<u8>, base: u64, wanted: btar.place.Wanted) needs { Planning } fails { btar.report.Stop } {
-    if !btar.place.prepare(p.rules, path, base, wanted) { return }
-    let .Some(fd) = btar.place.create(p.rules, path, base, wanted) else { return }
+    let .Some(fd) = btar.place.make(p.rules, path, base, wanted) else { return }
     p.reader.source.keep = false
     let f = btar.members.Flow.new()
     while p.reader.piece(p.m, mut f)? is .Some(s) {
@@ -1200,7 +1192,7 @@ pub fn Planner.settle(p: Planner) needs { Planning } {
         if h.void { continue }
         let path = h.path.of(p.text)
         let target = h.target.of(p.text)
-        if h.hard { btar.place.link(p.rules, path, h.base.to_u64(), target, h.start.to_u64(), false) } else { btar.place.symlink(p.rules, path, h.base.to_u64(), target, h.wanted, h.more.among(p.attributes)) }
+        let _ = if h.hard { btar.place.link(p.rules, path, h.base.to_u64(), target, h.start.to_u64(), false) } else { btar.place.symlink(p.rules, path, h.base.to_u64(), target, h.wanted, h.more.among(p.attributes)) }
     }
     // The deepest come first: what's done to a directory may close it, and changes the one it's in.
     let order: Vec<u64> = []

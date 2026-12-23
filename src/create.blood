@@ -88,7 +88,7 @@ pub fn make(move o: btar.options.Options, move sink: btar.output.Sink, move know
         seen: Map.new(), names: [], left: [], said: [], files: [], directories: [], block: 0, first: .None,
     }
     // It would have gathered all names by now.
-    let early = job.options.mode is .Update
+    let early = dumping || job.options.mode is .Update
     if early { for line in job.options.afterwards { btar.report.failure(line) } }
     let parts: Vec<btar.board.Part> = if s.sink.from == 0 { [first_piece(job)] } else { [] }
     if dumping { for part in move btar.incremental.plan(job, order, mut snapshot, width)? { parts.push(part) } }

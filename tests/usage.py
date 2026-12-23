@@ -99,6 +99,14 @@ xbf
 -cf /dev/null --no-s a
 -cf /dev/null --wild a
 -cf /dev/null --to-command=a --to-command=b a
+-xf x.tar --keep-old-files --overwrite
+-xf x.tar -k -U
+-xf x.tar --skip-old-files --keep-newer-files
+-xf x.tar --overwrite-dir --no-overwrite-dir
+-tf x.tar -k --keep-old-files
+-xf x.tar --recursive-unlink -k
+-xf x.tar --foo=3
+-xf x.tar --no-s=3
 --show-defaults
 """.strip().split("\n")
 if sys.platform == "darwin":

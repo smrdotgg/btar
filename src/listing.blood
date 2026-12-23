@@ -7,6 +7,8 @@ pub struct Line {
     pub user: Vec<u8> = []
     pub group: Vec<u8> = []
     pub name: Vec<u8> = []
+    /// Whether the slash of a directory comes after the quotes.
+    pub outside: bool = false
     pub link: Vec<u8> = []
     /// The block its header is in.
     pub block: u64 = 0
@@ -34,11 +36,18 @@ pub fn Lister.of(o: btar.options.Options, long: bool) -> Lister {
 /// How many spaces come before the words of a line that has only a mode and a name.
 pub fn Lister.indent(s: Lister) -> u64 { s.width + std.num.max<u64>(s.time_width, 16) - 17 }
 
+priv fn push_name(mut out: std.bytes.Bytes, m: Line) needs { btar.report.Report } {
+    let end = m.name.len()
+    if !m.outside || m.meta.kind != '5' && m.meta.kind != 'D' || end == 0 { btar.report.Report.push_name(mut out, m.name); return }
+    btar.report.Report.push_name(mut out, m.name[0..end - 1])
+    out.push_byte('/')
+}
+
 /// Append the line for `m`.
 pub fn Lister.push(mut s: Lister, mut out: std.bytes.Bytes, m: Line) needs { btar.report.Report, btar.sys.Sys } {
     if s.blocks { out.push_str("block ${m.block}: ") }
     if !s.long {
-        btar.report.Report.push_name(mut out, m.name)
+        push_name(mut out, m)
         out.push_byte('\n')
         return
     }
@@ -64,7 +73,7 @@ pub fn Lister.push(mut s: Lister, mut out: std.bytes.Bytes, m: Line) needs { bta
     s.time_width = std.num.max<u64>(s.time_width, out.len() - at)
     for _ in out.len() - at..s.time_width { out.push_byte(' ') }
     out.push_byte(' ')
-    btar.report.Report.push_name(mut out, m.name)
+    push_name(mut out, m)
     match m.meta.kind {
         '1' => { out.push_str(" link to "); btar.report.Report.push_name(mut out, m.link) }
         '2' => { out.push_str(" -> "); btar.report.Report.push_name(mut out, m.link) }

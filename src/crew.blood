@@ -298,17 +298,23 @@ pub fn Worker.run(mut w: Worker, r: btar.place.Rules, job: Job) needs { btar.pla
             }
             .Close => btar.sys.close(t.fd),
             .Compare => btar.compare.compare(mut w.eye, r, job, t, path),
-            .Symlink => if btar.place.prepare(r, path, base, t.wanted) { btar.place.symlink(r, path, base, t.target.of(job.text), t.wanted, t.more.among(job.attributes)) },
-            .Link => if btar.place.prepare(r, path, base, t.wanted) { btar.place.link(r, path, base, t.target.of(job.text), t.start.to_u64(), t.look) },
-            .Node => if btar.place.prepare(r, path, base, t.wanted) { btar.place.node(r, path, base, t.kind, t.major.to_u64(), t.minor.to_u64(), t.wanted, t.more.among(job.attributes)) },
+            .Symlink | .Link | .Node => {
+                let ready = btar.place.prepare(r, path, base, t.wanted)
+                if ready is .No { continue }
+                let made = match t.what {
+                    .Symlink => btar.place.symlink(r, path, base, t.target.of(job.text), t.wanted, t.more.among(job.attributes)),
+                    .Link => btar.place.link(r, path, base, t.target.of(job.text), t.start.to_u64(), t.look),
+                    _ => btar.place.node(r, path, base, t.kind, t.major.to_u64(), t.minor.to_u64(), t.wanted, t.more.among(job.attributes)),
+                }
+                if !made { ready.undo(r, path, base) }
+            }
         }
     }
 }
 
 priv fn Worker.file(mut w: Worker, r: btar.place.Rules, job: Job, t: Task, path: [u8]) needs { btar.place.Placing } {
     let base = t.base.to_u64()
-    if !btar.place.prepare(r, path, base, t.wanted) { return }
-    let .Some(fd) = btar.place.create(r, path, base, t.wanted) else { return }
+    let .Some(fd) = btar.place.make(r, path, base, t.wanted) else { return }
     let failed = try { w.fill(r, job, t, fd)?; Option<std.os.Errno>.None } catch { e => .Some(e) }
     if failed is .Some(e) { btar.report.cannot("write", path[base..path.len() - 1], e) }
     btar.place.finish(r, fd, path, base, t.wanted, t.more.among(job.attributes))

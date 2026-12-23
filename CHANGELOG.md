@@ -25,6 +25,18 @@
 - Any number of names to leave out (`--exclude`, `-X`) takes hardly longer than one. Before, each file was
   compared with each name.
 - Listing a small archive takes less time than before.
+- Many small differences from GNU tar are gone, which random options and archives brought to light:
+  - `--exclude-tag`, `--exclude-caches`, `--exclude-ignore`, `--exclude-vcs-ignores` and their variants are for
+    the names that come after them. In incremental archives, all that says what to leave out is for all names.
+  - Contradictions such as `--keep-old-files --overwrite` are refused.
+  - `--backup` gives files their names back if nothing could be put in their place, and goes before
+    `--keep-newer-files`.
+  - `--one-top-level=x` doesn't add another `x` to members like `./x/file`.
+  - Hard links that lead out of the directory aren't lost if they are in the archive twice.
+  - `--newer` is for directories, too, when an archive is read. `-K` finds what's in the directory it names.
+  - `flags=` in `--transform` starts anew, and is for the rules of later options as well.
+  - Pipes and devices are stored as such each time, and not as links to each other.
+  - `-tRi` shows every empty block, `--utc` implies a long listing, and `--warning=missing-zero-blocks` works.
 
 ## 0.2.0
 

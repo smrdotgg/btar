@@ -46,15 +46,16 @@ pub struct Rule {
 pub struct Bad { pub why: str }
 
 @derive(Copy)
-priv struct Scope { members: bool = true, symlinks: bool = true, hardlinks: bool = true }
+pub struct Scope { members: bool = true, symlinks: bool = true, hardlinks: bool = true }
 
-/// Append the rules in `text`, which are separated by semicolons.
-pub fn parse(text: [u8], mut rules: Vec<Rule>) needs { Regex } fails { Bad } {
+/// Append the rules in `text`, which are separated by semicolons. They are for all that's in `scope`,
+/// unless they say otherwise.
+pub fn parse(text: [u8], mut scope: Scope, mut rules: Vec<Rule>) needs { Regex } fails { Bad } {
     let at: u64 = 0
-    let scope = Scope {}
     loop {
         if at + 6 <= text.len() && std.bytes.eq(text[at..at + 6], b"flags=") {
             at += 6
+            scope = Scope { members: false, symlinks: false, hardlinks: false }
             while at < text.len() && text[at] != ';' {
                 if !scope.flag(text[at]) { fail Bad { why: "Unknown transform flag: ${char(text[at])}" } }
                 at += 1
@@ -278,7 +279,8 @@ priv fn push_cased(mut out: Vec<u8>, text: [u8], all: Case, mut one: Case) {
 /// `name` after `expression`, for tests.
 priv fn after(expression: [u8], name: [u8]) -> str needs { Regex } fails { Bad } {
     let rules: Vec<Rule> = []
-    parse(expression, mut rules)?
+    let scope = Scope {}
+    parse(expression, mut scope, mut rules)?
     std.text.from_utf8_lossy(apply(rules, name, { r => r.members }))
 }
 

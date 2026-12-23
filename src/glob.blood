@@ -225,6 +225,16 @@ pub fn has_wildcards(text: [u8]) -> bool {
     false
 }
 
+/// Whether `text` looks like a pattern, with a wildcard that has no backslash before it.
+pub fn is_pattern(text: [u8]) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == '*' || text[i] == '?' || text[i] == '[' { return true }
+        i += if text[i] == '\\' { 2 } else { 1 }
+    }
+    false
+}
+
 priv const EXCLUDE: Flags = Flags { wildcards: true, anchored: false, slash: true }
 
 test "wildcards" {

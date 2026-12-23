@@ -17,8 +17,8 @@ pub struct Place {
     pub dev: u64
     /// The ignore files that apply here.
     pub ignore: Vec<btar.ignore.Found>
-    /// How many of the patterns to exclude apply here.
-    pub patterns: u64
+    /// What to leave out here.
+    pub reach: btar.options.Reach
     /// Whether it's from the command line.
     pub top: bool = false
 }

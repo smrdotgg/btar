@@ -63,6 +63,12 @@ for a in (["d"], ["--show-transformed"], ["--show-transformed", "--strip=1"], ["
           ["-P"], ["-P", "--strip=1", "--show-transformed"], ["-P", "--show-transformed", "--transform=s,/abs,/q/,"], ["-P", "--show-transformed", "--transform=s,.*,,"], ["--transform=s,.*,,"], ["--transform=s,abs,X,RHs"],
           ["--transform=s,abs,X,r"], ["--transform=s,abs,X,Rs"], ["--exclude=*x"], ["--exclude=/abs"]):
     CASES.append(["-tvf", "changed"] + a)
+for a in ([], ["-P"]):
+    for b in ([], ["--strip=1"], ["--one-top-level=q"], *(["--transform=" + t] for t in ("s,^,r/,", "s,.*,r/,", "s,.*,r//,", "s,.*,,", "s,/,X,g", "s,$,/,", "s,$,\",", "flags=r;s,b,Q,;s,f,W,H", "s,b,Q,;flags=;s,f,W,"))):
+        if not a or "--one-top-level=q" not in b:
+            CASES += [["-tf", "slashes", "--show-transformed"] + a + b, ["-tvf", "slashes", "--show-transformed", "--quoting-style=c"] + a + b]
+CASES += [["-tRif", t] for t in ("twice", "zeros", "b1", "empty", "slashes")] + [["-tf", "twice", "--utc"], ["-tf", "slashes", "--utc", "-v"], ["-tf", "twice", "--warning=missing-zero-blocks"], ["-tf", "cutdata", "--warning=missing-zero-blocks"]]
+CASES += [["-tf", "twice"] + a for a in (["-K", "d"], ["-K", "d*"], ["-K", "e", "e/c", "d*", "q?"], ["-N", "@1501000000", "d"], ["-C", "nodir", "z", "--exclude=z"], ["--wildcards", "--occurrence=2", "d", "d/*"])]
 for t in ("labelled", "labelpax", "twice"):
     CASES += [["-tf", t], ["-tvf", t], ["-tRf", t]]
     for a in ([], ["-v"], ["lab el"], ["-v", "lab el"], ["-v", "xx"], ["-v", "l*"], ["-v", "xx", "lab el", "yy"], ["-V", "lab el"], ["-V", "xx"], ["-V", "l*"], ["--wildcards", "l*"], ["x", "--wildcards", "l*", "-v"]):

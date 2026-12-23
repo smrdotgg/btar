@@ -74,6 +74,12 @@ CASES += [["-cvf", "A", "--sort=name", *o, *a] for o in (["--exclude-ignore=I"],
 CASES += [["-cf", "A", "--exclude-ignore=I", "ignored"], ["-chvf", "A", "--exclude-ignore=I", "unignored/link"], ["-cf", "A", "tags", "--exclude-ignore=I"], ["-cf", "A", "tags", "--exclude-ignore-recursive=I"], ["-cf", "A", "tags", "--exclude-vcs-ignores"], ["-cPf", "A", "--exclude-vcs-ignores", "../w/ignored"]]
 CASES += [["-cvf", "A", "--sort=name", "--exclude-ignore=I", *("unignored/" + n for n in ns)] for ns in (["dangling", "loop", "link", "nul", "plain"], ["locked", "plain"])]
 CASES += [["-cvf", "A", "--exclude-ignore=I", "--no-recursion", "unignored/locked"], ["-cvf", "A", "--exclude-ignore=I", "tags", "unignored/directory"], ["-cvf", "A", "--exclude-ignore=I", "--exclude-tag-all=x", "unignored/directory/I"]]
+# What to leave out counts for the names that follow, but for all of them if there are lists of them.
+CASES += [[*o, "--sort=name", *a] for o in (["-cvf", "A"], ["-cvGf", "A"]) for t in (["--exclude=x"], ["-X", "../excludes"], ["--exclude-tag=y"], ["--exclude-tag-under=TAG"], ["--exclude-caches"], ["--exclude-ignore=I"], ["--exclude-ignore-recursive=I"], ["--exclude-backups"], ["--no-recursion"])
+          for a in (["tags", *t, "ignored"], ["ignored", *t, "tags"], ["ignored", "tags", *t], [*t, "tags", "--exclude-tag=x", "ignored"])
+          # GNU tar also names the directories that are left out then.
+          if t != ["--no-recursion"] or o == ["-cvf", "A"]] + [["-cGf", "A", "tags", "--no-recursion", "ignored", "--warning=no-new-dir"]]
+CASES += [["-cvf", "A", "--sort=name", "tags", *t, "tags/tagged", "tags/cache"] for t in TAGS if "-C" not in t]
 
 
 HOLES = ["-C", "../holes", "sparse"]

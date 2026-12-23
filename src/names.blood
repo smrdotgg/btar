@@ -22,11 +22,11 @@ pub fn trimmed(name: [u8]) -> u64 {
     n
 }
 
-/// `Removing leading PREFIX from WHAT`.
-pub fn removal(prefix: [u8], what: str) -> Vec<u8> needs { btar.report.Report } {
+/// `Removing leading PREFIX from WHAT`. There are quotes around it already.
+pub fn removal(prefix: [u8], what: str) -> Vec<u8> needs { btar.sys.Sys } {
     let out = std.bytes.Bytes.new()
     out.push_str("Removing leading `")
-    btar.report.Report.push_name(mut out, prefix)
+    btar.quote.Quoting { style: .Escape, utf8: btar.quote.locale_is_utf8() }.push(mut out, prefix)
     out.push_str("' from $what")
     out.view_of().to_vec()
 }
@@ -43,15 +43,15 @@ pub struct Namer {
 pub fn Namer.new(o: btar.options.Options) -> Namer { Namer { rules: o.transforms.clone(), strip: o.strip, absolute: o.absolute_names, said: [] } }
 
 /// Write the name of the file for a member called `name` to `out`. It's empty if there is to be no file.
-pub fn Namer.member(mut n: Namer, name: [u8], mut out: Vec<u8>) needs { btar.report.Report, btar.transform.Regex } {
+pub fn Namer.member(mut n: Namer, name: [u8], mut out: Vec<u8>) needs { btar.report.Report, btar.sys.Sys, btar.transform.Regex } {
     let end = trimmed(name)
     let slash = end < name.len()
     if n.rules.len() > 0 && end > 0 { n.safe(btar.transform.apply(n.rules, name[0..end], { r => r.members }), "member", mut out) } else { n.safe(name[0..end], "member", mut out) }
-    if slash && (out.len() == 0 || out[out.len() - 1] != '/') { out.push('/') }
+    if slash { out.push('/') }
 }
 
 /// The same for the target of a link.
-pub fn Namer.link(mut n: Namer, target: [u8], symbolic: bool, mut out: Vec<u8>) needs { btar.report.Report, btar.transform.Regex } {
+pub fn Namer.link(mut n: Namer, target: [u8], symbolic: bool, mut out: Vec<u8>) needs { btar.report.Report, btar.sys.Sys, btar.transform.Regex } {
     if symbolic {
         out.clear()
         if n.rules.len() > 0 { out.push_bytes(btar.transform.apply(n.rules, target, { r => r.symlinks })) } else { out.push_bytes(target) }
@@ -61,7 +61,7 @@ pub fn Namer.link(mut n: Namer, target: [u8], symbolic: bool, mut out: Vec<u8>) 
 }
 
 /// Take the parts off that `name` may not have.
-priv fn Namer.safe(mut n: Namer, name: [u8], what: str, mut out: Vec<u8>) needs { btar.report.Report } {
+priv fn Namer.safe(mut n: Namer, name: [u8], what: str, mut out: Vec<u8>) needs { btar.report.Report, btar.sys.Sys } {
     out.clear()
     let at = if n.absolute { 0 } else { unsafe_prefix(name) }
     if at > 0 {
@@ -123,14 +123,57 @@ test "unsafe prefixes" {
     assert unsafe_prefix(b"a/..//b") == 6
     assert trimmed(b"a//") == 1
     assert trimmed(b"//") == 1
+    assert tidy(b".//a/./b//") == std.bytes.of_str("a/b")
+    assert tidy(b"/./a/..") == std.bytes.of_str("/a/..")
+    assert tidy(b"./") == std.bytes.of_str(".")
+    assert below(std.bytes.of_str("a"), std.bytes.of_str("./a/b")) == std.bytes.of_str("a/b")
+    assert below(std.bytes.of_str("a"), std.bytes.of_str(".a")) == std.bytes.of_str("a/.a")
+    assert below(std.bytes.of_str("a"), std.bytes.of_str("ab")) == std.bytes.of_str("a/ab")
+    assert below(std.bytes.of_str("a"), std.bytes.of_str("./")) == std.bytes.of_str("a/")
+}
+
+/// `path` without the parts that lead nowhere, and with one slash between those that are left.
+pub fn tidy(path: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < path.len() {
+        let end = std.bytes.find_byte(path, i, path.len(), '/')
+        if end > i && !(end == i + 1 && path[i] == '.') {
+            if out.len() > 0 || path[0] == '/' { out.push('/') }
+            out.push_bytes(path[i..end])
+        }
+        i = end + 1
+    }
+    if out.len() == 0 && path.len() > 0 { out.push(if path[0] == '/' { '/' } else { '.' }) }
+    out
+}
+
+/// Where `name` starts but for any `./`.
+priv fn start_of(name: [u8]) -> u64 {
+    let i: u64 = 0
+    loop {
+        let from = i
+        while i < name.len() && name[i] == '/' { i += 1 }
+        if i < name.len() && name[i] == '.' && (i + 1 == name.len() || name[i + 1] == '/') { i += 1 }
+        if i == from { return i }
+    }
+}
+
+/// What comes after the directory `top` in `name`, if it's in there. `top` has to be tidy.
+pub fn after(top: [u8], name: [u8]) -> Option<[u8]> from { name } {
+    let i = start_of(name)
+    let end = i + top.len()
+    if end > name.len() || !std.bytes.eq(name[i..end], top) || end < name.len() && name[end] != '/' { return .None }
+    .Some(name[end..name.len()])
 }
 
 /// `name` in directory `top`, unless it's there already.
 pub fn below(top: Vec<u8>, name: Vec<u8>) -> Vec<u8> {
-    let n = trimmed(top)
-    if name.len() >= n && std.bytes.starts_with(name, top[0..n]) && (name.len() == n || name[n] == '/') { return name.clone() }
-    let out = top[0..n].to_vec()
-    out.push('/')
+    let out = top.clone()
+    if after(top, name) is .Some(rest) { out.push_bytes(rest); return out }
+    // That's the directory itself.
+    if start_of(name) == name.len() { if name.len() > 0 && name[name.len() - 1] == '/' { out.push('/') }; return out }
+    if !std.bytes.eq(top, b"/") { out.push('/') }
     out.push_bytes(name)
     out
 }

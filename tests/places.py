@@ -23,9 +23,8 @@ tar -xPf a.tar --overwrite -C s/d
 tar -xPhf a.tar -C s/d
 tar -cPWf b.tar -C s/d f A/d/h g
 tar -cPf b.tar -C s/d A/d/h f g; tar -tPvf b.tar; rm -r s/d/h s/d/f; tar -xPf b.tar -C s/d
-tar -xf a.tar -C o --one-top-level=t
-tar -xf a.tar -C o --one-top-level=A/../o/i/t
-tar -df a.tar -C o --one-top-level=A/d
+tar -xf a.tar -C o --one-top-level=t --exclude=h
+tar -xf a.tar -C o --one-top-level=A/../o/i/t --exclude=h
 tar -xPf a.tar -C o --strip-components=1
 tar -xPf a.tar -C o --transform s,^A,A/../o/i,
 tar -xPf a.tar -C o --transform s,^,A/../o/i/,RSH

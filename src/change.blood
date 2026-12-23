@@ -161,7 +161,7 @@ priv fn expand(mut o: btar.options.Options, known: Map<Vec<u8>, btar.dates.Time>
     let base: Vec<u8> = []
     let items: Vec<btar.options.Item> = []
     for item in move std.mem.take(mut o.items) {
-        if item is .Name { text, flags, patterns } && flags.wildcards && btar.glob.has_wildcards(text) {
+        if item is .Name { text, flags, reach } && flags.wildcards && btar.glob.has_wildcards(text) {
             let found = false
             let last: Vec<u8> = []
             let names = if o.mode is .Update { known.keys_view() } else { [] }
@@ -175,7 +175,7 @@ priv fn expand(mut o: btar.options.Options, known: Map<Vec<u8>, btar.dates.Time>
                 let st = std.sys.zero_stat()
                 if (btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, btar.sys.cpath(path), mut st, std.os.AT_SYMLINK_NOFOLLOW) ?? -1) != 0 { continue }
                 last = if flags.recursive && std.sys.stat_mode(st) & 0o170000 == 0o040000 { let d = name.clone(); d.push('/'); d } else { [] }
-                items.push(.Name { text: name.clone(), flags: btar.glob.Flags { wildcards: false, ..flags }, patterns })
+                items.push(.Name { text: name.clone(), flags: btar.glob.Flags { wildcards: false, ..flags }, reach })
             }
             if !found { btar.report.failure(btar.report.about(text, ": Not found in archive").view_of()) }
             continue
@@ -303,7 +303,7 @@ pub fn delete(move o: btar.options.Options) needs { Changing } fails { btar.repo
         while r.source.need(1)? {
             r.source.hold()
             if !(r.next(mut m)? is .Member) { break }
-            let gone = named && picker.pick(m).is_some()
+            let gone = named && picker.pick(m)
             t.carry(mut r, m, !gone)?
         }
         t.finish()?
@@ -315,7 +315,7 @@ pub fn delete(move o: btar.options.Options) needs { Changing } fails { btar.repo
         if r.source.need(1)? {
             while r.next(mut m)? is .Member {
                 for g in m.globals { join(mut kept, Range { from: g.0, to: g.1 }) }
-                if named && picker.pick(m).is_some() { some = true } else { join(mut kept, extent(m)) }
+                if named && picker.pick(m) { some = true } else { join(mut kept, extent(m)) }
                 r.pass(m)?
             }
         }

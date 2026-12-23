@@ -233,8 +233,10 @@ priv struct Parser {
     now: btar.dates.Time
     warnings_on: u64
     warnings_off: u64
-    keep_old: bool
-    skip_old: bool
+    /// What names `--transform` is for, as its last `flags=` said.
+    scope: btar.transform.Scope
+    /// Which option says what to do with files that are there.
+    existing: str
     o_given: bool
     one_top_level: bool
     suffix_given: bool
@@ -283,7 +285,7 @@ pub fn parse(args: Vec<std.bytes.Bytes>, more: Option<Vec<u8>>) -> Parsed needs 
     let p = Parser {
         o: btar.options.Options {}, matching: Matching {}, nul: false, verbatim: false, unquote: true,
         dangling: [], names: 0, times: [], pax_given: false, listed: false, lists: [], now: btar.dates.Time { sec: wall / 1_000_000_000, nsec: wall % 1_000_000_000 },
-        warnings_on: 0, warnings_off: 0, keep_old: false, skip_old: false, o_given: false, one_top_level: false, suffix_given: false, control: false,
+        warnings_on: 0, warnings_off: 0, scope: btar.transform.Scope {}, existing: "", o_given: false, one_top_level: false, suffix_given: false, control: false,
     }
     if p.words(words, .None)? is .Some(t) { return .Text(move t) }
     p.finish()?
@@ -343,18 +345,19 @@ priv fn by_letter(c: u8) -> Option<u64> {
     .None
 }
 
-/// Which row has the name `name`, or a name that starts so if that leaves no doubt.
-priv fn by_name(name: [u8]) -> u64 needs { btar.report.Report } fails { btar.report.Stop } {
+/// Which row has the name `name`, or a name that starts so if that leaves no doubt. `all` is what was
+/// written, with the value.
+priv fn by_name(name: [u8], all: [u8]) -> u64 needs { btar.report.Report } fails { btar.report.Stop } {
     let found: Vec<u64> = []
     for i in 0..ROWS.len() {
         if ROWS[i].name.len() == 0 || !std.bytes.starts_with(ROWS[i].name, name) { continue }
         if ROWS[i].name.len() == name.len() { return i }
         found.push(i)
     }
-    if found.len() == 0 { fail misspelt("unrecognized option '--${text(name)}'") }
+    if found.len() == 0 { fail misspelt("unrecognized option '${text(all)}'") }
     for i in found {
         if ROWS[i].of != ROWS[found[0]].of {
-            let why = "option '--${text(name)}' is ambiguous; possibilities:"
+            let why = "option '${text(all)}' is ambiguous; possibilities:"
             for f in found { why.push(" '--${ROWS[f].name}'") }
             fail misspelt(why)
         }
@@ -373,7 +376,7 @@ priv fn Parser.words(mut p: Parser, words: Vec<Vec<u8>>, list: Option<(Vec<u8>, 
         if w.len() == 2 && w[1] == '-' { only_names = true; continue }
         if w[1] == '-' {
             let eq = std.bytes.find_byte(w, 2, w.len(), '=')
-            let r: view Row = ROWS[by_name(w[2..eq])?]
+            let r: view Row = ROWS[by_name(w[2..eq], w)?]
             let value: Option<Vec<u8>> = .None
             if eq < w.len() {
                 if r.takes is .Nothing { fail misspelt("option '--${r.name}' doesn't allow an argument") }
@@ -409,11 +412,16 @@ priv fn Parser.words(mut p: Parser, words: Vec<Vec<u8>>, list: Option<(Vec<u8>, 
     .None
 }
 
+/// What counts for a name given now.
+priv fn Parser.reach(p: Parser) -> btar.options.Reach {
+    btar.options.Reach { patterns: p.o.exclude.len(), tags: p.o.tags.len(), ignore_files: p.o.ignore_files.len() }
+}
+
 /// Take in a name to work on.
 priv fn Parser.name(mut p: Parser, raw: Vec<u8>) {
     p.dangling.clear()
     p.names += 1
-    p.o.items.push(.Name { text: if p.unquote { btar.quote.unquote(raw) } else { raw.clone() }, flags: p.matching.inclusion(), patterns: p.o.exclude.len() })
+    p.o.items.push(.Name { text: if p.unquote { btar.quote.unquote(raw) } else { raw.clone() }, flags: p.matching.inclusion(), reach: p.reach() })
 }
 
 priv fn quoted(before: str, name: [u8], after: str) -> std.bytes.Bytes needs { btar.report.Report } {
@@ -744,7 +752,7 @@ priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: s
         "test-label" => p.set_mode(.TestLabel)?,
 
         // Which files.
-        "add-file" => { p.dangling.clear(); p.names += 1; p.o.items.push(.Name { text: v, flags: p.matching.inclusion(), patterns: p.o.exclude.len() }) }
+        "add-file" => { p.dangling.clear(); p.names += 1; p.o.items.push(.Name { text: v, flags: p.matching.inclusion(), reach: p.reach() }) }
         "directory" => { p.dangle(shown, given); p.o.items.push(.Directory(v)) }
         "files-from" => p.files_from(v)?,
         "exclude" => { p.dangle("--exclude", given); p.exclude(v, p.matching.exclusion()) }
@@ -777,9 +785,9 @@ priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: s
             p.dangle(shown, given)
             p.o.ignore_files.push(btar.options.IgnoreFile { name: v, syntax: .Plain })
         }
-        "exclude-caches" => p.tag(b"CACHEDIR.TAG", .Contents, true),
-        "exclude-caches-under" => p.tag(b"CACHEDIR.TAG", .Under, true),
-        "exclude-caches-all" => p.tag(b"CACHEDIR.TAG", .All, true),
+        "exclude-caches" => { p.dangle(shown, .None); p.tag(b"CACHEDIR.TAG", .Contents, true) },
+        "exclude-caches-under" => { p.dangle(shown, .None); p.tag(b"CACHEDIR.TAG", .Under, true) },
+        "exclude-caches-all" => { p.dangle(shown, .None); p.tag(b"CACHEDIR.TAG", .All, true) },
         "exclude-tag" => { p.dangle("--exclude-tag", given); p.tag(v, .Contents, false) }
         "exclude-tag-under" => { p.dangle("--exclude-tag-under", given); p.tag(v, .Under, false) }
         "exclude-tag-all" => { p.dangle("--exclude-tag-all", given); p.tag(v, .All, false) }
@@ -910,21 +918,22 @@ priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: s
         "clamp-mtime" => p.o.clamp_mtime = true,
         "numeric-owner" => p.o.numeric_owner = true,
         "absolute-names" => p.o.absolute_names = true,
-        "transform" => try { btar.transform.parse(v, mut p.o.transforms)? } catch { b => fail usage(b.why) },
+        "transform" => try { btar.transform.parse(v, mut p.scope, mut p.o.transforms)? } catch { b => fail usage(b.why) },
         "show-transformed-names" => p.o.show_transformed = true,
         "strip-components" => p.o.strip = number(v) ?? { fail usage("${text(v)}: Invalid number of elements") },
 
         // Extraction.
-        "keep-old-files" => { p.o.existing = .Keep; p.keep_old = true }
-        "skip-old-files" => { p.o.existing = .Skip; p.skip_old = true }
-        "keep-newer-files" => p.o.existing = .KeepNewer,
-        "overwrite" => p.o.existing = .Overwrite,
-        "unlink-first" => p.o.existing = .UnlinkFirst,
-        "overwrite-dir" => p.o.existing = .Default,
-        "no-overwrite-dir" => p.o.existing = .NoOverwriteDir,
+        "keep-old-files" | "skip-old-files" | "keep-newer-files" | "overwrite" | "unlink-first" | "overwrite-dir" | "no-overwrite-dir" => {
+            if p.existing.len() > 0 && p.existing != name { fail usage("'--$name' cannot be used with '--${p.existing}'") }
+            p.existing = name.clone()
+            p.o.existing = match name {
+                "keep-old-files" => .Keep, "skip-old-files" => .Skip, "keep-newer-files" => .KeepNewer, "overwrite" => .Overwrite,
+                "unlink-first" => .UnlinkFirst, "no-overwrite-dir" => .NoOverwriteDir, _ => .Default,
+            }
+        }
         "recursive-unlink" => p.o.recursive_unlink = true,
         "keep-directory-symlink" => p.o.keep_directory_symlink = true,
-        "one-top-level" => { p.o.top_level = given.clone(); p.one_top_level = true }
+        "one-top-level" => { p.o.top_level = if given is .Some(g) { .Some(btar.names.tidy(g)) } else { .None }; p.one_top_level = true }
         "same-owner" => p.o.same_owner = .Some(true),
         "no-same-owner" => p.o.same_owner = .Some(false),
         "preserve-permissions" => p.o.same_permissions = .Some(true),
@@ -1001,7 +1010,7 @@ priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: s
             if p.o.checkpoint == 0 { p.o.checkpoint = 10 }
         }
         "full-time" => p.o.full_time = true,
-        "utc" => p.o.utc = true,
+        "utc" => { p.o.utc = true; p.o.verbose = std.num.max<u64>(p.o.verbose, 2) }
         "index-file" => p.o.index_file = .Some(v),
         "show-omitted-dirs" => p.o.show_omitted = true,
         "warning" => {
@@ -1040,12 +1049,13 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys, s
     if m is .None {
         fail usage(b"You must specify one of the '-Acdtrux', '--delete' or '--test-label' options")
     }
+    if p.o.recursive_unlink { p.o.existing = .UnlinkFirst }
+    p.o.wildcards_given = p.matching.wildcards.is_some()
     let writes = m is .Create | .Append | .Update | .Concatenate | .Delete
     if p.o_given {
         if m is .Create { p.o.format = .V7 } else { p.o.same_owner = .Some(false) }
     }
     p.o.warnings = (p.o.warnings | p.warnings_on) & ~p.warnings_off
-    if p.keep_old && p.skip_old { fail usage(b"'--skip-old-files' cannot be used with '--keep-old-files'") }
     if p.o.occurrence.is_some() {
         if p.names == 0 { fail usage(b"--occurrence is meaningless without a file list") }
         if !(m is .Delete | .Compare | .Extract | .List) { fail usage("'--occurrence' cannot be used with '${letter(m)}'") }
@@ -1109,12 +1119,12 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys, s
         let named = false
         for item in p.o.items { if item is .Directory { .. } { places += 1 } else { named = true } }
         if places > 1 && p.o.snapshot.is_some() { fail usage(b"Only one -C option is allowed with --listed-incremental") }
-        if !named { p.o.items.push(.Name { text: [46], flags: p.matching.inclusion(), patterns: p.o.exclude.len() }) }
+        if !named { p.o.items.push(.Name { text: [46], flags: p.matching.inclusion(), reach: p.reach() }) }
     }
-    if !(m is .Create) {
-        // There, patterns apply wherever they are given.
+    if !(m is .Create) || p.o.incremental {
+        // There, what's to be left out may be said anywhere.
         for item in move std.mem.take(mut p.o.items) {
-            p.o.items.push(match item { .Name { text, flags, .. } => .Name { text, flags, patterns: p.o.exclude.len() }, .Directory { path } => .Directory { path } })
+            p.o.items.push(match item { .Name { text, flags, .. } => .Name { text, flags: if p.o.incremental { btar.glob.Flags { recursive: p.matching.recursive, ..flags } } else { flags }, reach: p.reach() }, .Directory { path } => .Directory { path } })
         }
     }
     if p.o.multi_volume {

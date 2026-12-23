@@ -83,6 +83,7 @@ CRAFTED = {
     "label": hdr(b"lab", kind=b"V", magic=GNU) + F + END, "label2": F + hdr(b"lab", kind=b"V", magic=GNU) + G + END,
     "continued": hdr(b"f", kind=b"M", size=100, magic=GNU, tail=((369, b"00000000100\0"),)) + data(b"x" * 100) + G + END,
     "names": hdr(b"") + hdr(b"n\0o") + hdr(b"a\nb") + hdr(b"x" * 100, prefix=b"y" * 155) + hdr(b"/abs") + hdr(b"../up") + hdr(b"a/../b") + hdr(b"./r") + hdr(b"a//b") + END,
+    "slashes": b"".join(hdr(n, kind=b"5", mode=b"0000755\0") for n in (b"a", b"b/", b"c//", b"d/e", b"f/g/", b"h//i", b"./", b".", b"j/.", b"k/./", b"/", b"//", b"/a/", b"//b//", b"x/")) + END,
     "changed": hdr(b"/abs/x") + hdr(b"d/e/f", kind=b"5") + hdr(b"d/", kind=b"5") + hdr(b"../u/v/w") + hdr(b"h", kind=b"1", link=b"/abs/x") + hdr(b"h2", kind=b"1", link=b"../u/v/w")
                + hdr(b"s", kind=b"2", link=b"/abs/x") + hdr(b"") + hdr(b"//a//b/c") + hdr(b"/", kind=b"5") + hdr(b"..", kind=b"5") + hdr(b"h", kind=b"1") + END,
     "dumpdir": hdr(b"dd/", kind=b"D", size=12, magic=GNU) + data(b"Yf\0Nx\0Dg\0\0\0\0") + G + END, "old": hdr(b"o", magic=b"\0" * 8, uname=b"", gname=b"") + END,

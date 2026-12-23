@@ -39,7 +39,7 @@ priv struct Spot {
     base: u64
     cut: u64
     dev: u64
-    patterns: u64
+    reach: btar.options.Reach
     /// Whether it's from the command line.
     top: bool = false
     recursive: bool = true
@@ -210,13 +210,13 @@ pub fn Walker.survey(mut w: Walker, job: Job, p: btar.board.Place, top: bool, re
         if o.warnings & btar.warnings.XDEV != 0 { let text = w.about(s, "directory is on a different filesystem; not dumped"); w.say(.Note, text) }
         out.away = true
     }
-    let tag = if out.away { Option<u64>.None } else { tag_in(fd, o.tags) }
+    let tag = if out.away { Option<u64>.None } else { tag_in(fd, o.tags, s.reach.tags) }
     if tag is .Some(i) {
         let whole = o.tags[i].rule is .All
         w.say_tagged(job, s, o.tags[i].name, if whole { "directory" } else { "contents" })
         if whole { out.fine = false }
     }
-    if out.fine && !out.away && (o.ignore_files.len() == 0 || w.find_ignored(job, fd, st)) {
+    if out.fine && !out.away && w.find_ignored(job, fd, st, s.reach.ignore_files) {
         all.sort(.Name)
         let len = w.path.len()
         if w.path[len - 1] != '/' { w.path.push('/') }
@@ -229,7 +229,7 @@ pub fn Walker.survey(mut w: Walker, job: Job, p: btar.board.Place, top: bool, re
                 if !(o.tags[k].rule is .Contents) { mark = '-' } else if !std.bytes.eq(name[0..name.len() - 1], o.tags[k].name) { continue }
             }
             w.path.push_bytes(name[0..name.len() - 1])
-            if mark == 'Y' && w.excluded(job, s) { mark = '-' }
+            if mark == 'Y' && tag is .None && w.excluded(job, s) { mark = '-' }
             w.path.truncate(from)
             let unsure = e.kind == 0 || e.kind == 10 && o.dereference
             if mark == 'Y' && (unsure || e.kind != 4 && since is .Some(_)) {
@@ -265,7 +265,7 @@ priv fn Walker.lists_of(mut w: Walker, job: Job, b: btar.board.Board, all: Vec<b
         }
         let l = all[i]
         w.path = l.path.clone()
-        let s = Spot { base: l.base, cut: l.cut, dev: 0, patterns: 0, top: l.top }
+        let s = Spot { base: l.base, cut: l.cut, dev: 0, reach: btar.options.Reach {}, top: l.top }
         if !w.agreed(job, s) { continue }
         w.cut_off(s)
         if job.apart { w.flush(b, .None) }
@@ -288,7 +288,7 @@ priv fn Walker.lists_of(mut w: Walker, job: Job, b: btar.board.Board, all: Vec<b
 }
 
 /// Say once what's left out of names from here on.
-priv fn Walker.cut_off(mut w: Walker, s: Spot) needs { btar.report.Report } {
+priv fn Walker.cut_off(mut w: Walker, s: Spot) needs { btar.report.Report, btar.sys.Sys } {
     let from = s.base + s.cut
     if s.cut == 0 || from > w.path.len() || std.bytes.eq(w.told, w.path[s.base..from]) { return }
     w.told = w.path[s.base..from].to_vec()
@@ -302,7 +302,7 @@ priv fn Walker.move_to(mut w: Walker, job: Job, p: btar.board.Place) -> Spot nee
     while same < w.ignored.len() && same < p.ignore.len() && w.ignored[same].found.is(p.ignore[same]) { same += 1 }
     w.ignore_first(same)
     for i in same..p.ignore.len() { w.ignored.push(btar.ignore.List.new(p.ignore[i].clone(), job.options.ignore_files[p.ignore[i].which].syntax)) }
-    Spot { base: p.base, cut: p.cut, dev: p.dev, patterns: p.patterns }
+    Spot { base: p.base, cut: p.cut, dev: p.dev, reach: p.reach }
 }
 
 /// Forget about all but the first `n` ignore files.
@@ -311,10 +311,10 @@ priv fn Walker.ignore_first(mut w: Walker, n: u64) needs { Files } {
     w.ignored.truncate(n)
 }
 
-/// Look for ignore files in directory `fd`. False if that's the end of it all.
-priv fn Walker.find_ignored(mut w: Walker, job: Job, fd: i32, st: std.sys.CStat) -> bool needs { Files } {
+/// Look for the first `n` ignore files in directory `fd`. False if that's the end of it all.
+priv fn Walker.find_ignored(mut w: Walker, job: Job, fd: i32, st: std.sys.CStat, n: u64) -> bool needs { Files } {
     let files = job.options.ignore_files
-    for i in 0..files.len() {
+    for i in 0..n {
         let name = btar.sys.cpath(files[i].name)
         // GNU tar doesn't know better either where it is.
         let shown = std.bytes.Bytes.new()
@@ -443,16 +443,16 @@ priv fn Walker.items(mut w: Walker, job: Job, b: btar.board.Board, from: u64, to
                 }
                 btar.sys.close(fd)
             }
-            .Name { text, flags, patterns } => w.item(job, b, job.bases[job.base_of[i].to_u64()], text, flags.recursive, patterns),
+            .Name { text, flags, reach } => w.item(job, b, job.bases[job.base_of[i].to_u64()], text, flags.recursive, reach),
         }
     }
 }
 
-priv fn Walker.item(mut w: Walker, job: Job, b: btar.board.Board, base: Vec<u8>, text: Vec<u8>, recursive: bool, patterns: u64) needs { Files } {
+priv fn Walker.item(mut w: Walker, job: Job, b: btar.board.Board, base: Vec<u8>, text: Vec<u8>, recursive: bool, reach: btar.options.Reach) needs { Files } {
     let name = text[0..btar.names.trimmed(text)]
     w.path.clear()
     w.ignore_first(0)
-    let s = Spot { base: 0, cut: 0, dev: 0, patterns, top: true, recursive }
+    let s = Spot { base: 0, cut: 0, dev: 0, reach, top: true, recursive }
     if name.len() == 0 { w.say(.Note, std.bytes.of_str("Substituting `.' for empty member name")) }
     if name.len() == 0 || name[0] != '/' { w.path.push_bytes(base); s.base = base.len() }
     if !job.options.absolute_names { s.cut = btar.names.unsafe_prefix(name) }
@@ -466,10 +466,10 @@ priv fn Walker.item(mut w: Walker, job: Job, b: btar.board.Board, base: Vec<u8>,
 }
 
 priv fn Walker.excluded(w: Walker, job: Job, s: Spot) -> bool needs { btar.transform.Regex } {
-    if s.patterns == 0 && w.ignored.len() == 0 { return false }
+    if s.reach.patterns == 0 && w.ignored.len() == 0 { return false }
     let name = w.shown(s)
     for l in w.ignored { if l.leaves_out(name) { return true } }
-    job.exclude.match_any(name, s.patterns)
+    job.exclude.match_any(name, s.reach.patterns)
 }
 
 /// Look at each of `entries`, or leave some to others.
@@ -514,7 +514,7 @@ priv fn Walker.entries(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, e
 priv fn Walker.place(w: Walker, s: Spot) -> btar.board.Place {
     let ignore: Vec<btar.ignore.Found> = []
     for l in w.ignored { ignore.push(l.found.clone()) }
-    btar.board.Place { path: w.path.clone(), base: s.base, cut: s.cut, dev: s.dev, ignore, patterns: s.patterns }
+    btar.board.Place { path: w.path.clone(), base: s.base, cut: s.cut, dev: s.dev, ignore, reach: s.reach }
 }
 
 /// Something that isn't known to be a file or a directory.
@@ -666,14 +666,14 @@ priv fn Walker.directory(mut w: Walker, job: Job, b: btar.board.Board, dir: i32,
     all.sort(job.options.sort)
     let len = w.path.len()
     if w.path[len - 1] != '/' { w.path.push('/') }
-    let tag = if s.recursive { tag_in(fd, job.options.tags) } else { Option<u64>.None }
+    let tag = if s.recursive { tag_in(fd, job.options.tags, s.reach.tags) } else { Option<u64>.None }
     if tag is .Some(i) && job.options.tags[i].rule is .All {
         w.say_tagged(job, s, job.options.tags[i].name, "directory")
         w.path.truncate(len)
         return
     }
     let before = w.ignored.len()
-    if job.options.ignore_files.len() == 0 || w.find_ignored(job, fd, st) { w.inside(job, b, fd, st, all, tag, len, s) }
+    if w.find_ignored(job, fd, st, s.reach.ignore_files) { w.inside(job, b, fd, st, all, tag, len, s) }
     w.ignore_first(before)
 }
 
@@ -710,10 +710,10 @@ priv fn Walker.inside(mut w: Walker, job: Job, b: btar.board.Board, fd: i32, st:
     w.depth -= 1
 }
 
-/// Which of `tags` says how to treat directory `fd`. It's the last one that's there.
-priv fn tag_in(fd: i32, tags: Vec<btar.options.Tag>) -> Option<u64> needs { Files } {
-    for k in 0..tags.len() {
-        let i = tags.len() - 1 - k
+/// Which of the first `n` tags says how to treat directory `fd`. It's the last one that's there.
+priv fn tag_in(fd: i32, tags: Vec<btar.options.Tag>, n: u64) -> Option<u64> needs { Files } {
+    for k in 0..n {
+        let i = n - 1 - k
         let name = btar.sys.cpath(tags[i].name)
         if !tags[i].cache {
             if (btar.sys.Sys.faccessat(fd, name, 0, 0) ?? -1) == 0 { return .Some(i) }
@@ -999,7 +999,7 @@ priv fn describe(job: Job, st: std.sys.CStat, kind: u8, size: u64) -> btar.heade
 /// Log the member whose header and contents start at `from`, and note if it may be a link.
 priv fn Walker.link(mut w: Walker, job: Job, s: Spot, st: std.sys.CStat, kind: u8, size: u64, target: [u8], from: u64) needs { Files } {
     let o = job.options
-    if o.hard_dereference || (!job.track && std.sys.stat_nlink(st) < 2) {
+    if o.hard_dereference || kind == '3' || kind == '4' || kind == '6' || (!job.track && std.sys.stat_nlink(st) < 2) {
         w.announce(job, s, st, kind, size, target, from)
         return
     }
@@ -1030,7 +1030,7 @@ priv fn Walker.link(mut w: Walker, job: Job, s: Spot, st: std.sys.CStat, kind: u
 }
 
 /// The name `target` of a hard link without what could lead elsewhere. `note` tells what that was.
-priv fn cut_link(o: btar.options.Options, target: Vec<u8>, mut note: Vec<u8>) -> Vec<u8> needs { btar.report.Report } {
+priv fn cut_link(o: btar.options.Options, target: Vec<u8>, mut note: Vec<u8>) -> Vec<u8> needs { btar.sys.Sys, btar.report.Report } {
     let cut = if o.absolute_names { 0 } else { btar.names.unsafe_prefix(target) }
     if cut > 0 { note = btar.names.removal(target[0..cut], "hard link targets") }
     target[cut..target.len()].to_vec()

@@ -147,6 +147,13 @@ for a in (["-C", "o"], ["-C", "nope"], ["mixed/links", "-C", "nope", "mixed/size
           ["--occurrence=1", "mixed/links/a"], ["--wildcards", "*/a"], ["-O", "mixed/size/512", "mixed/links"], ["-O", "-v", "mixed/size/1", "mixed/links"], ["--no-same-permissions"], ["-p", "mixed/modes"], ["-o", "mixed/links"], ["--same-order", "mixed/links"], ["--delay-directory-restore", "mixed/modes"],
           ["--numeric-owner", "mixed/links"], ["--no-recursion", "mixed/links"], ["--checkpoint=1000", "mixed/links"], ["-i"], ["-B", "mixed/links"]):
     CASES.append(("o", "tree-gnu", ["-x"] + a))
+for a in (["--backup", "--keep-newer-files"], ["--backup", "--recursive-unlink"], ["--backup", "-h"], ["--backup", "--keep-directory-symlink"], ["--backup", "--no-overwrite-dir"], ["--backup", "--keep-newer-files", "--keep-directory-symlink"],
+          ["--keep-newer-files", "--keep-directory-symlink"], ["--keep-newer-files", "-h"], ["--keep-newer-files", "--warning=no-ignore-newer"], ["--recursive-unlink", "--keep-directory-symlink"], ["-N", "@1000000000"]):
+    CASES += [("occupied", "over", ["-xv"] + a), ("backups", "over", ["-xvv"] + a), ("itself", "tree-small", ["-xv"] + a), ("", "hard", ["-xv"] + a), ("itself", "itself", ["-xv"] + a)]
+# GNU tar takes `/i` for what is left of `h//i`.
+for a in ([], ["--strip=1", "--exclude=h//i"], ["--one-top-level=q"], ["--one-top-level=./q//r/"], ["--one-top-level=f"], ["--one-top-level=f/g"], ["--one-top-level=f", "--transform=s,^,./,"], ["--one-top-level=q", "--show-transformed", "--quoting-style=c"]):
+    CASES += [(b, "slashes", ["-xv"] + a) for b in ("", "occupied")]
+CASES += [("", "tree-small", ["-xv"] + a) for a in (["-K", "tags"], ["-K", "tags/plain"], ["-K", "mixed/links/s*"], ["-N", "@1501000000"])]
 CASES += [("closed", "tree-small", ["-xv"]), ("closed", "implied", ["-xv"]), ("closed", "over", ["-xv"]), ("", "missing", ["-x"]), ("", "abs", ["-xv", "--transform=s,abs,../q,"]), ("alias", "inside", ["-xv"]), ("alias", "aliased", ["-x"])]
 CASES += [(b, n, ["-xv"] + a) for b in ("", "<") for n in ALONE for a in ([], ["-P"], ["-k"])]
 CASES += [("<", n, ["-xv"]) for n in list(MADE) + ["tree-gnu", "tree-many", "short3", "cutdata", "cutdata2", "sparse", "sparse2", "sparsepax1"]]

@@ -351,8 +351,8 @@ pub fn plan(job: btar.walk.Job, order: Vec<u64>, mut s: Snapshot, width: u64) ->
     let roots: Vec<Root> = []
     for i in 0..job.options.items.len() {
         let role: btar.walk.Role = .File
-        if job.options.items[i] is .Name { text, flags, patterns } {
-            let p = place_of(job, i, text, patterns)
+        if job.options.items[i] is .Name { text, flags, reach } {
+            let p = place_of(job, i, text, reach)
             role = w.role(job, p, s.since)
             if role is .Directory {
                 roots.push(Root { item: i, dir: scan.dirs.len().to_u32(), order: order[i] })
@@ -391,12 +391,12 @@ pub fn plan(job: btar.walk.Job, order: Vec<u64>, mut s: Snapshot, width: u64) ->
 }
 
 /// Where item `i` is.
-priv fn place_of(job: btar.walk.Job, i: u64, text: Vec<u8>, patterns: u64) -> btar.board.Place {
+priv fn place_of(job: btar.walk.Job, i: u64, text: Vec<u8>, reach: btar.options.Reach) -> btar.board.Place {
     let name: Vec<u8> = if text.len() == 0 { [46] } else { text[0..btar.names.trimmed(text)].to_vec() }
     let path: Vec<u8> = if name[0] == '/' { [] } else { job.bases[job.base_of[i].to_u64()].clone() }
     let base = path.len()
     path.push_bytes(name)
-    btar.board.Place { path, base, cut: if job.options.absolute_names { 0 } else { btar.names.unsafe_prefix(name) }, dev: 0, ignore: [], patterns }
+    btar.board.Place { path, base, cut: if job.options.absolute_names { 0 } else { btar.names.unsafe_prefix(name) }, dev: 0, ignore: [], reach }
 }
 
 /// Look at all directories, starting with the roots. Those that are in others are dropped from `roots`.
@@ -474,7 +474,7 @@ priv fn Scan.descend(mut c: Scan, d: u32, own: Map<Vec<u8>, Vec<u8>>, here: Vec<
     for i in 0..c.dirs[at].found.marks.len() {
         if c.dirs[at].found.marks[i] != 'D' { continue }
         let p = c.dirs[at].place
-        let place = btar.board.Place { path: join(p.path, c.dirs[at].found.name(i)), base: p.base, cut: p.cut, dev: c.dirs[at].found.dev, ignore: c.dirs[at].found.ignore.clone(), patterns: p.patterns }
+        let place = btar.board.Place { path: join(p.path, c.dirs[at].found.name(i)), base: p.base, cut: p.cut, dev: c.dirs[at].found.dev, ignore: c.dirs[at].found.ignore.clone(), reach: p.reach }
         if own.len() > 0 {
             let i = own.index_of_slice(whole(place, here)) ?? NOWHERE
             if i != NOWHERE && !std.bytes.eq(own.values_view()[i], place.path[place.base..place.path.len()]) { kids.push(NONE); continue }
@@ -744,7 +744,7 @@ priv fn Scan.store(mut c: Scan, mut s: Snapshot, all: Vec<u32>, mut parts: Vec<b
         lists.push(btar.board.Listed { path: p.path.clone(), base: p.base, cut: p.cut, list, top: c.dirs[i].named })
         if lists.len() == 64 { parts.push(.Task { task: .Lists { all: std.mem.take(mut lists) } }) }
         if files.len() > 0 {
-            p.patterns = 0
+            p.reach = btar.options.Reach {}
             p.ignore = []
             p.top = c.dirs[i].named
             contents.push(.Task { task: .Entries { place: p, entries: btar.board.Entries { text: std.mem.take(mut c.dirs[i].found.entries.text), list: files } } })
