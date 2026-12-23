@@ -4,18 +4,19 @@
 
 - gzip archives from a pipe (`curl … | tar -xz`) are decompressed on all CPUs from the start, and
   archives go to pipes in larger pieces.
-- `--zstd -cf` takes 15 to 30% less time, for archives that are 0.1% larger, and `-czf` 2% less.
-- Files from 4 MB on are copied into archives by two threads, one of which reads while the other
-  writes.
+- `--zstd -cf` takes 15 to 30% less time, for archives that are 0.1% larger, and `-czf` 2 to 5% less.
+- Archives of large files are made in 35 to 45% less time. Files from 4 MB on are copied by two threads, one of which
+  reads while the other writes.
 - Replacing an existing archive no longer waits until the new one is on the disk, which ext4 and XFS
   have programs do when they close the file. As with archives that are new, that happens within the
   next half minute.
-- Archives with several large files are extracted 15 to 20% faster, as two of the files are written at the
+- Archives with several large files are extracted in a third less time, as two of the files are written at the
   same time. Before, one file followed the other.
 - Extracting uses all CPUs also if there's a `..` in the directory given with `-C`, or a symbolic link on
   the way to it (as `/tmp` is on macOS). Before, it used one, and took up to three times as long.
 - Extracting takes a fifth of the memory it did.
-- Small archives, of up to about 30 MB, are extracted 5 to 30% faster, as the work is shared out in smaller pieces.
+- Small archives, of up to about 30 MB, are extracted in 5 to 30% less time, as the work is shared out in smaller pieces,
+  and among no more threads than are of use.
 - Large files can be extracted to mounts that take writes in order only, as some for storage on the net
   do (`rclone mount`, for example).
 - With `-P`, members with absolute names are extracted to and compared with files of just that name. Before,
@@ -25,7 +26,7 @@
 - `-P` with `--one-top-level` is refused, as GNU tar does.
 - Any number of names to leave out (`--exclude`, `-X`) takes hardly longer than one. Before, each file was
   compared with each name.
-- Large archives are listed 1.5 to 3 times as fast, as several threads look for the headers. The same goes for
+- Large archives are listed 2 to 3 times as fast, as several threads look for the headers. The same goes for
   extracting a few members, and for finding the end to add more. Small ones take less time than before, too.
 - A listing that can't be written, to a full disk for example, is an error, as is a message. Before, the exit
   status didn't tell.
