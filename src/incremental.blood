@@ -162,10 +162,10 @@ priv fn Reader.text(mut r: Reader) -> [u8] from { r } needs { btar.report.Report
 }
 
 /// The number called `field`, from 0 to `most`.
-priv fn Reader.number(mut r: Reader, field: str, most: u64) -> u64 needs { btar.report.Report } fails { btar.report.Stop } { r.signed(field, most, "0")?.1 }
+priv fn Reader.number(mut r: Reader, field: str, most: u64) -> u64 needs { btar.report.Report, btar.sys.Sys } fails { btar.report.Stop } { r.signed(field, most, "0")?.1 }
 
 /// A time in seconds.
-priv fn Reader.seconds(mut r: Reader) -> i64 needs { btar.report.Report } fails { btar.report.Stop } {
+priv fn Reader.seconds(mut r: Reader) -> i64 needs { btar.report.Report, btar.sys.Sys } fails { btar.report.Stop } {
     let (minus, n) = r.signed("sec", 0x7fff_ffff_ffff_ffff, "-9223372036854775808")?
     if !minus { return n.to_i64() }
     if n > 0x7fff_ffff_ffff_ffff { std.i64.MIN } else { -n.to_i64() }
@@ -173,7 +173,7 @@ priv fn Reader.seconds(mut r: Reader) -> i64 needs { btar.report.Report } fails 
 
 /// The number called `field`, and whether there's a minus before it. It's at most `most`, and at least
 /// `least`, which is 0 or just as far from that.
-priv fn Reader.signed(mut r: Reader, field: str, most: u64, least: str) -> (bool, u64) needs { btar.report.Report } fails { btar.report.Stop } {
+priv fn Reader.signed(mut r: Reader, field: str, most: u64, least: str) -> (bool, u64) needs { btar.report.Report, btar.sys.Sys } fails { btar.report.Stop } {
     let from = r.at
     let i = from
     let minus = i < r.text.len() && r.text[i] == '-'
@@ -217,7 +217,7 @@ pub fn open(o: btar.options.Options, wanted: bool) -> Snapshot needs { btar.walk
     s
 }
 
-priv fn Snapshot.read(mut s: Snapshot, o: btar.options.Options, move text: Vec<u8>) needs { btar.report.Report } fails { btar.report.Stop } {
+priv fn Snapshot.read(mut s: Snapshot, o: btar.options.Options, move text: Vec<u8>) needs { btar.report.Report, btar.sys.Sys } fails { btar.report.Stop } {
     let end = std.bytes.find_byte(text, 0, text.len(), '\n')
     let line = text[0..end]
     let rest = std.num.min<u64>(end + 1, text.len())
