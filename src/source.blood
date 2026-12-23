@@ -359,6 +359,11 @@ pub fn Source.nearly_done(mut s: Source) -> bool needs { std.os.Libc } {
     if s.regular && s.seekable { !s.reaches(s.ahead + ALONE) } else { s.ahead < WINDOW / 2 }
 }
 
+/// How many threads are of use for what's left. In a small archive, they would only be in each other's way.
+pub fn Source.worth(mut s: Source, most: u64) -> u64 needs { std.os.Libc } {
+    if s.regular && s.seekable && s.reaches(s.ahead + 1) { std.num.min<u64>(most, 1 + (s.size - s.ahead) / ALONE) } else { most }
+}
+
 /// The size for a new window.
 pub fn Source.next(mut s: Source) -> u64 needs { std.os.Libc } {
     let size = s.window

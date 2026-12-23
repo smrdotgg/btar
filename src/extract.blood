@@ -46,6 +46,7 @@ priv fn work(move p: btar.plan.Planner, rules: btar.place.Rules, log: Shared<std
         }
         p.clear = true
     }
+    width = p.reader.source.worth(width)
     let crew = btar.crew.Crew.new(p.next())
     defer crew.release()
     let desk = std.sync.Mutex.new(move p)
