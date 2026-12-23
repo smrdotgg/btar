@@ -1,0 +1,584 @@
+/// Times, and the many ways to write them that GNU tools understand.
+namespace btar.dates
+
+@derive(Copy, Eq)
+pub struct Time { pub sec: i64, pub nsec: i64 = 0 }
+
+pub fn Time.before(a: Time, b: Time) -> bool { a.sec < b.sec || (a.sec == b.sec && a.nsec < b.nsec) }
+
+priv fn floor_rem(a: i64, b: i64) -> i64 { (a % b + b) % b }
+priv fn floor_div(a: i64, b: i64) -> i64 { (a - floor_rem(a, b)) / b }
+
+/// Days from 1970-01-01 to a day of the Gregorian calendar.
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let of_era = y - era * 400
+    let shifted = if month > 2 { month - 3 } else { month + 9 }
+    let of_year = (153 * shifted + 2) / 5 + day - 1
+    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+}
+
+pub fn local(at: i64, utc: bool) -> btar.sys.Tm needs { btar.sys.Sys } {
+    let tm = btar.sys.Tm.zero()
+    if utc {
+        let _ = btar.sys.Sys.gmtime_r([at], mut tm)
+    } else {
+        let _ = btar.sys.Sys.localtime_r([at], mut tm)
+    }
+    tm
+}
+
+@derive(Copy, Eq)
+priv enum Unit { Year, Month, Day, Hour, Minute, Second }
+
+priv enum Token {
+    /// `digits` is how many there were. `sign` is `+`, `-` or 0.
+    Number { value: i64, digits: u64, sign: u8 }
+    /// Letters, in lower case, without periods.
+    Word { text: str }
+    Mark { c: u8 }
+    /// The digits after a point or comma, as nanoseconds.
+    Fraction { nsec: i64 }
+}
+
+priv struct Reader {
+    tokens: Vec<Token>
+    at: u64
+    date: Option<(i64, i64, i64)>
+    /// Whether the date came with a year.
+    year: bool
+    /// Seconds into the day, and nanoseconds.
+    time: Option<(i64, i64)>
+    /// Seconds east of Greenwich.
+    zone: Option<i64>
+    /// The day of the week, from Sunday, and which one.
+    weekday: Option<(i64, i64)>
+    years: i64
+    months: i64
+    days: i64
+    seconds: i64
+    relative: bool
+    this_year: i64
+}
+
+priv fn tokens(text: [u8]) -> Option<Vec<Token>> {
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        if c == ' ' || (c >= 9 && c <= 13) { i += 1; continue }
+        if c == '(' {
+            let depth: u64 = 0
+            loop {
+                if i == text.len() { return .None }
+                if text[i] == '(' { depth += 1 }
+                if text[i] == ')' { depth -= 1 }
+                i += 1
+                if depth == 0 { break }
+            }
+            continue
+        }
+        let sign: u8 = if c == '+' || c == '-' { c } else { 0 }
+        let j = i
+        if sign != 0 {
+            // Any number of signs and spaces may come before a number.
+            j += 1
+            while j < text.len() && text[j] == ' ' { j += 1 }
+        }
+        if j < text.len() && is_digit(text[j]) {
+            let v: i64 = 0
+            let from = j
+            while j < text.len() && is_digit(text[j]) {
+                if v > 900_000_000_000_000_000 { return .None }
+                v = v * 10 + (text[j] - '0').to_i64()
+                j += 1
+            }
+            out.push(.Number { value: v, digits: j - from, sign })
+            i = j
+            if i + 1 < text.len() && (text[i] == '.' || text[i] == ',') && is_digit(text[i + 1]) {
+                i += 1
+                let nsec: i64 = 0
+                let scale: i64 = 100_000_000
+                while i < text.len() && is_digit(text[i]) {
+                    nsec += (text[i] - '0').to_i64() * scale
+                    scale /= 10
+                    i += 1
+                }
+                out.push(.Fraction(nsec))
+            }
+            continue
+        }
+        if is_letter(c) {
+            let word = ""
+            while i < text.len() && (is_letter(text[i]) || text[i] == '.') {
+                if text[i] != '.' { word.push(std.text.from_utf8_lossy([text[i] | 32])) }
+                i += 1
+            }
+            out.push(.Word(word))
+            continue
+        }
+        i += 1
+        if c == '-' { continue }
+        out.push(.Mark(c))
+    }
+    .Some(out)
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+const MONTHS: [str; 12] = [
+    "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december",
+]
+const DAYS: [str; 7] = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+
+priv fn month(word: str) -> Option<i64> {
+    if word == "sept" { return .Some(9) }
+    for i in 0..12 {
+        if word == MONTHS[i] || (word.len() == 3 && MONTHS[i].starts_with(word)) { return .Some(i.to_i64() + 1) }
+    }
+    .None
+}
+
+priv fn weekday(word: str) -> Option<i64> {
+    match word { "tues" => return .Some(2), "wednes" => return .Some(3), "thur" | "thurs" => return .Some(4), _ => () }
+    for i in 0..7 {
+        if word == DAYS[i] || (word.len() == 3 && DAYS[i].starts_with(word)) { return .Some(i.to_i64()) }
+    }
+    .None
+}
+
+priv fn ordinal(word: str) -> Option<i64> {
+    match word {
+        "last" => .Some(-1),
+        "this" => .Some(0),
+        "next" | "first" => .Some(1),
+        "third" => .Some(3),
+        "fourth" => .Some(4),
+        "fifth" => .Some(5),
+        "sixth" => .Some(6),
+        "seventh" => .Some(7),
+        "eighth" => .Some(8),
+        "ninth" => .Some(9),
+        "tenth" => .Some(10),
+        "eleventh" => .Some(11),
+        "twelfth" => .Some(12),
+        _ => .None,
+    }
+}
+
+/// The unit a word names, and how many of it one is.
+priv fn unit(word: str) -> Option<(Unit, i64)> {
+    let end = if word.len() > 3 && word.ends_with("s") { word.len() - 1 } else { word.len() }
+    let w: view str = word[0..end]
+    match w {
+        "year" => .Some((.Year, 1)),
+        "month" => .Some((.Month, 1)),
+        "fortnight" => .Some((.Day, 14)),
+        "week" => .Some((.Day, 7)),
+        "day" => .Some((.Day, 1)),
+        "hour" => .Some((.Hour, 1)),
+        "minute" | "min" => .Some((.Minute, 1)),
+        "second" | "sec" => .Some((.Second, 1)),
+        _ => .None,
+    }
+}
+
+/// Seconds east of Greenwich for a time zone's abbreviation.
+priv fn zone(word: str) -> Option<i64> {
+    if word.len() == 1 {
+        // The military zones: A is one hour east, and N one hour west.
+        let c = word.byte(0)
+        if c == 'j' { return .None }
+        if c < 'n' { return .Some((c - 'a' + (if c < 'j' { 1 } else { 0 })).to_i64() * 3600) }
+        if c < 'z' { return .Some((c - 'n' + 1).to_i64() * -3600) }
+    }
+    let halves: i64 = match word {
+        "utc" | "gmt" | "ut" | "z" | "wet" | "zulu" => 0,
+        "west" | "bst" | "cet" | "met" | "mewt" => 2,
+        "cest" | "mest" | "mesz" | "eet" | "cat" | "sast" => 4,
+        "eest" | "msk" | "eat" => 6,
+        "msd" => 8,
+        "ist" => 11,
+        "sgt" => 16,
+        "jst" | "kst" => 18,
+        "gst" => 20,
+        "nzst" => 24,
+        "nzdt" => 26,
+        "nst" => -7,
+        "ndt" => -5,
+        "art" | "brt" | "adt" => -6,
+        "brst" => -4,
+        "ast" | "clt" | "edt" => -8,
+        "clst" => -6,
+        "est" | "cdt" => -10,
+        "cst" | "mdt" => -12,
+        "mst" | "pdt" => -14,
+        "pst" | "akdt" => -16,
+        "akst" | "hadt" => -18,
+        "hast" | "hst" => -20,
+        "sst" => -24,
+        _ => return .None,
+    }
+    .Some(halves * 1800)
+}
+
+priv fn Reader.word(r: Reader, ahead: u64) -> str {
+    if r.at + ahead < r.tokens.len() && r.tokens[r.at + ahead] is .Word(w) { w.clone() } else { "" }
+}
+
+priv fn Reader.mark(r: Reader, ahead: u64) -> u8 {
+    if r.at + ahead < r.tokens.len() && r.tokens[r.at + ahead] is .Mark(c) { c } else { 0 }
+}
+
+/// The number `ahead` tokens on: value, digits and sign.
+priv fn Reader.number(r: Reader, ahead: u64) -> Option<(i64, u64, u8)> {
+    if r.at + ahead < r.tokens.len() && r.tokens[r.at + ahead] is .Number { value, digits, sign } { .Some((value, digits, sign)) } else { .None }
+}
+
+priv fn full_year(value: i64, digits: u64) -> i64 {
+    if digits > 2 || value >= 100 { value } else if value < 69 { value + 2000 } else { value + 1900 }
+}
+
+priv fn Reader.set_date(mut r: Reader, year: Option<i64>, m: i64, d: i64) -> bool {
+    if r.date.is_some() || m < 1 || m > 12 || d < 1 || d > 31 { return false }
+    r.year = year.is_some()
+    r.date = .Some((year ?? r.this_year, m, d))
+    true
+}
+
+priv fn Reader.add(mut r: Reader, what: (Unit, i64), count: i64) -> bool {
+    let n = what.1.checked_mul(count) ?? 200_000_000_000
+    r.relative = true
+    // Nobody needs more, and nothing overflows with less.
+    if n > 100_000_000_000 || n < -100_000_000_000 { return false }
+    let sign: i64 = 1
+    match what.0 {
+        .Year => r.years += n * sign,
+        .Month => r.months += n * sign,
+        .Day => r.days += n * sign,
+        .Hour => r.seconds += n * sign * 3600,
+        .Minute => r.seconds += n * sign * 60,
+        .Second => r.seconds += n * sign,
+    }
+    true
+}
+
+/// Add `count` of a unit whose name is at the reader's place, minding an `ago` after it.
+priv fn Reader.relative_item(mut r: Reader, what: (Unit, i64), count: i64) -> bool {
+    r.at += 1
+    let n = count
+    if r.word(0) == "ago" { r.at += 1; n = -n }
+    r.add(what, n)
+}
+
+/// A time zone correction at the reader's place, if there is one.
+priv fn Reader.correction(mut r: Reader) -> Option<Option<i64>> {
+    let .Some((v, digits, sign)) = r.number(0) else { return .Some(.None) }
+    if sign == 0 { return .Some(.None) }
+    r.at += 1
+    let minutes: i64 = 0
+    if digits <= 2 {
+        minutes = v * 60
+        if r.mark(0) == ':' && r.number(1) is .Some((m, 2, 0)) { minutes += m; r.at += 2 }
+    } else {
+        minutes = v / 100 * 60 + v % 100
+    }
+    if minutes > 24 * 60 { return .None }
+    .Some(.Some(if sign == '-' { -minutes * 60 } else { minutes * 60 }))
+}
+
+/// The hour of a 12-hour clock.
+priv fn half_day(hour: i64, word: str) -> Option<i64> {
+    if hour < 1 || hour > 12 { return .None }
+    .Some(hour % 12 + (if word == "pm" { 12 } else { 0 }))
+}
+
+priv fn Reader.set_time(mut r: Reader, h: i64, m: i64, s: i64, nsec: i64) -> bool {
+    if r.time.is_some() || h > 23 || m > 59 || s > 59 { return false }
+    r.time = .Some((h * 3600 + m * 60 + s, nsec))
+    true
+}
+
+/// A time that starts with `hour` and a colon.
+priv fn Reader.clock(mut r: Reader, hour: i64) -> bool {
+    r.at += 2
+    let .Some((m, _, 0)) = r.number(0) else { return false }
+    r.at += 1
+    let s: i64 = 0
+    let nsec: i64 = 0
+    if r.mark(0) == ':' {
+        let .Some((v, _, 0)) = r.number(1) else { return false }
+        s = v
+        r.at += 2
+        if r.at < r.tokens.len() && r.tokens[r.at] is .Fraction(n) { nsec = n; r.at += 1 }
+    }
+    let half = r.word(0)
+    if half == "am" || half == "pm" {
+        r.at += 1
+        let .Some(h) = half_day(hour, half) else { return false }
+        return r.set_time(h, m, s, nsec)
+    }
+    let .Some(east) = r.correction() else { return false }
+    if east.is_some() {
+        if r.zone.is_some() { return false }
+        r.zone = east
+    }
+    r.set_time(hour, m, s, nsec)
+}
+
+/// Take in one item. False if it makes no sense.
+priv fn Reader.item(mut r: Reader) -> bool {
+    if r.number(0) is .Some((v, digits, sign)) {
+        let signed = if sign == '-' { -v } else { v }
+        let next = r.word(1)
+        if unit(next) is .Some(u) { r.at += 1; return r.relative_item(u, signed) }
+        if sign == 0 {
+            if r.mark(1) == ':' { return r.clock(v) }
+            if next == "am" || next == "pm" {
+                r.at += 2
+                let .Some(h) = half_day(v, next) else { return false }
+                return r.set_time(h, 0, 0, 0)
+            }
+            if r.mark(1) == '/' {
+                let .Some((b, _, 0)) = r.number(2) else { return false }
+                r.at += 3
+                if r.mark(0) == '/' && r.number(1) is .Some((c, n, 0)) {
+                    r.at += 2
+                    if digits > 3 { return r.set_date(.Some(v), b, c) }
+                    return r.set_date(.Some(full_year(c, n)), v, b)
+                }
+                return r.set_date(.None, v, b)
+            }
+            if r.number(1) is .Some((m, _, '-')) && r.number(2) is .Some((d, _, '-')) {
+                r.at += 3
+                if r.word(0) == "t" {
+                    if r.mark(2) != ':' { return false }
+                    r.at += 1
+                }
+                return r.set_date(.Some(full_year(v, digits)), m, d)
+            }
+            if month(next) is .Some(m) {
+                r.at += 2
+                if r.number(0) is .Some((y, n, s)) && s != '+' {
+                    r.at += 1
+                    return r.set_date(.Some(full_year(y, n)), m, v)
+                }
+                return r.set_date(.None, m, v)
+            }
+        }
+        if weekday(next) is .Some(d) {
+            if r.weekday.is_some() { return false }
+            r.weekday = .Some((d, signed))
+            r.at += 2
+            return true
+        }
+        if sign != 0 {
+            if r.time.is_some() && r.zone is .Some(east) {
+                // A correction to a zone that has a name.
+                let .Some(more) = r.correction() else { return false }
+                r.zone = .Some(east + (more ?? 0))
+                return true
+            }
+            return false
+        }
+        r.at += 1
+        if r.date.is_some() && !r.year && !r.relative && (r.time.is_some() || digits > 2) {
+            r.year = true
+            let d = r.date ?? (0, 0, 0)
+            r.date = .Some((full_year(v, digits), d.1, d.2))
+            return true
+        }
+        if digits > 4 {
+            return r.set_date(.Some(v / 10_000), v / 100 % 100, v % 100)
+        }
+        return if digits <= 2 { r.set_time(v, 0, 0, 0) } else { r.set_time(v / 100, v % 100, 0, 0) }
+    }
+    let w = r.word(0)
+    if w == "" {
+        let c = r.mark(0)
+        r.at += 1
+        return c == ','
+    }
+    if month(w) is .Some(m) {
+        let .Some((d, _, s)) = r.number(1) else { return false }
+        if s == '+' { return false }
+        r.at += 2
+        if r.mark(0) == ',' {
+            let .Some((y, n, 0)) = r.number(1) else { return false }
+            r.at += 2
+            return r.set_date(.Some(full_year(y, n)), m, d)
+        }
+        return r.set_date(.None, m, d)
+    }
+    if weekday(w) is .Some(d) {
+        if r.weekday.is_some() { return false }
+        r.weekday = .Some((d, 0))
+        r.at += 1
+        if r.mark(0) == ',' { r.at += 1 }
+        return true
+    }
+    if ordinal(w) is .Some(n) {
+        r.at += 1
+        if unit(r.word(0)) is .Some(u) { return r.relative_item(u, n) }
+        if weekday(r.word(0)) is .Some(d) {
+            if r.weekday.is_some() { return false }
+            r.weekday = .Some((d, n))
+            r.at += 1
+            return true
+        }
+        return false
+    }
+    if unit(w) is .Some(u) { return r.relative_item(u, 1) }
+    match w {
+        "now" | "today" => { r.relative = true; r.at += 1; true }
+        "tomorrow" => { r.at += 1; r.add((.Day, 1), 1) }
+        "yesterday" => { r.at += 1; r.add((.Day, 1), -1) }
+        "t" => { r.at += 1; r.date.is_some() }
+        _ => {
+            let .Some(east) = zone(w) else { return false }
+            if r.zone.is_some() { return false }
+            r.at += 1
+            r.zone = .Some(east)
+            if r.word(0) == "dst" { r.at += 1; r.zone = .Some(east + 3600) }
+            if r.number(0) is .Some((v, _, sign)) && sign != 0 && unit(r.word(1)) is .Some(u) {
+                r.at += 2
+                return r.add(u, if sign == '-' { -v } else { v })
+            }
+            let .Some(more) = r.correction() else { return false }
+            if more is .Some(m) { r.zone = .Some(east + m) }
+            true
+        }
+    }
+}
+
+/// The time `text` stands for, seen from `now`.
+pub fn parse(text: [u8], now: Time) -> Option<Time> needs { btar.sys.Sys } {
+    let from: u64 = 0
+    while from < text.len() && text[from] == ' ' { from += 1 }
+    if from < text.len() && text[from] == '@' { return since_epoch(text[from + 1..text.len()]) }
+    let tm = local(now.sec, false)
+    let r = Reader {
+        tokens: tokens(text)?, at: 0, date: .None, year: false, time: .None, zone: .None, weekday: .None,
+        years: 0, months: 0, days: 0, seconds: 0, relative: false, this_year: tm.year.to_i64() + 1900,
+    }
+    while r.at < r.tokens.len() { if !r.item() { return .None } }
+    let keep = r.time.is_none() && r.relative && r.date.is_none() && r.weekday.is_none()
+    let (y, m, d) = r.date ?? (tm.year.to_i64() + 1900, tm.mon.to_i64() + 1, tm.mday.to_i64())
+    if d > days_in(y, m) { return .None }
+    let clock = tm.hour.to_i64() * 3600 + tm.min.to_i64() * 60 + tm.sec.to_i64()
+    let (into, nsec) = r.time ?? (if keep { (clock, now.nsec) } else { (0, 0) })
+    if r.weekday is .Some((day, nth)) && r.date.is_none() {
+        let today = floor_rem(days_from_civil(y, m, d) + 4, 7)
+        let ahead = floor_rem(day - today, 7)
+        r.days += ahead + 7 * (if nth > 0 && today != day { nth - 1 } else { nth })
+    }
+    // A time relative to now keeps to summer or winter time, whichever it is.
+    let season = if keep { tm.isdst } else { -1 }
+    if r.zone is .None {
+        // Which offset holds is for the C library to say, and whether there was such a time at all.
+        let given = btar.sys.Sys.mktime(mut broken_down(y, m, d, into, season))
+        let back = local(given, false)
+        if back.hour.to_i64() * 3600 + back.min.to_i64() * 60 + back.sec.to_i64() != into { return .None }
+    }
+    let months = m - 1 + r.months
+    let year = y + r.years + floor_div(months, 12)
+    if year > 2_000_000_000 || year < -2_000_000_000 { return .None }
+    let first = days_from_civil(year, floor_rem(months, 12) + 1, 1)
+    let day = d + r.days
+    if day > 2_000_000_000 || day < -2_000_000_000 { return .None }
+    let at = if r.zone is .Some(east) {
+        (first + day - 1) * 86_400 + into - east
+    } else {
+        btar.sys.Sys.mktime(mut broken_down(year, floor_rem(months, 12) + 1, day, into, season))
+    }
+    .Some(Time { sec: at + r.seconds, nsec })
+}
+
+priv fn broken_down(year: i64, month: i64, day: i64, into: i64, season: i32) -> btar.sys.Tm {
+    let t = btar.sys.Tm.zero()
+    t.year = (year - 1900).to_i32()
+    t.mon = (month - 1).to_i32()
+    t.mday = day.to_i32()
+    t.hour = (into / 3600).to_i32()
+    t.min = (into / 60 % 60).to_i32()
+    t.sec = (into % 60).to_i32()
+    t.isdst = season
+    t
+}
+
+priv fn days_in(year: i64, month: i64) -> i64 {
+    let y = if month == 12 { year + 1 } else { year }
+    days_from_civil(y, month % 12 + 1, 1) - days_from_civil(year, month, 1)
+}
+
+/// `[-]SECONDS[.FRACTION]`.
+pub fn since_epoch(text: [u8]) -> Option<Time> {
+    let i: u64 = 0
+    while i < text.len() && text[i] == ' ' { i += 1 }
+    let minus = i < text.len() && text[i] == '-'
+    if minus || (i < text.len() && text[i] == '+') { i += 1 }
+    let sec: i64 = 0
+    let from = i
+    while i < text.len() && is_digit(text[i]) {
+        if sec > 900_000_000_000_000_000 { return .None }
+        sec = sec * 10 + (text[i] - '0').to_i64()
+        i += 1
+    }
+    if i == from { return .None }
+    let nsec: i64 = 0
+    let more = false
+    if i < text.len() && (text[i] == '.' || text[i] == ',') {
+        i += 1
+        let scale: i64 = 100_000_000
+        while i < text.len() && is_digit(text[i]) {
+            nsec += (text[i] - '0').to_i64() * scale
+            if scale == 0 && text[i] != '0' { more = true }
+            scale /= 10
+            i += 1
+        }
+    }
+    while i < text.len() && (text[i] == ' ' || text[i] == 10) { i += 1 }
+    if i != text.len() { return .None }
+    if !minus { return .Some(Time { sec, nsec }) }
+    if more { nsec += 1 }
+    if nsec == 0 { return .Some(Time { sec: -sec }) }
+    .Some(Time { sec: -sec - 1, nsec: 1_000_000_000 - nsec })
+}
+
+test "dates in many forms" {
+    provide { btar.sys.Sys } {
+        let now = Time { sec: 1_700_000_000 }
+        assert (parse(b"2022-11-14 21:02:42Z", now) ?? now).sec == 1_668_459_762
+        assert (parse(b"Mon, 14 Nov 2022 21:02:42 -0500", now) ?? now).sec == 1_668_477_762
+        assert (parse(b"@12.5", now) ?? now) == Time { sec: 12, nsec: 500_000_000 }
+        assert (parse(b"@-3.25", now) ?? now) == Time { sec: -4, nsec: 750_000_000 }
+        assert (parse(b"3 hours ago", now) ?? now).sec == 1_700_000_000 - 10_800
+        assert parse(b"garbage", now) is .None && parse(b"2022-02-29", now) is .None
+    }
+}
+
+/// Append `YYYY-MM-DD HH:MM`, and seconds if `full`.
+pub fn push_time(mut out: std.bytes.Bytes, t: Time, full: bool, utc: bool) needs { btar.sys.Sys } {
+    let tm = local(t.sec, utc)
+    out.push_i64(tm.year.to_i64() + 1900)
+    let two: [(i32, u8); 5] = [(tm.mon + 1, '-'), (tm.mday, '-'), (tm.hour, ' '), (tm.min, ':'), (tm.sec, ':')]
+    let shown: u64 = if full { 5 } else { 4 }
+    for i in 0..shown {
+        out.push_byte(two[i].1)
+        out.push_byte('0' + (two[i].0 / 10).to_u8())
+        out.push_byte('0' + (two[i].0 % 10).to_u8())
+    }
+    if full && t.nsec != 0 {
+        // As many digits as it takes.
+        out.push_byte('.')
+        let scale: i64 = 100_000_000
+        let left = t.nsec
+        while left > 0 {
+            out.push_byte('0' + (left / scale).to_u8())
+            left %= scale
+            scale /= 10
+        }
+    }
+}

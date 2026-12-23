@@ -1,0 +1,174 @@
+/// Everything the command line can ask for.
+namespace btar.options
+
+@derive(Copy, Eq)
+pub enum Mode { None, Create, Extract, List, Append, Update, Concatenate, Delete, Compare, TestLabel }
+
+@derive(Copy, Eq)
+pub enum Format { Default, V7, OldGnu, Ustar, Gnu, Pax }
+
+/// What an archive is compressed with. `Other` is a program the user named.
+@derive(Copy, Eq)
+pub enum Coding { None, Gzip, Bzip2, Xz, Lzma, Lzip, Lzop, Zstd, Compress, Other }
+
+/// What to do about a file that is there already.
+@derive(Copy, Eq)
+pub enum Existing { Default, Overwrite, UnlinkFirst, Keep, Skip, KeepNewer, NoOverwriteDir }
+
+@derive(Copy, Eq)
+pub enum Order { None, Name, Inode }
+
+@derive(Copy, Eq)
+pub enum AccessTime { Change, Replace, System }
+
+@derive(Copy, Eq)
+pub enum Backup { None, Simple, Existing, Numbered }
+
+/// A file, member or directory from the command line or a list, in the order given.
+pub enum Item {
+    Name { text: Vec<u8>, flags: btar.glob.Flags }
+    Directory { path: Vec<u8> }
+}
+
+/// Whose files they become. Either part may be left as it is.
+pub struct Owner {
+    pub name: Option<Vec<u8>> = .None
+    pub id: Option<u64> = .None
+}
+
+/// One line of an owner or group map.
+pub struct Mapping {
+    /// The name to look for, or its number.
+    pub from: Vec<u8>
+    pub from_id: Option<u64>
+    pub to: Owner
+}
+
+/// How directories with a tag file are treated.
+@derive(Copy, Eq)
+pub enum TagRule { Contents, Under, All }
+
+pub struct Tag {
+    pub name: Vec<u8>
+    pub rule: TagRule
+    /// Whether the file has to start with the signature of a cache directory.
+    pub cache: bool
+}
+
+/// A file in each directory that lists what to exclude there.
+pub struct IgnoreFile {
+    pub name: Vec<u8>
+    pub recursive: bool
+    pub syntax: IgnoreSyntax
+}
+
+@derive(Copy, Eq)
+pub enum IgnoreSyntax { Plain, Git, Cvs, Bzr, Hg }
+
+pub struct Options {
+    pub mode: Mode = .None
+    pub format: Format = .Default
+    pub archives: Vec<Vec<u8>> = []
+    pub items: Vec<Item> = []
+
+    // What to leave out.
+    pub exclude: Vec<btar.glob.Pattern> = []
+    pub tags: Vec<Tag> = []
+    pub ignore_files: Vec<IgnoreFile> = []
+    pub one_file_system: bool = false
+    pub newer: Option<btar.dates.Time> = .None
+    /// Whether only the time of the contents counts for `newer`.
+    pub newer_contents: bool = false
+
+    // Records and volumes.
+    pub blocking: u64 = 20
+    pub record_given: bool = false
+    pub read_full_records: bool = false
+    pub ignore_zeros: bool = false
+    pub multi_volume: bool = false
+    /// In units of 1024 bytes, unless there was a suffix. Zero for no limit.
+    pub tape_length: u64 = 0
+    pub info_script: Option<Vec<u8>> = .None
+    pub volno_file: Option<Vec<u8>> = .None
+    pub force_local: bool = false
+    pub seek: Option<bool> = .None
+    pub label: Option<Vec<u8>> = .None
+    pub verify: bool = false
+
+    pub coding: Coding = .None
+    /// The program for `Coding.Other`.
+    pub program: Vec<u8> = []
+    pub auto_compress: bool = false
+
+    // Reading files.
+    pub dereference: bool = false
+    pub hard_dereference: bool = false
+    pub sparse: bool = false
+    pub sparse_major: u64 = 1
+    pub sparse_minor: u64 = 0
+    pub holes_by_reading: bool = false
+    pub incremental: bool = false
+    pub snapshot: Option<Vec<u8>> = .None
+    pub level: Option<u64> = .None
+    pub check_device: bool = true
+    pub ignore_failed_read: bool = false
+    pub remove_files: bool = false
+    pub access_time: AccessTime = .Change
+    pub sort: Order = .None
+
+    // What is written about each file.
+    pub owner: Owner = Owner {}
+    pub group: Owner = Owner {}
+    pub owner_map: Vec<Mapping> = []
+    pub group_map: Vec<Mapping> = []
+    pub change_mode: Vec<btar.modes.Change> = []
+    pub mtime: Option<btar.dates.Time> = .None
+    pub clamp_mtime: bool = false
+    pub numeric_owner: bool = false
+    pub absolute_names: bool = false
+    pub pax: Vec<Vec<u8>> = []
+    pub check_links: bool = false
+    pub transforms: Vec<btar.transform.Rule> = []
+    pub show_transformed: bool = false
+    pub strip: u64 = 0
+
+    // Extraction.
+    pub existing: Existing = .Default
+    pub recursive_unlink: bool = false
+    pub keep_directory_symlink: bool = false
+    pub top_level: Option<Vec<u8>> = .None
+    pub same_owner: Option<bool> = .None
+    pub same_permissions: Option<bool> = .None
+    pub touch: bool = false
+    pub delay_directories: Option<bool> = .None
+    pub to_stdout: bool = false
+    pub to_command: Option<Vec<u8>> = .None
+    pub ignore_command_error: bool = false
+    pub occurrence: Option<u64> = .None
+    pub starting_file: Option<Vec<u8>> = .None
+    pub same_order: bool = false
+    pub backup: Backup = .None
+    pub suffix: Vec<u8> = []
+    pub interactive: bool = false
+
+    // Attributes beyond the usual ones.
+    pub acls: Option<bool> = .None
+    pub selinux: Option<bool> = .None
+    pub xattrs: Option<bool> = .None
+    pub xattrs_include: Vec<btar.glob.Pattern> = []
+    pub xattrs_exclude: Vec<btar.glob.Pattern> = []
+
+    // What is said.
+    pub verbose: u64 = 0
+    pub block_number: bool = false
+    pub totals: bool = false
+    pub totals_signal: Option<i32> = .None
+    pub checkpoint: u64 = 0
+    pub checkpoint_actions: Vec<Vec<u8>> = []
+    pub full_time: bool = false
+    pub utc: bool = false
+    pub index_file: Option<Vec<u8>> = .None
+    pub show_omitted: bool = false
+    pub warnings: u64 = btar.warnings.DEFAULT
+    pub quoting: btar.quote.Quoting = btar.quote.Quoting {}
+}

@@ -1,0 +1,112 @@
+/// Changes to file modes, written as `chmod` takes them.
+namespace btar.modes
+
+/// One change. An octal mode sets every bit.
+@derive(Copy, Eq)
+pub struct Change {
+    /// `=`, `+` or `-`.
+    pub op: u8
+    /// The bits of the classes it is about.
+    pub who: u32
+    /// The bits to set, add or remove.
+    pub bits: u32
+    /// Whether `X` was given: execute bits, but only for a directory or if there are any.
+    pub some_execute: bool
+    /// Bits to take from one class and use for `who`: 0, or 4, 2 or 1 for user, group or others.
+    pub from: u32
+    /// Whether the mode's set-ID bits of a directory are to be left alone.
+    pub keep_ids: bool
+}
+
+const EVERY: u32 = 0o7777
+
+pub fn parse(text: [u8], umask: u32) -> Option<Vec<Change>> {
+    let out: Vec<Change> = []
+    if text.len() == 0 { return .None }
+    if text[0] >= '0' && text[0] <= '7' {
+        let v: u32 = 0
+        for c in text {
+            if c < '0' || c > '7' || v > EVERY { return .None }
+            v = v * 8 + (c - '0').to_u32()
+        }
+        if v > EVERY { return .None }
+        out.push(Change { op: '=', who: EVERY, bits: v, some_execute: false, from: 0, keep_ids: text.len() < 5 })
+        return .Some(out)
+    }
+    let i: u64 = 0
+    loop {
+        let who: u32 = 0
+        while i < text.len() {
+            let class: u32 = match text[i] { 'u' => 0o4700, 'g' => 0o2070, 'o' => 0o1007, 'a' => EVERY, _ => 0 }
+            if class == 0 { break }
+            who |= class
+            i += 1
+        }
+        let first = true
+        while i < text.len() && (text[i] == '+' || text[i] == '-' || text[i] == '=') {
+            first = false
+            let op = text[i]
+            i += 1
+            let bits: u32 = 0
+            let some = false
+            let from: u32 = 0
+            if i < text.len() && (text[i] == 'u' || text[i] == 'g' || text[i] == 'o') {
+                from = match text[i] { 'u' => 4, 'g' => 2, _ => 1 }
+                i += 1
+            } else {
+                while i < text.len() {
+                    match text[i] {
+                        'r' => bits |= 0o444,
+                        'w' => bits |= 0o222,
+                        'x' => bits |= 0o111,
+                        'X' => some = true,
+                        's' => bits |= 0o6000,
+                        't' => bits |= 0o1000,
+                        _ => break,
+                    }
+                    i += 1
+                }
+            }
+            // Without a class, the umask decides which bits may change.
+            let to = if who == 0 { EVERY & ~umask } else { who }
+            out.push(Change { op, who: to, bits, some_execute: some, from, keep_ids: true })
+        }
+        if first { return .None }
+        if i == text.len() { return .Some(out) }
+        if text[i] != ',' { return .None }
+        i += 1
+    }
+}
+
+/// `mode` after all of `changes`.
+pub fn apply(changes: Vec<Change>, mode: u32, directory: bool) -> u32 {
+    let m = mode & EVERY
+    for c in changes {
+        let bits = c.bits
+        if c.from != 0 {
+            let part = (m >> (if c.from == 4 { 6 } else if c.from == 2 { 3 } else { 0 })) & 7
+            bits = part * 0o111
+        }
+        if c.some_execute && (directory || m & 0o111 != 0) { bits |= 0o111 }
+        bits &= c.who
+        let kept = if directory && c.keep_ids { 0o6000 & ~bits } else { 0 }
+        match c.op {
+            '+' => m |= bits,
+            '-' => m &= ~bits,
+            _ => m = (m & (~c.who | kept)) | bits,
+        }
+    }
+    m
+}
+
+test "modes change as chmod changes them" {
+    assert apply(parse(b"644", 0o22) ?? [], 0o755, false) == 0o644
+    assert apply(parse(b"u+w,go-rwx", 0o22) ?? [], 0o555, false) == 0o700
+    assert apply(parse(b"a=rX", 0o22) ?? [], 0o755, false) == 0o555
+    assert apply(parse(b"a=rX", 0o22) ?? [], 0o644, false) == 0o444
+    assert apply(parse(b"a=rX", 0o22) ?? [], 0o644, true) == 0o555
+    assert apply(parse(b"+w", 0o22) ?? [], 0o444, false) == 0o644
+    assert apply(parse(b"g=u", 0o22) ?? [], 0o700, false) == 0o770
+    assert apply(parse(b"u+s", 0o22) ?? [], 0o755, false) == 0o4755
+    assert parse(b"zz", 0) is .None && parse(b"8", 0) is .None && parse(b"u+w,", 0) is .None
+}

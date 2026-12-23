@@ -1,0 +1,300 @@
+/// Renaming members with `sed`'s `s` command, as `--transform` does.
+namespace btar.transform
+
+/// C's `regex_t`, with room to spare.
+@derive(Copy)
+@repr(C)
+pub struct Compiled { pub space: [u64; 16] }
+
+/// C's `regmatch_t` for ten groups. A field is 4 bytes with glibc and 8 on macOS.
+@derive(Copy)
+@repr(C)
+pub struct Groups { pub at: [u64; 20] }
+
+pub shareable extern service Regex {
+    fn regcomp(mut into: Compiled, @ptr pattern: [u8], flags: i32) -> i32 = "regcomp";
+    fn regexec(re: Compiled, @ptr text: [u8], count: u64, mut groups: Groups, flags: i32) -> i32 = "regexec";
+    fn regerror(code: i32, re: Compiled, mut into: [u8]) -> u64 = "regerror";
+}
+
+@derive(Copy, Eq)
+pub enum Case { None, Upper, Lower, UpperOne, LowerOne }
+
+/// Part of a replacement.
+pub enum Part {
+    Text { bytes: Vec<u8> }
+    Group { n: u64 }
+    Case { to: Case }
+}
+
+pub struct Rule {
+    pub re: Compiled
+    pub parts: Vec<Part>
+    /// Which match to replace first, from 1.
+    pub first: u64
+    pub all: bool
+    pub members: bool
+    pub symlinks: bool
+    pub hardlinks: bool
+}
+
+/// What is wrong with an expression.
+pub struct Bad { pub why: str }
+
+@derive(Copy)
+priv struct Scope { members: bool = true, symlinks: bool = true, hardlinks: bool = true }
+
+/// Append the rules in `text`, which are separated by semicolons.
+pub fn parse(text: [u8], mut rules: Vec<Rule>) needs { Regex } fails { Bad } {
+    let at: u64 = 0
+    let scope = Scope {}
+    loop {
+        if at + 6 <= text.len() && std.bytes.eq(text[at..at + 6], b"flags=") {
+            at += 6
+            while at < text.len() && text[at] != ';' {
+                if !scope.flag(text[at]) { fail Bad { why: "Unknown transform flag: ${char(text[at])}" } }
+                at += 1
+            }
+            if at < text.len() { at += 1 }
+            if at == text.len() { return }
+            continue
+        }
+        rules.push(rule(text, mut at, scope)?)
+        if at == text.len() { return }
+        if text[at] != ';' { fail Bad { why: "Invalid transform expression" } }
+        at += 1
+        if at == text.len() { return }
+    }
+}
+
+priv fn char(c: u8) -> str { std.text.from_utf8_lossy([c]) }
+
+priv fn Scope.flag(mut s: Scope, c: u8) -> bool {
+    match c {
+        'r' => s.members = true,
+        'R' => s.members = false,
+        's' => s.symlinks = true,
+        'S' => s.symlinks = false,
+        'h' => s.hardlinks = true,
+        'H' => s.hardlinks = false,
+        _ => return false,
+    }
+    true
+}
+
+/// The text up to the next `mark` that has no backslash before it. `at` moves past the mark.
+priv fn until(text: [u8], mut at: u64, mark: u8) -> Vec<u8> fails { Bad } {
+    let out: Vec<u8> = []
+    while at < text.len() && text[at] != mark {
+        if text[at] == '\\' && at + 1 < text.len() {
+            // The mark itself loses its backslash. Anything else is for others to make sense of.
+            if text[at + 1] != mark { out.push('\\') }
+            at += 1
+        }
+        out.push(text[at])
+        at += 1
+    }
+    if at == text.len() { fail Bad { why: "Invalid transform expression" } }
+    at += 1
+    out
+}
+
+priv fn rule(text: [u8], mut at: u64, scope: Scope) -> Rule needs { Regex } fails { Bad } {
+    if at + 1 >= text.len() || text[at] != 's' { fail Bad { why: "Invalid transform expression" } }
+    let mark = text[at + 1]
+    at += 2
+    let pattern = until(text, mut at, mark)?
+    let with = until(text, mut at, mark)?
+    let r = Rule {
+        re: Compiled { space: [0; 16] }, parts: [], first: 1, all: false,
+        members: scope.members, symlinks: scope.symlinks, hardlinks: scope.hardlinks,
+    }
+    let flags: i32 = 0
+    let own = scope
+    while at < text.len() && text[at] != ';' {
+        let c = text[at]
+        at += 1
+        match c {
+            'g' => r.all = true,
+            'i' => flags |= 2,
+            'x' => flags |= 1,
+            _ => {
+                if c >= '0' && c <= '9' {
+                    let n = (c - '0').to_u64()
+                    while at < text.len() && text[at] >= '0' && text[at] <= '9' && n < 1_000_000 {
+                        n = n * 10 + (text[at] - '0').to_u64()
+                        at += 1
+                    }
+                    r.first = std.num.max<u64>(n, 1)
+                } else if !own.flag(c) {
+                    fail Bad { why: "Unknown flag in transform expression: ${char(c)}" }
+                }
+            }
+        }
+    }
+    r.members = own.members
+    r.symlinks = own.symlinks
+    r.hardlinks = own.hardlinks
+    pattern.push(0)
+    let code = Regex.regcomp(mut r.re, pattern, flags)
+    if code != 0 {
+        let why = std.Vec.zeroed_u8(256)
+        let _ = Regex.regerror(code, r.re, mut why)
+        why.truncate(std.bytes.find_byte(why, 0, why.len(), 0))
+        fail Bad { why: "Invalid transform expression: ${std.text.from_utf8_lossy(why)}" }
+    }
+    r.parts = parts(with)
+    r
+}
+
+priv fn parts(with: Vec<u8>) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let text: Vec<u8> = []
+    let i: u64 = 0
+    while i < with.len() {
+        let c = with[i]
+        i += 1
+        let next: Option<Part> = .None
+        if c == '&' {
+            next = .Some(.Group(0))
+        } else if c == '\\' && i < with.len() {
+            let e = with[i]
+            i += 1
+            match e {
+                'L' => next = .Some(.Case(.Lower)),
+                'U' => next = .Some(.Case(.Upper)),
+                'l' => next = .Some(.Case(.LowerOne)),
+                'u' => next = .Some(.Case(.UpperOne)),
+                'E' => next = .Some(.Case(.None)),
+                'n' => text.push(10),
+                't' => text.push(9),
+                'a' => text.push(7),
+                'b' => text.push(8),
+                'f' => text.push(12),
+                'r' => text.push(13),
+                'v' => text.push(11),
+                _ => if e >= '0' && e <= '9' { next = .Some(.Group((e - '0').to_u64())) } else { text.push(e) },
+            }
+        } else {
+            text.push(c)
+        }
+        if next is .Some(_) {
+            if text.len() > 0 { out.push(.Text(std.mem.take(mut text))) }
+            if next.take() is .Some(p) { out.push(move p) }
+        }
+    }
+    if text.len() > 0 { out.push(.Text(move text)) }
+    out
+}
+
+/// Where group `i` is, or nothing if it isn't part of the match.
+priv fn Groups.get(g: Groups, i: u64) -> Option<(u64, u64)> {
+    let none = if std.os.linux() { 0xffff_ffff } else { std.u64.MAX }
+    // With glibc, each field holds two 32-bit numbers.
+    let (from, to) = if std.os.linux() { (g.at[i] & none, g.at[i] >> 32) } else { (g.at[2 * i], g.at[2 * i + 1]) }
+    if from == none { .None } else { .Some((from, to)) }
+}
+
+/// `name` after every rule that `for_it` picks.
+pub fn apply(rules: Vec<Rule>, name: [u8], picks: |Rule| -> bool) -> Vec<u8> needs { Regex } {
+    let now = name.to_vec()
+    for r in rules { if picks(r) { now = r.replace(now) } }
+    now
+}
+
+priv fn Rule.replace(r: Rule, name: Vec<u8>) -> Vec<u8> needs { Regex } {
+    let text = name.clone()
+    text.push(0)
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let count: u64 = 0
+    let after_match = false
+    while at <= name.len() {
+        let g = Groups { at: [std.u64.MAX; 20] }
+        // The start of a line is only at the start.
+        if Regex.regexec(r.re, text[at..text.len()], 10, mut g, if at > 0 { 1 } else { 0 }) != 0 { break }
+        let (from, to) = g.get(0) ?? (0, 0)
+        if from == to && from == 0 && after_match {
+            // Nothing, right after a match, isn't another one.
+            if at < name.len() { out.push(name[at]) }
+            at += 1
+            after_match = false
+            continue
+        }
+        count += 1
+        out.push_bytes(name[at..at + from])
+        if count >= r.first {
+            expand(r.parts, name[at..name.len()], g, mut out)
+        } else {
+            out.push_bytes(name[at + from..at + to])
+        }
+        if from == to {
+            // An empty match: move on by one, or this would never end.
+            if at + to < name.len() { out.push(name[at + to]) }
+            at += to + 1
+        } else {
+            at += to
+            after_match = true
+        }
+        if count >= r.first && !r.all { break }
+    }
+    if at < name.len() { out.push_bytes(name[at..name.len()]) }
+    out
+}
+
+/// Append the replacement for one match in `text`.
+priv fn expand(parts: Vec<Part>, text: [u8], g: Groups, mut out: Vec<u8>) {
+    let all: Case = .None
+    let one: Case = .None
+    for p in parts {
+        match p {
+            .Case { to } => match to {
+                .None => { all = .None; one = .None }
+                .Upper | .Lower => { all = to; one = .None }
+                _ => one = to,
+            },
+            .Text { bytes } => push_cased(mut out, bytes, all, mut one),
+            .Group { n } => if g.get(n) is .Some(range) { push_cased(mut out, text[range.0..range.1], all, mut one) },
+        }
+    }
+}
+
+priv fn push_cased(mut out: Vec<u8>, text: [u8], all: Case, mut one: Case) {
+    for c in text {
+        let to = if one is .None { all } else { one }
+        one = .None
+        out.push(match to {
+            .Upper | .UpperOne => if c >= 'a' && c <= 'z' { c - 32 } else { c },
+            .Lower | .LowerOne => if c >= 'A' && c <= 'Z' { c + 32 } else { c },
+            .None => c,
+        })
+    }
+}
+
+/// `name` after `expression`, for tests.
+priv fn after(expression: [u8], name: [u8]) -> str needs { Regex } fails { Bad } {
+    let rules: Vec<Rule> = []
+    parse(expression, mut rules)?
+    std.text.from_utf8_lossy(apply(rules, name, { r => r.members }))
+}
+
+test "names are transformed as sed would" {
+    provide { Regex } {
+        assert after(b"s,^,/prefix/,", b"a/b")? == "/prefix/a/b"
+        assert after(b"s/a/b/g", b"banana")? == "bbnbnb"
+        assert after(b"s/a/b/2", b"banana")? == "banbna"
+        assert after(b"s/a/b/2g", b"banana")? == "banbnb"
+        assert after(b"s/.*/\\L&/", b"Foo.TXT")? == "foo.txt"
+        assert after(b"s/\\(.\\)\\(.*\\)/\\u\\1\\U\\2\\Ex/", b"foo")? == "FOOx"
+        assert after(b"s|/*[^/]*/[^/]*/||", b"a/b/c/d")? == "c/d"
+        assert after(b"s/(a|ab)(c|bcd)/[\\1\\2]/x", b"abcd")? == "[abcd]"
+        assert after(b"s/A/x/i;s/x/y/", b"a")? == "y"
+        assert after(b"flags=R;s/a/b/;", b"a")? == "a"
+        assert after(b"s/x*/-/g", b"abxc")? == "-a-b-c-"
+        assert after(b"s/x*/-/2", b"abxc")? == "a-bxc"
+        assert after(b"s/$/z/g", b"abxc")? == "abxcz" && after(b"s/^/z/g", b"abxc")? == "zabxc"
+        assert after(b"s/a\\/b/c/", b"a/b")? == "c"
+        assert (try after(b"s/a/b", b"a")) is .Err(_)
+        assert (try after(b"s/\\(/b/", b"a")) is .Err(_)
+    }
+}

@@ -1,0 +1,103 @@
+/// What the program says on standard error, and the exit status that follows from it.
+namespace btar.report
+
+/// Fails when the program has to end now. The reason has been given already.
+@derive(Copy)
+pub struct Stop { pub code: u8 }
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// Worth saying, and no more than that.
+    Note
+    /// The exit status becomes at least 1.
+    Differs
+    /// The exit status becomes 2.
+    Failure
+}
+
+pub shareable service Report {
+    /// Say `text`, after the program's name.
+    fn say(kind: Kind, text: [u8]);
+    /// How names are shown.
+    fn style() -> btar.quote.Style;
+    fn push_name(mut out: std.bytes.Bytes, name: [u8]);
+    /// `text` in the quotes of the locale.
+    fn push_quoted(mut out: std.bytes.Bytes, text: [u8]);
+    /// Say where to read about options: under this program's name, or as `getopt` does.
+    fn hint(short: bool);
+    fn program() -> str;
+}
+
+/// Says things at once.
+pub layer Report.Terminal(move program: Vec<u8>, move quoting: btar.quote.Quoting, move status: Shared<Atomic<u8>>): Report needs { std.os.Libc, btar.sys.Sys } {
+    fn say(kind: Kind, text: [u8]) {
+        let line = std.bytes.Bytes.with_capacity(program.len() + text.len() + 3)
+        line.push_bytes(program)
+        line.push_str(": ")
+        line.push_bytes(text)
+        line.push_byte('\n')
+        btar.sys.write_all(2, line.view_of()) ?? ()
+        status.with { s => raise(s, kind) }
+    }
+    fn style() -> btar.quote.Style { quoting.style }
+    fn push_name(mut out: std.bytes.Bytes, name: [u8]) { quoting.push(mut out, name) }
+    fn push_quoted(mut out: std.bytes.Bytes, text: [u8]) { btar.quote.Quoting { style: .Locale, utf8: quoting.utf8 }.push(mut out, text) }
+    fn hint(short: bool) {
+        let from = if short && std.bytes.rfind_byte(program, '/') is .Some(slash) { slash + 1 } else { 0 }
+        let name = std.text.from_utf8_lossy(program[from..program.len()])
+        btar.sys.write_all(2, "Try '$name --help' or '$name --usage' for more information.\n") ?? ()
+    }
+    fn program() -> str { std.text.from_utf8_lossy(program) }
+}
+
+/// Things to say later, in the order they came.
+pub struct Later {
+    pub said: Vec<(Kind, Vec<u8>)>
+}
+
+/// Keeps what is said until its turn comes.
+pub layer Report.Kept(move later: Shared<Mutex<Later>>, move quoting: btar.quote.Quoting): Report needs { btar.sys.Sys } {
+    fn say(kind: Kind, text: [u8]) { later.with_mutex { mut l => l.said.push((kind, text.to_vec())) } }
+    fn style() -> btar.quote.Style { quoting.style }
+    fn push_name(mut out: std.bytes.Bytes, name: [u8]) { quoting.push(mut out, name) }
+    fn push_quoted(mut out: std.bytes.Bytes, text: [u8]) { btar.quote.Quoting { style: .Locale, utf8: quoting.utf8 }.push(mut out, text) }
+    fn hint(short: bool) { let _ = short }
+    fn program() -> str { "" }
+}
+
+priv fn raise(status: Atomic<u8>, kind: Kind) {
+    let to: u8 = match kind { .Note => 0, .Differs => 1, .Failure => 2 }
+    let now = status.load(.Relaxed)
+    while now < to {
+        let (seen, done) = status.compare_exchange(now, to, .Relaxed, .Relaxed)
+        if done { return }
+        now = seen
+    }
+}
+
+/// `before`, a name as it's shown, and `after`.
+pub fn about(before: str, name: [u8], after: str) -> std.bytes.Bytes needs { Report } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(before)
+    Report.push_name(mut out, name)
+    out.push_str(after)
+    out
+}
+
+pub fn program() -> str needs { Report } { Report.program() }
+
+pub fn note(text: [u8]) needs { Report } { Report.say(.Note, text) }
+
+pub fn failure(text: [u8]) needs { Report } { Report.say(.Failure, text) }
+
+/// `NAME: Cannot WHAT: REASON`.
+pub fn cannot(what: str, name: [u8], e: std.os.Errno) needs { Report, btar.sys.Sys } {
+    failure(about("", name, ": Cannot $what: ${btar.sys.message(e.code)}").view_of())
+}
+
+/// Say why, and that this is the end.
+pub fn fatal(text: [u8]) -> Stop needs { Report } {
+    failure(text)
+    failure(b"Error is not recoverable: exiting now")
+    Stop { code: 2 }
+}

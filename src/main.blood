@@ -1,8 +1,29 @@
+/// A `tar` that works on every core.
 namespace btar
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        std.sys.Stdio.eprintln("hello ${std.os.args().len()}")
-        0
+    provide { btar.sys.System } {
+        let name = if std.os.argv0_bytes() is .Some(n) { n.view_of().to_vec() } else { std.bytes.of_str("tar") }
+        let status = Shared.new_atomic<u8>(0)
+        let utf8 = btar.quote.locale_is_utf8()
+        let code = try { run(name, utf8, status)? } catch { btar.report.Stop { code } => code }
+        if code == 0 { code = status.with { s => s.load(.Relaxed) } }
+        status.release_atomic()
+        code
+    }
+}
+
+priv fn run(name: Vec<u8>, utf8: bool, status: Shared<Atomic<u8>>) -> u8 needs { std.sys.Env, std.sys.Clock, std.os.Libc, btar.sys.Sys, btar.transform.Regex } fails { btar.report.Stop } {
+    let before = btar.quote.Quoting { utf8, also: [':'] }
+    let more = std.sys.Env.var_bytes("TAR_OPTIONS")
+    let parsed = provide { btar.report.Report.Terminal(name.clone(), move before, status.share()) } {
+        btar.args.parse(std.os.args_bytes(), if more is .Some(m) { .Some(m.view_of().to_vec()) } else { .None })?
+    }
+    match parsed {
+        .Text { text } => { btar.sys.write_all(1, text.view_of()) ?? (); 0 }
+        .Work { options } => {
+            btar.sys.write_all(2, "${options.items.len()} items\n") ?? ()
+            0
+        }
     }
 }

@@ -1,0 +1,1000 @@
+/// Reading the command line the way GNU tar does.
+namespace btar.args
+
+/// A long option. `of` is the name it's handled under, `short` its letter or 0.
+priv struct Row { name: str, of: str, short: u8, takes: Takes }
+
+@derive(Copy, Eq)
+priv enum Takes { Nothing, Value, Maybe }
+
+priv const NO: Takes = .Nothing
+priv const VALUE: Takes = .Value
+priv const MAYBE: Takes = .Maybe
+
+const ROWS: [Row; 171] = [
+    Row { name: "concatenate", of: "concatenate", short: 'A', takes: NO },
+    Row { name: "catenate", of: "concatenate", short: 0, takes: NO },
+    Row { name: "create", of: "create", short: 'c', takes: NO },
+    Row { name: "delete", of: "delete", short: 0, takes: NO },
+    Row { name: "compare", of: "compare", short: 'd', takes: NO },
+    Row { name: "diff", of: "compare", short: 0, takes: NO },
+    Row { name: "append", of: "append", short: 'r', takes: NO },
+    Row { name: "test-label", of: "test-label", short: 0, takes: NO },
+    Row { name: "list", of: "list", short: 't', takes: NO },
+    Row { name: "update", of: "update", short: 'u', takes: NO },
+    Row { name: "extract", of: "extract", short: 'x', takes: NO },
+    Row { name: "get", of: "extract", short: 0, takes: NO },
+    Row { name: "check-device", of: "check-device", short: 0, takes: NO },
+    Row { name: "listed-incremental", of: "listed-incremental", short: 'g', takes: VALUE },
+    Row { name: "incremental", of: "incremental", short: 'G', takes: NO },
+    Row { name: "hole-detection", of: "hole-detection", short: 0, takes: VALUE },
+    Row { name: "ignore-failed-read", of: "ignore-failed-read", short: 0, takes: NO },
+    Row { name: "level", of: "level", short: 0, takes: VALUE },
+    Row { name: "no-check-device", of: "no-check-device", short: 0, takes: NO },
+    Row { name: "no-seek", of: "no-seek", short: 0, takes: NO },
+    Row { name: "seek", of: "seek", short: 'n', takes: NO },
+    Row { name: "occurrence", of: "occurrence", short: 0, takes: MAYBE },
+    Row { name: "sparse-version", of: "sparse-version", short: 0, takes: VALUE },
+    Row { name: "sparse", of: "sparse", short: 'S', takes: NO },
+    Row { name: "add-file", of: "add-file", short: 0, takes: VALUE },
+    Row { name: "directory", of: "directory", short: 'C', takes: VALUE },
+    Row { name: "exclude", of: "exclude", short: 0, takes: VALUE },
+    Row { name: "exclude-from", of: "exclude-from", short: 'X', takes: VALUE },
+    Row { name: "exclude-backups", of: "exclude-backups", short: 0, takes: NO },
+    Row { name: "exclude-caches", of: "exclude-caches", short: 0, takes: NO },
+    Row { name: "exclude-caches-all", of: "exclude-caches-all", short: 0, takes: NO },
+    Row { name: "exclude-caches-under", of: "exclude-caches-under", short: 0, takes: NO },
+    Row { name: "exclude-ignore", of: "exclude-ignore", short: 0, takes: VALUE },
+    Row { name: "exclude-ignore-recursive", of: "exclude-ignore-recursive", short: 0, takes: VALUE },
+    Row { name: "exclude-tag", of: "exclude-tag", short: 0, takes: VALUE },
+    Row { name: "exclude-tag-all", of: "exclude-tag-all", short: 0, takes: VALUE },
+    Row { name: "exclude-tag-under", of: "exclude-tag-under", short: 0, takes: VALUE },
+    Row { name: "exclude-vcs", of: "exclude-vcs", short: 0, takes: NO },
+    Row { name: "exclude-vcs-ignores", of: "exclude-vcs-ignores", short: 0, takes: NO },
+    Row { name: "no-null", of: "no-null", short: 0, takes: NO },
+    Row { name: "no-recursion", of: "no-recursion", short: 0, takes: NO },
+    Row { name: "no-unquote", of: "no-unquote", short: 0, takes: NO },
+    Row { name: "no-verbatim-files-from", of: "no-verbatim-files-from", short: 0, takes: NO },
+    Row { name: "null", of: "null", short: 0, takes: NO },
+    Row { name: "recursion", of: "recursion", short: 0, takes: NO },
+    Row { name: "files-from", of: "files-from", short: 'T', takes: VALUE },
+    Row { name: "unquote", of: "unquote", short: 0, takes: NO },
+    Row { name: "verbatim-files-from", of: "verbatim-files-from", short: 0, takes: NO },
+    Row { name: "anchored", of: "anchored", short: 0, takes: NO },
+    Row { name: "ignore-case", of: "ignore-case", short: 0, takes: NO },
+    Row { name: "no-anchored", of: "no-anchored", short: 0, takes: NO },
+    Row { name: "no-ignore-case", of: "no-ignore-case", short: 0, takes: NO },
+    Row { name: "no-wildcards", of: "no-wildcards", short: 0, takes: NO },
+    Row { name: "no-wildcards-match-slash", of: "no-wildcards-match-slash", short: 0, takes: NO },
+    Row { name: "wildcards", of: "wildcards", short: 0, takes: NO },
+    Row { name: "wildcards-match-slash", of: "wildcards-match-slash", short: 0, takes: NO },
+    Row { name: "keep-directory-symlink", of: "keep-directory-symlink", short: 0, takes: NO },
+    Row { name: "keep-newer-files", of: "keep-newer-files", short: 0, takes: NO },
+    Row { name: "keep-old-files", of: "keep-old-files", short: 'k', takes: NO },
+    Row { name: "no-overwrite-dir", of: "no-overwrite-dir", short: 0, takes: NO },
+    Row { name: "one-top-level", of: "one-top-level", short: 0, takes: MAYBE },
+    Row { name: "overwrite", of: "overwrite", short: 0, takes: NO },
+    Row { name: "overwrite-dir", of: "overwrite-dir", short: 0, takes: NO },
+    Row { name: "recursive-unlink", of: "recursive-unlink", short: 0, takes: NO },
+    Row { name: "remove-files", of: "remove-files", short: 0, takes: NO },
+    Row { name: "skip-old-files", of: "skip-old-files", short: 0, takes: NO },
+    Row { name: "unlink-first", of: "unlink-first", short: 'U', takes: NO },
+    Row { name: "verify", of: "verify", short: 'W', takes: NO },
+    Row { name: "ignore-command-error", of: "ignore-command-error", short: 0, takes: NO },
+    Row { name: "no-ignore-command-error", of: "no-ignore-command-error", short: 0, takes: NO },
+    Row { name: "to-stdout", of: "to-stdout", short: 'O', takes: NO },
+    Row { name: "to-command", of: "to-command", short: 0, takes: VALUE },
+    Row { name: "atime-preserve", of: "atime-preserve", short: 0, takes: MAYBE },
+    Row { name: "clamp-mtime", of: "clamp-mtime", short: 0, takes: NO },
+    Row { name: "delay-directory-restore", of: "delay-directory-restore", short: 0, takes: NO },
+    Row { name: "group", of: "group", short: 0, takes: VALUE },
+    Row { name: "group-map", of: "group-map", short: 0, takes: VALUE },
+    Row { name: "mode", of: "mode", short: 0, takes: VALUE },
+    Row { name: "mtime", of: "mtime", short: 0, takes: VALUE },
+    Row { name: "touch", of: "touch", short: 'm', takes: NO },
+    Row { name: "no-delay-directory-restore", of: "no-delay-directory-restore", short: 0, takes: NO },
+    Row { name: "no-same-owner", of: "no-same-owner", short: 0, takes: NO },
+    Row { name: "no-same-permissions", of: "no-same-permissions", short: 0, takes: NO },
+    Row { name: "numeric-owner", of: "numeric-owner", short: 0, takes: NO },
+    Row { name: "owner", of: "owner", short: 0, takes: VALUE },
+    Row { name: "owner-map", of: "owner-map", short: 0, takes: VALUE },
+    Row { name: "preserve-permissions", of: "preserve-permissions", short: 'p', takes: NO },
+    Row { name: "same-permissions", of: "preserve-permissions", short: 0, takes: NO },
+    Row { name: "same-owner", of: "same-owner", short: 0, takes: NO },
+    Row { name: "sort", of: "sort", short: 0, takes: VALUE },
+    Row { name: "preserve-order", of: "preserve-order", short: 's', takes: NO },
+    Row { name: "same-order", of: "preserve-order", short: 0, takes: NO },
+    Row { name: "acls", of: "acls", short: 0, takes: NO },
+    Row { name: "no-acls", of: "no-acls", short: 0, takes: NO },
+    Row { name: "no-selinux", of: "no-selinux", short: 0, takes: NO },
+    Row { name: "no-xattrs", of: "no-xattrs", short: 0, takes: NO },
+    Row { name: "selinux", of: "selinux", short: 0, takes: NO },
+    Row { name: "xattrs", of: "xattrs", short: 0, takes: NO },
+    Row { name: "xattrs-exclude", of: "xattrs-exclude", short: 0, takes: VALUE },
+    Row { name: "xattrs-include", of: "xattrs-include", short: 0, takes: VALUE },
+    Row { name: "force-local", of: "force-local", short: 0, takes: NO },
+    Row { name: "file", of: "file", short: 'f', takes: VALUE },
+    Row { name: "info-script", of: "info-script", short: 'F', takes: VALUE },
+    Row { name: "new-volume-script", of: "info-script", short: 0, takes: VALUE },
+    Row { name: "tape-length", of: "tape-length", short: 'L', takes: VALUE },
+    Row { name: "multi-volume", of: "multi-volume", short: 'M', takes: NO },
+    Row { name: "rmt-command", of: "rmt-command", short: 0, takes: VALUE },
+    Row { name: "rsh-command", of: "rsh-command", short: 0, takes: VALUE },
+    Row { name: "volno-file", of: "volno-file", short: 0, takes: VALUE },
+    Row { name: "blocking-factor", of: "blocking-factor", short: 'b', takes: VALUE },
+    Row { name: "read-full-records", of: "read-full-records", short: 'B', takes: NO },
+    Row { name: "ignore-zeros", of: "ignore-zeros", short: 'i', takes: NO },
+    Row { name: "record-size", of: "record-size", short: 0, takes: VALUE },
+    Row { name: "format", of: "format", short: 'H', takes: VALUE },
+    Row { name: "old-archive", of: "old-archive", short: 0, takes: NO },
+    Row { name: "portability", of: "old-archive", short: 0, takes: NO },
+    Row { name: "pax-option", of: "pax-option", short: 0, takes: VALUE },
+    Row { name: "posix", of: "posix", short: 0, takes: NO },
+    Row { name: "label", of: "label", short: 'V', takes: VALUE },
+    Row { name: "auto-compress", of: "auto-compress", short: 'a', takes: NO },
+    Row { name: "use-compress-program", of: "use-compress-program", short: 'I', takes: VALUE },
+    Row { name: "bzip2", of: "bzip2", short: 'j', takes: NO },
+    Row { name: "xz", of: "xz", short: 'J', takes: NO },
+    Row { name: "lzip", of: "lzip", short: 0, takes: NO },
+    Row { name: "lzma", of: "lzma", short: 0, takes: NO },
+    Row { name: "lzop", of: "lzop", short: 0, takes: NO },
+    Row { name: "no-auto-compress", of: "no-auto-compress", short: 0, takes: NO },
+    Row { name: "zstd", of: "zstd", short: 0, takes: NO },
+    Row { name: "gzip", of: "gzip", short: 'z', takes: NO },
+    Row { name: "gunzip", of: "gzip", short: 0, takes: NO },
+    Row { name: "ungzip", of: "gzip", short: 0, takes: NO },
+    Row { name: "compress", of: "compress", short: 'Z', takes: NO },
+    Row { name: "uncompress", of: "compress", short: 0, takes: NO },
+    Row { name: "backup", of: "backup", short: 0, takes: MAYBE },
+    Row { name: "hard-dereference", of: "hard-dereference", short: 0, takes: NO },
+    Row { name: "dereference", of: "dereference", short: 'h', takes: NO },
+    Row { name: "starting-file", of: "starting-file", short: 'K', takes: VALUE },
+    Row { name: "newer-mtime", of: "newer-mtime", short: 0, takes: VALUE },
+    Row { name: "newer", of: "newer", short: 'N', takes: VALUE },
+    Row { name: "after-date", of: "newer", short: 0, takes: VALUE },
+    Row { name: "one-file-system", of: "one-file-system", short: 0, takes: NO },
+    Row { name: "absolute-names", of: "absolute-names", short: 'P', takes: NO },
+    Row { name: "suffix", of: "suffix", short: 0, takes: VALUE },
+    Row { name: "strip-components", of: "strip-components", short: 0, takes: VALUE },
+    Row { name: "transform", of: "transform", short: 0, takes: VALUE },
+    Row { name: "xform", of: "transform", short: 0, takes: VALUE },
+    Row { name: "checkpoint", of: "checkpoint", short: 0, takes: MAYBE },
+    Row { name: "checkpoint-action", of: "checkpoint-action", short: 0, takes: VALUE },
+    Row { name: "full-time", of: "full-time", short: 0, takes: NO },
+    Row { name: "index-file", of: "index-file", short: 0, takes: VALUE },
+    Row { name: "check-links", of: "check-links", short: 'l', takes: NO },
+    Row { name: "no-quote-chars", of: "no-quote-chars", short: 0, takes: VALUE },
+    Row { name: "quote-chars", of: "quote-chars", short: 0, takes: VALUE },
+    Row { name: "quoting-style", of: "quoting-style", short: 0, takes: VALUE },
+    Row { name: "block-number", of: "block-number", short: 'R', takes: NO },
+    Row { name: "show-defaults", of: "show-defaults", short: 0, takes: NO },
+    Row { name: "show-omitted-dirs", of: "show-omitted-dirs", short: 0, takes: NO },
+    Row { name: "show-snapshot-field-ranges", of: "show-snapshot-field-ranges", short: 0, takes: NO },
+    Row { name: "show-transformed-names", of: "show-transformed-names", short: 0, takes: NO },
+    Row { name: "show-stored-names", of: "show-transformed-names", short: 0, takes: NO },
+    Row { name: "totals", of: "totals", short: 0, takes: MAYBE },
+    Row { name: "utc", of: "utc", short: 0, takes: NO },
+    Row { name: "verbose", of: "verbose", short: 'v', takes: NO },
+    Row { name: "warning", of: "warning", short: 0, takes: VALUE },
+    Row { name: "interactive", of: "interactive", short: 'w', takes: NO },
+    Row { name: "confirmation", of: "interactive", short: 0, takes: NO },
+    Row { name: "", of: "o", short: 'o', takes: NO },
+    Row { name: "help", of: "help", short: '?', takes: NO },
+    Row { name: "restrict", of: "restrict", short: 0, takes: NO },
+    Row { name: "usage", of: "usage", short: 0, takes: NO },
+    Row { name: "version", of: "version", short: 0, takes: NO },
+]
+
+/// Matching flags as options have left them. `.None` leaves it to what the pattern is for.
+@derive(Copy)
+priv struct Matching {
+    wildcards: Option<bool> = .None
+    anchored: Option<bool> = .None
+    slash: Option<bool> = .None
+    ignore_case: bool = false
+    recursive: bool = true
+}
+
+/// For patterns that leave members out.
+priv fn Matching.exclusion(m: Matching) -> btar.glob.Flags {
+    btar.glob.Flags {
+        wildcards: m.wildcards ?? true, anchored: m.anchored ?? false, slash: m.slash ?? true,
+        ignore_case: m.ignore_case, recursive: m.recursive,
+    }
+}
+
+/// For names of members to pick.
+priv fn Matching.inclusion(m: Matching) -> btar.glob.Flags {
+    btar.glob.Flags {
+        wildcards: m.wildcards ?? false, anchored: m.anchored ?? true, slash: m.slash ?? false,
+        ignore_case: m.ignore_case, recursive: m.recursive,
+    }
+}
+
+priv struct Parser {
+    o: btar.options.Options
+    matching: Matching
+    /// How the next list of files is read.
+    nul: bool
+    verbatim: bool
+    unquote: bool
+    /// Options for what follows them, given since the last name, as they are shown.
+    dangling: Vec<Vec<u8>>
+    names: u64
+    /// Whether there was a list of names, even an empty one.
+    listed: bool
+    /// Lists being read, to notice one that includes itself.
+    lists: Vec<Vec<u8>>
+    now: btar.dates.Time
+    warnings_on: u64
+    warnings_off: u64
+    keep_old: bool
+    skip_old: bool
+    o_given: bool
+    one_top_level: bool
+}
+
+/// What a command line comes to: work to do, or text to print.
+pub enum Parsed {
+    Work { options: btar.options.Options }
+    Text { text: std.bytes.Bytes }
+}
+
+/// What to run and to say when no option says otherwise.
+pub const DEFAULTS: str = "--format=gnu -f- -b20 --quoting-style=escape --rmt-command=/usr/sbin/rmt --rsh-command=/usr/bin/rsh"
+
+priv fn text(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+/// Say what's wrong with the command line, and where to read more.
+priv fn usage(why: [u8]) -> btar.report.Stop needs { btar.report.Report } {
+    btar.report.Report.say(.Failure, why)
+    btar.report.Report.hint(false)
+    btar.report.Stop { code: 2 }
+}
+
+/// The same, as `getopt` does it.
+priv fn misspelt(why: [u8]) -> btar.report.Stop needs { btar.report.Report } {
+    btar.report.Report.say(.Failure, why)
+    btar.report.Report.hint(true)
+    btar.report.Stop { code: 64 }
+}
+
+pub fn parse(args: Vec<std.bytes.Bytes>, more: Option<Vec<u8>>) -> Parsed needs { btar.report.Report, btar.sys.Sys, std.sys.Clock, std.os.Libc, btar.transform.Regex } fails { btar.report.Stop } {
+    let words: Vec<Vec<u8>> = []
+    if more is .Some(m) { split(m, mut words)? }
+    let first = true
+    for i in 0..args.len() {
+        let a = args[i].view_of()
+        if i == 0 && a.len() > 0 && a[0] != '-' {
+            old_style(args, mut words)?
+            first = false
+            // The letters' arguments have been taken from what followed them.
+            break
+        }
+        words.push(a.to_vec())
+    }
+    let wall = std.time.wall_ns()
+    let p = Parser {
+        o: btar.options.Options {}, matching: Matching {}, nul: false, verbatim: false, unquote: true,
+        dangling: [], names: 0, listed: false, lists: [], now: btar.dates.Time { sec: wall / 1_000_000_000, nsec: wall % 1_000_000_000 },
+        warnings_on: 0, warnings_off: 0, keep_old: false, skip_old: false, o_given: false, one_top_level: false,
+    }
+    if p.words(words, .None)? is .Some(t) { return .Text(move t) }
+    p.finish()?
+    .Work(p.o)
+}
+
+/// Rewrite `tar cf ARCHIVE` as `tar -c -f ARCHIVE`.
+priv fn old_style(args: Vec<std.bytes.Bytes>, mut words: Vec<Vec<u8>>) needs { btar.report.Report } fails { btar.report.Stop } {
+    let next: u64 = 1
+    for c in args[0].view_of() {
+        words.push(['-', c])
+        if by_letter(c) is .Some(r) && ROWS[r].takes is .Value {
+            if next == args.len() {
+                fail usage("Old option '${text([c])}' requires an argument.")
+            }
+            words.push(args[next].view_of().to_vec())
+            next += 1
+        }
+    }
+    while next < args.len() { words.push(args[next].view_of().to_vec()); next += 1 }
+}
+
+/// Split the value of `TAR_OPTIONS` the way a shell would.
+priv fn split(line: Vec<u8>, mut words: Vec<Vec<u8>>) needs { btar.report.Report } fails { btar.report.Stop } {
+    let word: Vec<u8> = []
+    let open = false
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line[i]
+        i += 1
+        if quote != 0 {
+            if c == quote { quote = 0; continue }
+            if c == '\\' && quote == '"' && i < line.len() && (line[i] == '"' || line[i] == '\\') { word.push(line[i]); i += 1; continue }
+            word.push(c)
+        } else if c == ' ' || c == 9 || c == 10 {
+            if open { words.push(std.mem.take(mut word)); open = false }
+        } else {
+            open = true
+            if c == '\'' || c == '"' {
+                quote = c
+            } else if c == '\\' && i < line.len() {
+                word.push(line[i])
+                i += 1
+            } else {
+                word.push(c)
+            }
+        }
+    }
+    if quote != 0 { fail btar.report.fatal(b"cannot split TAR_OPTIONS: missing closing quote") }
+    if open { words.push(move word) }
+}
+
+/// Which row has the letter `c`.
+priv fn by_letter(c: u8) -> Option<u64> {
+    for i in 0..ROWS.len() { if ROWS[i].short == c && c != 0 { return .Some(i) } }
+    .None
+}
+
+/// Which row has the name `name`, or a name that starts so if that leaves no doubt.
+priv fn by_name(name: [u8]) -> u64 needs { btar.report.Report } fails { btar.report.Stop } {
+    let found: Vec<u64> = []
+    for i in 0..ROWS.len() {
+        if ROWS[i].name.len() == 0 || !std.bytes.starts_with(ROWS[i].name, name) { continue }
+        if ROWS[i].name.len() == name.len() { return i }
+        found.push(i)
+    }
+    if found.len() == 0 { fail misspelt("unrecognized option '--${text(name)}'") }
+    for i in found {
+        if ROWS[i].of != ROWS[found[0]].of {
+            let why = "option '--${text(name)}' is ambiguous; possibilities:"
+            for f in found { why.push(" '--${ROWS[f].name}'") }
+            fail misspelt(why)
+        }
+    }
+    found[0]
+}
+
+/// Take in `words`. Those of a list come with its name and line. Text to print ends it early.
+priv fn Parser.words(mut p: Parser, words: Vec<Vec<u8>>, list: Option<(Vec<u8>, u64)>) -> Option<std.bytes.Bytes> needs { btar.report.Report, btar.sys.Sys, std.os.Libc, btar.transform.Regex } fails { btar.report.Stop } {
+    let i: u64 = 0
+    let only_names = false
+    while i < words.len() {
+        let w = words[i].clone()
+        i += 1
+        if only_names || w.len() < 2 || w[0] != '-' { p.name(w); continue }
+        if w.len() == 2 && w[1] == '-' { only_names = true; continue }
+        if w[1] == '-' {
+            let eq = std.bytes.find_byte(w, 2, w.len(), '=')
+            let r: view Row = ROWS[by_name(w[2..eq])?]
+            let value: Option<Vec<u8>> = .None
+            if eq < w.len() {
+                if r.takes is .Nothing { fail misspelt("option '--${r.name}' doesn't allow an argument") }
+                value = .Some(w[eq + 1..w.len()].to_vec())
+            } else if r.takes is .Value {
+                if i == words.len() { fail misspelt("option '--${r.name}' requires an argument") }
+                value = .Some(words[i].clone())
+                i += 1
+            }
+            if p.option(r.of, value, "--${r.name}")? is .Some(t) { return .Some(move t) }
+            continue
+        }
+        let j: u64 = 1
+        while j < w.len() {
+            let letter = w[j]
+            j += 1
+            let .Some(row) = by_letter(letter) else { fail misspelt("invalid option -- '${text([letter])}'") }
+            let r: view Row = ROWS[row]
+            let value: Option<Vec<u8>> = .None
+            if r.takes is .Value {
+                if j < w.len() {
+                    value = .Some(w[j..w.len()].to_vec())
+                    j = w.len()
+                } else {
+                    if i == words.len() { fail misspelt("option requires an argument -- '${text([letter])}'") }
+                    value = .Some(words[i].clone())
+                    i += 1
+                }
+            }
+            if p.option(r.of, value, "-${text([letter])}")? is .Some(t) { return .Some(move t) }
+        }
+    }
+    .None
+}
+
+/// Take in a name to work on.
+priv fn Parser.name(mut p: Parser, raw: Vec<u8>) {
+    p.dangling.clear()
+    p.names += 1
+    p.o.items.push(.Name { text: if p.unquote { btar.quote.unquote(raw) } else { raw.clone() }, flags: p.matching.inclusion() })
+}
+
+priv fn quoted(before: str, name: [u8], after: str) -> std.bytes.Bytes needs { btar.report.Report } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(before)
+    btar.report.Report.push_quoted(mut out, name)
+    out.push_str(after)
+    out
+}
+
+/// A number, and nothing else.
+priv fn number(s: [u8]) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let v: u64 = 0
+    for c in s {
+        if c < '0' || c > '9' { return .None }
+        v = (v.checked_mul(10) ?? { return .None }).checked_add((c - '0').to_u64()) ?? { return .None }
+    }
+    .Some(v)
+}
+
+/// A number with a suffix such as `k`, `M` or `b`. Without one, it counts `unit`.
+priv fn size(s: [u8], unit: u64) -> Option<u64> {
+    let end = s.len()
+    while end > 0 && !(s[end - 1] >= '0' && s[end - 1] <= '9') { end -= 1 }
+    let v = number(s[0..end])?
+    let times: u64 = match text(s[end..s.len()]) {
+        "" => unit,
+        "b" => 512,
+        "B" => 1024,
+        "c" => 1,
+        "w" => 2,
+        "k" | "K" => 1 << 10,
+        "m" | "M" => 1 << 20,
+        "g" | "G" => 1 << 30,
+        "t" | "T" => 1 << 40,
+        "p" | "P" => 1 << 50,
+        _ => return .None,
+    }
+    .Some(v.checked_mul(times) ?? { return .None })
+}
+
+/// Which of `words` the value `v` of `option` means. Synonyms are separated by `|`.
+priv fn choice(option: str, v: [u8], words: [str]) -> u64 needs { btar.report.Report } fails { btar.report.Stop } {
+    let found: Option<u64> = .None
+    let doubt = false
+    for i in 0..words.len() {
+        for w in words[i].split("|") {
+            if std.bytes.eq(w, v) { return i }
+            if std.bytes.starts_with(w, v) {
+                if found is .Some(f) && f != i { doubt = true }
+                found = .Some(i)
+            }
+        }
+    }
+    if found is .Some(f) && !doubt { return f }
+    let why = quoted(if doubt { "ambiguous argument " } else { "invalid argument " }, v, " for ")
+    btar.report.Report.push_quoted(mut why, option)
+    why.push_str("\nValid arguments are:")
+    for w in words {
+        why.push_str("\n  - ")
+        let names = w.split("|")
+        for i in 0..names.len() {
+            if i > 0 { why.push_str(", ") }
+            btar.report.Report.push_quoted(mut why, names[i])
+        }
+    }
+    btar.report.Report.say(.Failure, why.view_of())
+    fail btar.report.Stop { code: 2 }
+}
+
+priv fn Parser.set_mode(mut p: Parser, m: btar.options.Mode) needs { btar.report.Report } fails { btar.report.Stop } {
+    if p.o.mode != .None && p.o.mode != m {
+        fail usage(b"You may not specify more than one '-Acdtrux', '--delete' or  '--test-label' option")
+    }
+    p.o.mode = m
+}
+
+priv fn Parser.set_coding(mut p: Parser, c: btar.options.Coding, program: Vec<u8>) needs { btar.report.Report } fails { btar.report.Stop } {
+    let same = std.bytes.eq(command(p.o.coding, p.o.program), command(c, program))
+    if p.o.coding != .None && !same { fail usage(b"Conflicting compression options") }
+    p.o.coding = c
+    p.o.program = program.clone()
+}
+
+/// The program for a kind of compression.
+pub fn command(c: btar.options.Coding, program: Vec<u8>) -> Vec<u8> {
+    std.bytes.of_str(match c {
+        .None => "",
+        .Gzip => "gzip",
+        .Bzip2 => "bzip2",
+        .Xz => "xz",
+        .Lzma => "lzma",
+        .Lzip => "lzip",
+        .Lzop => "lzop",
+        .Zstd => "zstd",
+        .Compress => "compress",
+        .Other => return program.clone(),
+    })
+}
+
+priv fn Parser.exclude(mut p: Parser, pattern: [u8], f: btar.glob.Flags) {
+    p.o.exclude.push(btar.glob.Pattern { text: pattern.to_vec(), flags: f })
+}
+
+/// Note an option that only matters for names after it.
+priv fn Parser.dangle(mut p: Parser, shown: str, value: Option<Vec<u8>>) needs { btar.report.Report } {
+    let line = if value is .Some(v) { quoted("$shown ", v, " has no effect") } else { quoted_none(shown) }
+    p.dangling.push(line.view_of().to_vec())
+}
+
+priv fn quoted_none(shown: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(shown)
+    out.push_str(" has no effect")
+    out
+}
+
+/// A time, or that of a file if the text starts like a path.
+priv fn Parser.time(mut p: Parser, v: Vec<u8>, contents: bool) -> btar.dates.Time needs { btar.report.Report, btar.sys.Sys } fails { btar.report.Stop } {
+    if v.len() > 0 && (v[0] == '/' || v[0] == '.') {
+        let st = std.sys.zero_stat()
+        let found = try { let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, btar.sys.cpath(v), mut st, 0)?; true } catch {
+            e => { btar.report.cannot("stat", v, e); false }
+        }
+        if !found { fail usage(b"Date sample file not found") }
+        let _ = contents
+        return btar.sys.mtime(st)
+    }
+    if btar.dates.parse(v, p.now) is .Some(t) { return t }
+    btar.report.note(quoted("Substituting -9223372036854775807 for unknown date format ", v, "").view_of())
+    btar.dates.Time { sec: std.i64.MIN + 1 }
+}
+
+/// `NAME`, `NAME:ID` or `:ID`.
+priv fn owner(v: [u8], group: bool) -> btar.options.Owner needs { btar.report.Report, btar.sys.Sys } fails { btar.report.Stop } {
+    let colon = std.bytes.find_byte(v, 0, v.len(), ':')
+    if colon == v.len() {
+        if btar.sys.id_of(v, group) is .Some(id) { return btar.options.Owner { name: .Some(v.to_vec()), id: .Some(id.to_u64()) } }
+        if number(v) is .Some(id) { return btar.options.Owner { name: .Some(name_for(id, group)), id: .Some(id) } }
+        return btar.options.Owner { name: .Some(v.to_vec()), id: .None }
+    }
+    let digits = v[colon + 1..v.len()]
+    if digits.len() > 0 && digits[0] == '+' { digits = v[colon + 2..v.len()] }
+    let .Some(id) = number(digits) else { fail btar.report.fatal("${text(v[colon + 1..v.len()])}: Invalid owner or group ID") }
+    btar.options.Owner { name: .Some(if colon > 0 { v[0..colon].to_vec() } else { name_for(id, group) }), id: .Some(id) }
+}
+
+priv fn name_for(id: u64, group: bool) -> Vec<u8> needs { btar.sys.Sys } {
+    if id > 0xffff_ffff { [] } else { btar.sys.name_of(id.to_u32(), group) }
+}
+
+/// Read `--owner-map` or `--group-map`.
+priv fn read_map(path: Vec<u8>, group: bool, mut into: Vec<btar.options.Mapping>) needs { btar.report.Report, btar.sys.Sys, std.os.Libc } fails { btar.report.Stop } {
+    let data = read_list(path)?
+    let n: u64 = 0
+    for line in lines(data, 10) {
+        n += 1
+        let words: Vec<Vec<u8>> = []
+        let word: Vec<u8> = []
+        for c in line {
+            if c == '#' { break }
+            if c == ' ' || c == 9 { if word.len() > 0 { words.push(std.mem.take(mut word)) }; continue }
+            word.push(c)
+        }
+        if word.len() > 0 { words.push(move word) }
+        if words.len() == 0 { continue }
+        let from = words[0].clone()
+        let from_id: Option<u64> = if from.len() > 1 && from[0] == '+' { number(from[1..from.len()]) } else if btar.sys.id_of(from, group) is .Some(id) { .Some(id.to_u64()) } else { number(from) }
+        if from_id.is_none() || words.len() != 2 {
+            let what = if words.len() != 2 { "expected two fields" } else { "can't obtain ${if group { "GID" } else { "UID" }} of ${text(from)}" }
+            btar.report.failure("${text(path)}:$n: $what")
+            fail btar.report.fatal(b"errors reading map file")
+        }
+        let to = owner(words[1], group)?
+        into.push(btar.options.Mapping { from, from_id, to })
+    }
+}
+
+/// All of a list of names, or of standard input for `-`.
+priv fn read_list(path: Vec<u8>) -> Vec<u8> needs { btar.report.Report, btar.sys.Sys, std.os.Libc } fails { btar.report.Stop } {
+    try { btar.sys.read_file(path)? } catch {
+        e => { btar.report.cannot("stat", path, e); btar.report.failure(b"Error is not recoverable: exiting now"); fail btar.report.Stop { code: 2 } }
+    }
+}
+
+/// The lines of `data`, without their ends.
+priv fn lines(data: Vec<u8>, end: u8) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let to = std.bytes.find_byte(data, at, data.len(), end)
+        out.push(data[at..to].to_vec())
+        at = to + 1
+    }
+    out
+}
+
+/// `--files-from`.
+priv fn Parser.files_from(mut p: Parser, path: Vec<u8>) needs { btar.report.Report, btar.sys.Sys, std.os.Libc, btar.transform.Regex } fails { btar.report.Stop } {
+    for l in p.lists {
+        if std.bytes.eq(l, path) {
+            btar.report.failure("${text(path)}: file list requested from ${text(p.lists[p.lists.len() - 1])} already read from command line")
+            return
+        }
+    }
+    let data = read_list(path)?
+    p.listed = true
+    p.lists.push(path.clone())
+    let nul = p.nul
+    let before = p.names
+    if !nul && std.bytes.count_byte(data, 0) > 0 {
+        if p.o.warnings & btar.warnings.FILENAME_WITH_NULS != 0 { btar.report.note("${text(path)}: file name read contains nul character") }
+        nul = true
+    }
+    let verbatim = p.verbatim || nul
+    let unquote = p.unquote
+    if nul { p.unquote = false }
+    let n: u64 = 0
+    for line in lines(data, if nul { 0 } else { 10 }) {
+        n += 1
+        if line.len() == 0 { continue }
+        if verbatim || line[0] != '-' { p.name(line); continue }
+        // An option, and its argument if there is one.
+        let words: Vec<Vec<u8>> = []
+        split(line, mut words)?
+        let row: Option<u64> = .None
+        if words[0].len() > 2 && words[0][1] == '-' {
+            let eq = std.bytes.find_byte(words[0], 2, words[0].len(), '=')
+            for i in 0..ROWS.len() { if std.bytes.eq(ROWS[i].name, words[0][2..eq]) { row = .Some(i) } }
+        } else if words[0].len() > 1 {
+            row = by_letter(words[0][1])
+        }
+        let known = if row is .Some(r) {
+            match ROWS[r].of {
+                "directory" | "files-from" | "exclude" | "exclude-from" | "exclude-ignore" | "exclude-ignore-recursive" | "exclude-tag" | "exclude-tag-all"
+                | "exclude-tag-under" | "exclude-caches" | "exclude-caches-all" | "exclude-caches-under" | "exclude-vcs" | "exclude-vcs-ignores"
+                | "exclude-backups" | "anchored" | "no-anchored" | "ignore-case" | "no-ignore-case" | "wildcards" | "no-wildcards"
+                | "wildcards-match-slash" | "no-wildcards-match-slash" | "recursion" | "no-recursion" | "null" | "no-null" | "add-file"
+                | "unquote" | "no-unquote" | "verbatim-files-from" | "no-verbatim-files-from" => true,
+                _ => false,
+            }
+        } else { false }
+        if !known || words.len() > 2 { btar.report.failure("${text(path)}:$n: unrecognized option"); continue }
+        // The rest of the line is the argument, spaces and all.
+        let _ = p.words(words, .Some((path.clone(), n)))?
+    }
+    p.unquote = unquote
+    let _ = try p.lists.pop()
+    if p.names > before { p.dangling.clear() }
+}
+
+priv const VCS_FILES: [str; 23] = [
+    "CVS", ".cvsignore", "RCS", "SCCS", ".git", ".gitignore", ".gitattributes", ".gitmodules", ".svn", ".arch-ids",
+    "{arch}", "=RELEASE-ID", "=meta-update", "=update", ".bzr", ".bzrignore", ".bzrtags", ".hg", ".hgignore", ".hgtags",
+    "_darcs", ".hgsub", ".hgsubstate",
+]
+
+/// Take in one option. The text it gives back, if any, is all there is to do.
+priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: str) -> Option<std.bytes.Bytes> needs { btar.report.Report, btar.sys.Sys, std.os.Libc, btar.transform.Regex } fails { btar.report.Stop } {
+    let v: Vec<u8> = if given is .Some(x) { x.clone() } else { [] }
+    match name {
+        "create" => p.set_mode(.Create)?,
+        "extract" => p.set_mode(.Extract)?,
+        "list" => p.set_mode(.List)?,
+        "append" => p.set_mode(.Append)?,
+        "update" => p.set_mode(.Update)?,
+        "concatenate" => p.set_mode(.Concatenate)?,
+        "delete" => p.set_mode(.Delete)?,
+        "compare" => p.set_mode(.Compare)?,
+        "test-label" => p.set_mode(.TestLabel)?,
+
+        // Which files.
+        "add-file" => { p.dangling.clear(); p.names += 1; p.o.items.push(.Name { text: v, flags: p.matching.inclusion() }) }
+        "directory" => { p.dangle(shown, given); p.o.items.push(.Directory(v)) }
+        "files-from" => p.files_from(v)?,
+        "exclude" => { p.dangle("--exclude", given); p.exclude(v, p.matching.exclusion()) }
+        "exclude-from" => {
+            p.dangle("--exclude-from", given)
+            let data = try { btar.sys.read_file(v)? } catch {
+                e => fail btar.report.fatal(btar.report.about("", v, ": ${btar.sys.message(e.code)}").view_of()),
+            }
+            for l in lines(data, 10) {
+                let end = l.len()
+                while end > 0 && (l[end - 1] == ' ' || l[end - 1] == 9 || l[end - 1] == 13) { end -= 1 }
+                if end > 0 { p.exclude(l[0..end], p.matching.exclusion()) }
+            }
+        }
+        "exclude-vcs" => {
+            p.dangle(shown, .None)
+            for f in VCS_FILES { p.exclude(f, btar.glob.Flags { wildcards: false, anchored: false, slash: true }) }
+        }
+        "exclude-backups" => {
+            p.dangle(shown, .None)
+            for f in [".#*", "*~", "#*#"] { p.exclude(f, btar.glob.Flags { wildcards: true, anchored: false, slash: true }) }
+        }
+        "exclude-vcs-ignores" => {
+            for f in [(".cvsignore", btar.options.IgnoreSyntax.Cvs), (".gitignore", .Git), (".bzrignore", .Bzr), (".hgignore", .Hg)] {
+                p.o.ignore_files.push(btar.options.IgnoreFile { name: std.bytes.of_str(f.0), recursive: !(f.1 is .Cvs), syntax: f.1 })
+            }
+        }
+        "exclude-ignore" => p.o.ignore_files.push(btar.options.IgnoreFile { name: v, recursive: false, syntax: .Plain }),
+        "exclude-ignore-recursive" => p.o.ignore_files.push(btar.options.IgnoreFile { name: v, recursive: true, syntax: .Plain }),
+        "exclude-caches" => p.tag(b"CACHEDIR.TAG", .Contents, true),
+        "exclude-caches-under" => p.tag(b"CACHEDIR.TAG", .Under, true),
+        "exclude-caches-all" => p.tag(b"CACHEDIR.TAG", .All, true),
+        "exclude-tag" => { p.dangle("--exclude-tag", given); p.tag(v, .Contents, false) }
+        "exclude-tag-under" => { p.dangle("--exclude-tag-under", given); p.tag(v, .Under, false) }
+        "exclude-tag-all" => { p.dangle("--exclude-tag-all", given); p.tag(v, .All, false) }
+        "null" => { p.dangle(shown, .None); p.nul = true; p.verbatim = true }
+        "no-null" => { p.dangle(shown, .None); p.nul = false; p.verbatim = false }
+        "verbatim-files-from" => { p.dangle(shown, .None); p.verbatim = true }
+        "no-verbatim-files-from" => { p.dangle(shown, .None); p.verbatim = false }
+        "unquote" => { p.dangle(shown, .None); p.unquote = true }
+        "no-unquote" => { p.dangle(shown, .None); p.unquote = false }
+        "recursion" => { p.dangle(shown, .None); p.matching.recursive = true }
+        "no-recursion" => { p.dangle(shown, .None); p.matching.recursive = false }
+        "anchored" => { p.dangle(shown, .None); p.matching.anchored = .Some(true) }
+        "no-anchored" => { p.dangle(shown, .None); p.matching.anchored = .Some(false) }
+        "ignore-case" => { p.dangle(shown, .None); p.matching.ignore_case = true }
+        "no-ignore-case" => { p.dangle(shown, .None); p.matching.ignore_case = false }
+        "wildcards" => { p.dangle(shown, .None); p.matching.wildcards = .Some(true) }
+        "no-wildcards" => { p.dangle(shown, .None); p.matching.wildcards = .Some(false) }
+        "wildcards-match-slash" => { p.dangle(shown, .None); p.matching.slash = .Some(true) }
+        "no-wildcards-match-slash" => { p.dangle(shown, .None); p.matching.slash = .Some(false) }
+        "one-file-system" => p.o.one_file_system = true,
+        "newer" | "newer-mtime" => {
+            if p.o.newer.is_some() { fail usage(b"More than one threshold date") }
+            p.o.newer = .Some(p.time(v, false)?)
+            p.o.newer_contents = name == "newer-mtime"
+        }
+
+        // Records and volumes.
+        "file" => p.o.archives.push(v),
+        "blocking-factor" => {
+            let n = number(v) ?? 0
+            if n == 0 || n > 4_194_303 { fail usage("${text(v)}: Invalid blocking factor") }
+            p.o.blocking = n
+            p.o.record_given = true
+        }
+        "record-size" => {
+            let .Some(n) = size(v, 1) else { fail usage("${text(v)}: Invalid record size") }
+            if n == 0 || n % 512 != 0 { fail usage(b"Record size must be a multiple of 512.") }
+            if n > 2_147_483_136 { fail usage("${text(v)}: Invalid record size") }
+            p.o.blocking = n / 512
+            p.o.record_given = true
+        }
+        "read-full-records" => p.o.read_full_records = true,
+        "ignore-zeros" => p.o.ignore_zeros = true,
+        "multi-volume" => p.o.multi_volume = true,
+        "tape-length" => {
+            let .Some(n) = size(v, 1024) else { fail usage("${text(v)}: Invalid tape length") }
+            p.o.tape_length = n
+            p.o.multi_volume = true
+        }
+        "info-script" => { p.o.info_script = .Some(v); p.o.multi_volume = true }
+        "volno-file" => p.o.volno_file = .Some(v),
+        "force-local" => p.o.force_local = true,
+        "rmt-command" | "rsh-command" => {}
+        "seek" => p.o.seek = .Some(true),
+        "no-seek" => p.o.seek = .Some(false),
+        "label" => p.o.label = .Some(v),
+        "verify" => p.o.verify = true,
+
+        // Formats.
+        "format" => p.o.format = match text(v) {
+            "v7" => .V7,
+            "oldgnu" => .OldGnu,
+            "ustar" => .Ustar,
+            "gnu" => .Gnu,
+            "pax" | "posix" => .Pax,
+            _ => fail usage("${text(v)}: Invalid archive format"),
+        },
+        "posix" => p.o.format = .Pax,
+        "old-archive" => p.o.format = .V7,
+        "o" => p.o_given = true,
+        "pax-option" => p.o.pax.push(v),
+        "auto-compress" => p.o.auto_compress = true,
+        "no-auto-compress" => p.o.auto_compress = false,
+        "use-compress-program" => p.set_coding(.Other, v)?,
+        "gzip" => p.set_coding(.Gzip, [])?,
+        "bzip2" => p.set_coding(.Bzip2, [])?,
+        "xz" => p.set_coding(.Xz, [])?,
+        "lzma" => p.set_coding(.Lzma, [])?,
+        "lzip" => p.set_coding(.Lzip, [])?,
+        "lzop" => p.set_coding(.Lzop, [])?,
+        "zstd" => p.set_coding(.Zstd, [])?,
+        "compress" => p.set_coding(.Compress, [])?,
+
+        // Reading files.
+        "dereference" => p.o.dereference = true,
+        "hard-dereference" => p.o.hard_dereference = true,
+        "sparse" => p.o.sparse = true,
+        "sparse-version" => {
+            let dot = std.bytes.find_byte(v, 0, v.len(), '.')
+            let (.Some(major), .Some(minor)) = (number(v[0..dot]), if dot < v.len() { number(v[dot + 1..v.len()]) } else { Option<u64>.Some(0) }) else {
+                fail usage(b"Invalid sparse version value")
+            }
+            p.o.sparse_major = major
+            p.o.sparse_minor = minor
+            p.o.sparse = true
+        }
+        "hole-detection" => { p.o.holes_by_reading = choice("--hole-detection", v, ["raw", "seek"])? == 0; p.o.sparse = true }
+        "incremental" => p.o.incremental = true,
+        "listed-incremental" => { p.o.snapshot = .Some(v); p.o.incremental = true }
+        "level" => p.o.level = .Some(number(v) ?? { fail usage(b"Invalid incremental level value") }),
+        "check-device" => p.o.check_device = true,
+        "no-check-device" => p.o.check_device = false,
+        "ignore-failed-read" => p.o.ignore_failed_read = true,
+        "remove-files" => p.o.remove_files = true,
+        "atime-preserve" => p.o.access_time = if given.is_some() && choice("--atime-preserve", v, ["replace", "system"])? == 1 { .System } else { .Replace },
+        "sort" => p.o.sort = match choice("--sort", v, ["none", "name", "inode"])? { 0 => .None, 1 => .Name, _ => .Inode },
+        "check-links" => p.o.check_links = true,
+
+        // What is written about each file.
+        "owner" => p.o.owner = owner(v, false)?,
+        "group" => p.o.group = owner(v, true)?,
+        "owner-map" => read_map(v, false, mut p.o.owner_map)?,
+        "group-map" => read_map(v, true, mut p.o.group_map)?,
+        "mode" => {
+            let mask = btar.sys.Sys.umask(0)
+            let _ = btar.sys.Sys.umask(mask)
+            let .Some(changes) = btar.modes.parse(v, mask) else { fail btar.report.fatal(b"Invalid mode given on option") }
+            p.o.change_mode = changes
+        }
+        "mtime" => p.o.mtime = .Some(p.time(v, true)?),
+        "clamp-mtime" => p.o.clamp_mtime = true,
+        "numeric-owner" => p.o.numeric_owner = true,
+        "absolute-names" => p.o.absolute_names = true,
+        "transform" => try { btar.transform.parse(v, mut p.o.transforms)? } catch { b => fail usage(b.why) },
+        "show-transformed-names" => p.o.show_transformed = true,
+        "strip-components" => p.o.strip = number(v) ?? { fail usage("${text(v)}: Invalid number of elements") },
+
+        // Extraction.
+        "keep-old-files" => { p.o.existing = .Keep; p.keep_old = true }
+        "skip-old-files" => { p.o.existing = .Skip; p.skip_old = true }
+        "keep-newer-files" => p.o.existing = .KeepNewer,
+        "overwrite" => p.o.existing = .Overwrite,
+        "unlink-first" => p.o.existing = .UnlinkFirst,
+        "overwrite-dir" => p.o.existing = .Default,
+        "no-overwrite-dir" => p.o.existing = .NoOverwriteDir,
+        "recursive-unlink" => p.o.recursive_unlink = true,
+        "keep-directory-symlink" => p.o.keep_directory_symlink = true,
+        "one-top-level" => { p.o.top_level = given.clone(); p.one_top_level = true }
+        "same-owner" => p.o.same_owner = .Some(true),
+        "no-same-owner" => p.o.same_owner = .Some(false),
+        "preserve-permissions" => p.o.same_permissions = .Some(true),
+        "no-same-permissions" => p.o.same_permissions = .Some(false),
+        "touch" => p.o.touch = true,
+        "delay-directory-restore" => p.o.delay_directories = .Some(true),
+        "no-delay-directory-restore" => p.o.delay_directories = .Some(false),
+        "to-stdout" => p.o.to_stdout = true,
+        "to-command" => {
+            if p.o.to_command.is_some() { fail usage(b"Only one --to-command option allowed") }
+            p.o.to_command = .Some(v)
+        }
+        "ignore-command-error" => p.o.ignore_command_error = true,
+        "no-ignore-command-error" => p.o.ignore_command_error = false,
+        "occurrence" => p.o.occurrence = .Some(if given.is_some() { number(v) ?? { fail btar.report.fatal("${text(v)}: Invalid number") } } else { 1 }),
+        "starting-file" => p.o.starting_file = .Some(v),
+        "preserve-order" => p.o.same_order = true,
+        "backup" => p.o.backup = if given.is_some() {
+            match choice("--backup", v, ["none|off", "simple|never", "existing|nil", "numbered|t"])? { 0 => .None, 1 => .Simple, 2 => .Existing, _ => .Numbered }
+        } else { .Existing },
+        "suffix" => { p.o.suffix = v; if p.o.backup is .None { p.o.backup = .Existing } }
+        "interactive" => p.o.interactive = true,
+        "acls" => p.o.acls = .Some(true),
+        "no-acls" => p.o.acls = .Some(false),
+        "selinux" => p.o.selinux = .Some(true),
+        "no-selinux" => p.o.selinux = .Some(false),
+        "xattrs" => p.o.xattrs = .Some(true),
+        "no-xattrs" => p.o.xattrs = .Some(false),
+        "xattrs-include" | "xattrs-exclude" => {
+            let pattern = btar.glob.Pattern { text: v, flags: btar.glob.Flags { wildcards: true, anchored: true, slash: true, recursive: false } }
+            if name == "xattrs-include" { p.o.xattrs_include.push(pattern) } else { p.o.xattrs_exclude.push(pattern) }
+            p.o.xattrs = .Some(true)
+        }
+
+        // What is said.
+        "verbose" => { p.o.verbose += 1; p.warnings_on |= btar.warnings.VERBOSE }
+        "block-number" => p.o.block_number = true,
+        "totals" => {
+            if given.is_some() {
+                p.o.totals_signal = .Some(match text(if std.bytes.starts_with(v, b"SIG") { v[3..v.len()] } else { v.view_of() }) {
+                    "HUP" => 1,
+                    "INT" => 2,
+                    "QUIT" => 3,
+                    "USR1" => if std.os.linux() { 10 } else { 30 },
+                    "USR2" => if std.os.linux() { 12 } else { 31 },
+                    _ => fail btar.report.fatal("Unknown signal name: ${text(v)}"),
+                })
+            } else { p.o.totals = true }
+        }
+        "checkpoint" => p.o.checkpoint = if given.is_some() { number(v) ?? { fail btar.report.fatal(b"--checkpoint value is not an integer") } } else { 10 },
+        "checkpoint-action" => {
+            let eq = std.bytes.find_byte(v, 0, v.len(), '=')
+            match text(v[0..eq]) {
+                "dot" | "." | "echo" | "ttyout" | "exec" | "bell" | "totals" | "wait" => (),
+                "sleep" => if number(v[std.num.min<u64>(eq + 1, v.len())..v.len()]).is_none() { fail btar.report.fatal("${text(v)}: not a valid timeout") },
+                _ => fail btar.report.fatal("${text(v)}: unknown checkpoint action"),
+            }
+            p.o.checkpoint_actions.push(v)
+            if p.o.checkpoint == 0 { p.o.checkpoint = 10 }
+        }
+        "full-time" => p.o.full_time = true,
+        "utc" => p.o.utc = true,
+        "index-file" => p.o.index_file = .Some(v),
+        "show-omitted-dirs" => p.o.show_omitted = true,
+        "warning" => {
+            let off = std.bytes.starts_with(v, b"no-")
+            let word = if off { v[3..v.len()].to_vec() } else { v.clone() }
+            if std.bytes.eq(word, b"none") { p.o.warnings = 0; p.warnings_on = 0; return .None }
+            let i = choice("--warning", word, btar.warnings.KEYWORDS)?
+            let bits: u64 = if i == 0 { btar.warnings.ALL } else if i == 26 { btar.warnings.VERBOSE } else { 1 << i }
+            if off { p.o.warnings &= ~bits; p.warnings_off |= bits } else { p.o.warnings |= bits; p.warnings_off &= ~bits }
+        }
+        "quoting-style" => {
+            let found = false
+            for s in btar.quote.STYLES { if std.bytes.eq(s.0, v) { p.o.quoting.style = s.1; found = true } }
+            if !found { fail btar.report.fatal("Unknown quoting style '${text(v)}'. Try '${btar.report.program()} --quoting-style=help' to get a list.") }
+        }
+        "quote-chars" => for c in v { p.o.quoting.also.push(c); p.o.quoting.never.retain { x => x != c } },
+        "no-quote-chars" => for c in v { p.o.quoting.never.push(c); p.o.quoting.also.retain { x => x != c } },
+        "restrict" => {}
+        "help" => return .Some(btar.help.help(btar.report.program())),
+        "usage" => return .Some(btar.help.usage(btar.report.program())),
+        "version" => return .Some(btar.help.version()),
+        "show-defaults" => { let t = std.bytes.Bytes.new(); t.push_str(DEFAULTS); t.push_byte('\n'); return .Some(move t) }
+        "show-snapshot-field-ranges" => return .Some(btar.help.ranges()),
+        _ => fail btar.report.fatal("$shown: not supported"),
+    }
+    .None
+}
+
+priv fn Parser.tag(mut p: Parser, name: [u8], rule: btar.options.TagRule, cache: bool) {
+    p.o.tags.push(btar.options.Tag { name: name.to_vec(), rule, cache })
+}
+
+/// What can only be judged with every option known.
+priv fn Parser.finish(mut p: Parser) needs { btar.report.Report } fails { btar.report.Stop } {
+    let m = p.o.mode
+    if m is .None {
+        fail usage(b"You must specify one of the '-Acdtrux', '--delete' or '--test-label' options")
+    }
+    let writes = m is .Create | .Append | .Update | .Concatenate | .Delete
+    if p.o_given {
+        if m is .Create { p.o.format = .V7 } else { p.o.same_owner = .Some(false) }
+    }
+    p.o.warnings = (p.o.warnings | p.warnings_on) & ~p.warnings_off
+    if p.keep_old && p.skip_old { fail usage(b"'--skip-old-files' cannot be used with '--keep-old-files'") }
+    if p.o.occurrence.is_some() {
+        if p.names == 0 { fail usage(b"--occurrence is meaningless without a file list") }
+        if !(m is .Delete | .Compare | .Extract | .List) { fail usage("'--occurrence' cannot be used with '${letter(m)}'") }
+    }
+    if p.o.archives.len() > 1 && !p.o.multi_volume { fail usage(b"Multiple archive files require '-M' option") }
+    if p.o.snapshot.is_some() && p.o.newer.is_some() { fail usage(b"Cannot combine --listed-incremental with --newer") }
+    if p.o.level.is_some() && p.o.snapshot.is_none() { btar.report.note(b"--level is meaningless without --listed-incremental") }
+    if p.o.clamp_mtime && p.o.mtime.is_none() { fail usage(b"--clamp-mtime needs a date specified using --mtime") }
+    let packed = p.o.coding != .None
+    if p.o.verify {
+        if p.o.multi_volume { fail usage(b"Cannot verify multi-volume archives") }
+        if packed { fail usage(b"Cannot verify compressed archives") }
+        if !(m is .Create | .Append | .Update | .Delete) { fail usage("'--verify' cannot be used with '${letter(m)}'") }
+    }
+    if packed {
+        if p.o.multi_volume { fail usage(b"Cannot use multi-volume compressed archives") }
+        if m is .Append | .Update | .Delete { fail usage(b"Cannot update compressed archives") }
+        if m is .Concatenate { fail usage(b"Cannot concatenate compressed archives") }
+    }
+    if p.o.pax.len() > 0 && !(p.o.format is .Pax | .Default) && writes { fail usage(b"--pax-option can be used only on POSIX archives") }
+    if p.o.format is .Default {
+        let more = p.o.pax.len() > 0 || (p.o.acls ?? false) || (p.o.selinux ?? false) || (p.o.xattrs ?? false)
+        if more { p.o.format = .Pax }
+    }
+    if p.o.multi_volume && p.o.tape_length > 0 && p.o.tape_length < p.o.blocking * 512 { fail usage(b"Volume length cannot be less than record size") }
+    if m is .Create && p.names == 0 && !p.listed && p.o.snapshot.is_none() {
+        fail usage(b"Cowardly refusing to create an empty archive")
+    }
+    if m is .Append | .Update | .Concatenate {
+        for a in p.o.archives { if a.len() == 1 && a[0] == '-' { fail usage(b"Options '-Aru' are incompatible with '-f -'") } }
+    }
+    if p.dangling.len() > 0 && p.names > 0 && m is .Create | .Append | .Update {
+        btar.report.failure(b"The following options were used after non-option arguments.  These options are positional and affect only arguments that follow them.  Please, rearrange them properly.")
+        for d in p.dangling { btar.report.failure(d) }
+    }
+}
+
+priv fn letter(m: btar.options.Mode) -> str {
+    match m { .Create => "-c", .Append => "-r", .Update => "-u", .Extract => "-x", .List => "-t", .Compare => "-d", .Concatenate => "-A", .TestLabel => "--test-label", _ => "" }
+}

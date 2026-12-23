@@ -1,0 +1,187 @@
+/// What `--help`, `--usage` and `--version` print.
+namespace btar.help
+
+pub const NUMBER: str = "0.1.0"
+
+pub fn version() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    // Scripts look for "GNU tar" here before they use its options.
+    out.push_str("tar (btar $NUMBER) compatible with GNU tar 1.35\n")
+    out.push_str("https://github.com/smrdotgg/btar, under the MIT license.\n")
+    out
+}
+
+pub fn help(program: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Usage: $program [OPTION...] [FILE]...\n")
+    out.push_str(BODY)
+    out.push_str("\nWithout options, this is\n${btar.args.DEFAULTS}\n")
+    out
+}
+
+pub fn usage(program: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Usage: $program -c [-f ARCHIVE] [OPTION...] FILE...\n")
+    out.push_str("       $program -x|-t|-d [-f ARCHIVE] [OPTION...] [MEMBER...]\n")
+    out.push_str("       $program -r|-u|-A|--delete -f ARCHIVE [OPTION...] FILE...\n")
+    out.push_str("Try '$program --help' for all the options.\n")
+    out
+}
+
+pub fn ranges() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("This tar's snapshot file field ranges are\n   (field name      => [ min, max ]):\n\n")
+    out.push_str("    nfs             => [ 0, 1 ],\n")
+    out.push_str("    timestamp_sec   => [ -9223372036854775808, 9223372036854775807 ],\n")
+    out.push_str("    timestamp_nsec  => [ 0, 999999999 ],\n")
+    out.push_str("    dev             => [ 0, 18446744073709551615 ],\n")
+    out.push_str("    ino             => [ 0, 18446744073709551615 ],\n")
+    out
+}
+
+const BODY: str = """
+Puts files into an archive, and gets them out again. Reads, writes and behaves as
+GNU tar does, on every core there is.
+
+  tar -cf backup.tar photos notes   put two directories into an archive
+  tar -czf backup.tar.gz photos     the same, compressed
+  tar -tvf backup.tar               see what is in it
+  tar -xf backup.tar                get everything out, whatever the compression
+
+What to do:
+  -c, --create                 make a new archive
+  -x, --extract, --get         get files out of an archive
+  -t, --list                   list what an archive has
+  -r, --append                 add files to the end of an archive
+  -u, --update                 add files that are newer than their copies in it
+  -A, --concatenate            add the members of other archives
+      --delete                 take members out of an archive
+  -d, --compare, --diff        compare an archive with the files there are
+      --test-label             print the archive's label, or compare it with FILE
+
+The archive:
+  -f, --file=ARCHIVE           use this file; - is standard input or output
+  -H, --format=FORMAT          gnu (the default), oldgnu, pax or posix, ustar, or v7
+      --posix, --old-archive   same as --format=posix and --format=v7
+      --pax-option=LIST        change what pax headers say
+  -V, --label=TEXT             give the archive a label, or require one that matches
+  -b, --blocking-factor=N      write N blocks of 512 bytes at a time
+      --record-size=SIZE       the same in bytes, or with a suffix such as k or M
+  -B, --read-full-records      put together what a pipe takes apart
+  -i, --ignore-zeros           go on after empty blocks, which otherwise end an archive
+  -n, --seek, --no-seek        whether the archive can be skipped through
+  -M, --multi-volume           go on to another volume when one is full
+  -L, --tape-length=SIZE       how much fits a volume, in units of 1024 bytes
+  -F, --info-script=COMMAND    run this between volumes
+      --volno-file=FILE        keep the number of the volume in FILE
+      --force-local            a colon in the archive's name means nothing
+  -W, --verify                 read the archive again after writing it
+
+Compression, which is noticed by itself when reading:
+  -z, --gzip                   gzip, on all cores
+      --zstd                   Zstandard, on all cores
+  -j, --bzip2   -J, --xz       with the program of that name, like the next ones
+      --lzip, --lzma, --lzop
+  -Z, --compress
+  -I, --use-compress-program=COMMAND
+                               with this; it has to take -d to decompress
+  -a, --auto-compress          choose by the archive's name
+
+Which files:
+  -C, --directory=DIR          change to DIR first
+  -T, --files-from=FILE        read names from FILE
+      --null                   names in FILE end with a NUL, not a newline
+      --verbatim-files-from    a name in FILE may start with a dash
+      --add-file=FILE          add FILE, even if it starts with a dash
+      --exclude=PATTERN        leave out what matches
+  -X, --exclude-from=FILE      leave out what matches a pattern in FILE
+      --exclude-vcs            leave out what version control keeps
+      --exclude-vcs-ignores    leave out what version control ignores
+      --exclude-backups        leave out backups and lock files
+      --exclude-caches, --exclude-caches-under, --exclude-caches-all
+                               leave out caches marked by a CACHEDIR.TAG: what they
+                               hold, that and the tag, or the directories too
+      --exclude-tag=FILE, --exclude-tag-under=FILE, --exclude-tag-all=FILE
+                               the same for directories that hold FILE
+      --exclude-ignore=FILE, --exclude-ignore-recursive=FILE
+                               read patterns from FILE in each directory
+      --no-recursion           leave out what is in directories
+      --one-file-system        stay on one file system
+  -N, --newer=DATE             only files changed after DATE, or after a file was
+      --newer-mtime=DATE       the same, going by their contents
+  -K, --starting-file=MEMBER   start at this member
+      --occurrence[=N]         only the Nth of members with the same name
+      --unquote, --no-unquote  whether backslashes in names mean something
+
+How patterns match (by default, --exclude has wildcards and other names don't):
+      --wildcards, --no-wildcards, --anchored, --no-anchored, --ignore-case,
+      --no-ignore-case, --wildcards-match-slash, --no-wildcards-match-slash
+
+Reading files:
+  -h, --dereference            follow symbolic links
+      --hard-dereference       store hard links as files of their own
+  -S, --sparse                 leave out holes
+      --sparse-version=M.N     how a pax archive says where they are
+      --hole-detection=HOW     seek for holes, or read the raw file
+      --sort=ORDER             the order in directories: none, name or inode
+      --atime-preserve[=HOW]   don't change access times
+      --ignore-failed-read     an unreadable file is no failure
+      --remove-files           remove files once they're in the archive
+  -l, --check-links            say so if some links to a file are left out
+  -g, --listed-incremental=FILE
+                               only what changed since FILE, which is brought up to date
+  -G, --incremental            the same, in an older way
+      --level=N                start over from level N
+      --no-check-device        device numbers may change
+
+What the archive says about files:
+      --owner=NAME[:ID], --group=NAME[:ID], --owner-map=FILE, --group-map=FILE
+      --mode=CHANGES           as chmod takes them
+      --mtime=DATE             this time, or that of a file
+      --clamp-mtime            but only for files that are newer
+      --numeric-owner          numbers in place of the names of owners
+      --xattrs, --acls, --selinux, and --no-… for each
+                               keep these attributes
+      --xattrs-include=PATTERN, --xattrs-exclude=PATTERN
+  -P, --absolute-names         keep a slash at the start of names
+      --transform=EXPRESSION   change names, as sed's s command would
+      --strip-components=N     leave out the first N parts of names
+
+Getting files out:
+  -k, --keep-old-files         a file that is there already is a failure
+      --skip-old-files         leave those as they are
+      --keep-newer-files       leave them if they're newer
+      --overwrite              write into them
+  -U, --unlink-first           remove them first
+      --recursive-unlink       even if they're directories
+      --no-overwrite-dir       leave the attributes of directories as they are
+      --keep-directory-symlink follow symbolic links to directories
+      --one-top-level[=DIR]    put everything under one directory
+  -O, --to-stdout              write the contents to standard output
+      --to-command=COMMAND     give the contents to a command
+  -p, --preserve-permissions   ignore the umask, as root does anyway
+      --same-owner             set owners, as root does anyway
+      --no-same-owner, --no-same-permissions
+  -m, --touch                  don't set modification times
+      --delay-directory-restore, --no-delay-directory-restore
+      --backup[=HOW]           keep a copy of what is replaced
+      --suffix=TEXT            what to add to its name
+
+What to say:
+  -v, --verbose                name each file; twice for more
+      --full-time, --utc       whole times, and not in the local zone
+      --totals[=SIGNAL]        how much was read or written
+      --checkpoint[=N]         say something every N records
+      --checkpoint-action=WHAT dot, echo=TEXT, exec=COMMAND, sleep=SECONDS, bell…
+  -R, --block-number           name the block for each message
+      --index-file=FILE        name files there, not on standard output
+      --show-transformed-names, --show-omitted-dirs
+      --quoting-style=STYLE    literal, shell, shell-always, shell-escape,
+                               shell-escape-always, c, c-maybe, escape (the
+                               default), locale or clocale
+      --quote-chars=CHARACTERS, --no-quote-chars=CHARACTERS
+      --warning=KEYWORD        turn a kind of warning on, or off with no- before it
+  -w, --interactive            ask about each file
+  -o                           --old-archive with -c, and --no-same-owner with -x
+  -?, --help, --usage, --version
+"""

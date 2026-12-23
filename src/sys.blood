@@ -2,7 +2,7 @@
 namespace btar.sys
 
 /// Calls that `std` doesn't bind, or binds only for text paths. A negative result fails with `errno`.
-pub extern service Sys {
+pub shareable extern service Sys {
     fn openat(dir: i32, @ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
     fn fstatat(dir: i32, @ptr path: [u8], mut st: std.sys.CStat, flags: i32) -> i32 fails { std.os.Errno } = "fstatat";
     fn readlinkat(dir: i32, @ptr path: [u8], mut into: [u8]) -> i64 fails { std.os.Errno } = "readlinkat";
@@ -38,6 +38,7 @@ pub extern service Sys {
     fn iswprint(c: u32) -> i32 = "iswprint";
     fn strerror(code: i32) -> Option<std.ffi.CStr> = "strerror";
     fn localtime_r(@ptr seconds: [i64], mut into: Tm) -> std.ffi.Ptr<Tm> = "localtime_r";
+    fn gmtime_r(@ptr seconds: [i64], mut into: Tm) -> std.ffi.Ptr<Tm> = "gmtime_r";
     fn mktime(mut from: Tm) -> i64 = "mktime";
     @target(os: "linux") fn fadvise(fd: i32, offset: i64, count: i64, advice: i32) -> i32 = "posix_fadvise";
 }
@@ -120,7 +121,7 @@ pub fn codeset() -> str needs { Sys } {
 }
 
 /// Everything the program may use.
-pub layer System = { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, std.tasks.PoolTasks }
+pub layer System = { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, std.tasks.PoolTasks, btar.transform.Regex }
 
 /// `path` with a NUL after it.
 pub fn cpath(path: [u8]) -> Vec<u8> {
@@ -128,4 +129,36 @@ pub fn cpath(path: [u8]) -> Vec<u8> {
     out.push_bytes(path)
     out.push(0)
     out
+}
+
+/// Write all of `bytes`, however many calls that takes.
+pub fn write_all(fd: i32, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        at += try { std.os.Libc.write(fd, bytes[at..bytes.len()])?.to_u64() } catch {
+            e => if e.code == std.os.EINTR { 0 } else { fail e },
+        }
+    }
+}
+
+/// Where paths are looked up from when no directory is given.
+pub const AT_FDCWD: i32 = std.os.AT_FDCWD
+
+pub fn mtime(st: std.sys.CStat) -> btar.dates.Time {
+    let t = std.sys.stat_mtime(st)
+    btar.dates.Time { sec: t.sec, nsec: t.nsec }
+}
+
+/// All of a file, or of standard input for `-`.
+pub fn read_file(path: [u8]) -> Vec<u8> needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let stdin = path.len() == 1 && path[0] == '-'
+    let fd = if stdin { 0 } else { Sys.openat(AT_FDCWD, cpath(path), std.os.O_RDONLY | std.os.O_CLOEXEC, 0)? }
+    defer if !stdin { let _ = try Sys.close(fd) }
+    let out: Vec<u8> = []
+    let part = std.Vec.zeroed_u8(65_536)
+    loop {
+        let got = try { std.os.Libc.read(fd, mut part)?.to_u64() } catch { e => if e.code == std.os.EINTR { continue } else { fail e } }
+        if got == 0 { return out }
+        out.push_bytes(part[0..got])
+    }
 }

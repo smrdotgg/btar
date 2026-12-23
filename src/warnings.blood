@@ -1,0 +1,44 @@
+/// The kinds of warnings `--warning` turns on and off.
+namespace btar.warnings
+
+/// `all` and `none` aside, a keyword's place is its bit.
+pub const KEYWORDS: [str; 27] = [
+    "all", "alone-zero-block", "bad-dumpdir", "cachedir", "contiguous-cast", "file-changed", "file-ignored",
+    "file-removed", "file-shrank", "file-unchanged", "filename-with-nuls", "ignore-archive", "ignore-newer",
+    "new-directory", "rename-directory", "symlink-cast", "timestamp", "unknown-cast", "unknown-keyword", "xdev",
+    "decompress-program", "existing-file", "xattr-write", "record-size", "failed-read", "missing-zero-blocks",
+    "verbose",
+]
+
+pub const ALONE_ZERO_BLOCK: u64 = 1 << 1
+pub const BAD_DUMPDIR: u64 = 1 << 2
+pub const CACHEDIR: u64 = 1 << 3
+pub const CONTIGUOUS_CAST: u64 = 1 << 4
+pub const FILE_CHANGED: u64 = 1 << 5
+pub const FILE_IGNORED: u64 = 1 << 6
+pub const FILE_REMOVED: u64 = 1 << 7
+pub const FILE_SHRANK: u64 = 1 << 8
+pub const FILE_UNCHANGED: u64 = 1 << 9
+pub const FILENAME_WITH_NULS: u64 = 1 << 10
+pub const IGNORE_ARCHIVE: u64 = 1 << 11
+pub const IGNORE_NEWER: u64 = 1 << 12
+pub const NEW_DIRECTORY: u64 = 1 << 13
+pub const RENAME_DIRECTORY: u64 = 1 << 14
+pub const SYMLINK_CAST: u64 = 1 << 15
+pub const TIMESTAMP: u64 = 1 << 16
+pub const UNKNOWN_CAST: u64 = 1 << 17
+pub const UNKNOWN_KEYWORD: u64 = 1 << 18
+pub const XDEV: u64 = 1 << 19
+pub const DECOMPRESS_PROGRAM: u64 = 1 << 20
+pub const EXISTING_FILE: u64 = 1 << 21
+pub const XATTR_WRITE: u64 = 1 << 22
+pub const RECORD_SIZE: u64 = 1 << 23
+pub const FAILED_READ: u64 = 1 << 24
+pub const MISSING_ZERO_BLOCKS: u64 = 1 << 25
+
+pub const ALL: u64 = (1 << 26) - 2
+
+/// These need `--verbose`.
+pub const VERBOSE: u64 = DECOMPRESS_PROGRAM | EXISTING_FILE | XATTR_WRITE | RECORD_SIZE | RENAME_DIRECTORY | NEW_DIRECTORY
+
+pub const DEFAULT: u64 = ALL & ~VERBOSE & ~MISSING_ZERO_BLOCKS
