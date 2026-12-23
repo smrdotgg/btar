@@ -81,6 +81,10 @@ def make_tags(t):
     write(f"{t}/cache/CACHEDIR.TAG", b"Signature: 8a477f597d28d172789f06886806bc55\n# comment\n")
     write(f"{t}/plain/CACHEDIR.TAG", b"Signature: nope")
     write(f"{t}/tagged/TAG")
+    # Tags that are links only count with -h.
+    for tag, to in (("TAG", "tagged"), ("CACHEDIR.TAG", "cache")):
+        write(f"{t}/linked{to}/x", b"1")
+        os.symlink(f"../{to}/{tag}", f"{t}/linked{to}/{tag}")
     for name in ("#a#/d/f", "#a#/#b#", ".#c/f", "d~/f", ".git/w/f"):
         write(f"{t}/kept/{name}", b"b")
     settle(t)

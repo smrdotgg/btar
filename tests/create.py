@@ -63,7 +63,7 @@ CASES += [
 
 TAGS = (["--exclude-caches"], ["--exclude-caches-under"], ["--exclude-caches-all"], ["--exclude-tag=TAG"], ["--exclude-tag-under=TAG"], ["--exclude-tag-all=TAG"],
         ["--exclude-tag=x", "--exclude-tag-under=TAG"], ["--exclude-tag-all=TAG", "--exclude-tag=x"], ["--exclude-tag=TAG", "--exclude-tag=nope", "--exclude=TAG"], ["--exclude-tag=sub/y"],
-        ["--exclude-tag=TAG", "--no-recursion"], ["--exclude-tag=TAG", "--warning=no-cachedir"], ["--exclude-tag=TAG", "--transform=s/TAG/tag/"], ["--exclude-caches", "--exclude-tag=x", "-C", "tags", "cache/"])
+        ["--exclude-tag=TAG", "-h"], ["--exclude-caches", "-h"], ["--exclude-tag=TAG", "--no-recursion"], ["--exclude-tag=TAG", "--warning=no-cachedir"], ["--exclude-tag=TAG", "--transform=s/TAG/tag/"], ["--exclude-caches", "--exclude-tag=x", "-C", "tags", "cache/"])
 CASES += [["-cvf", "A"] + t + ["tags"] for t in TAGS] + [["-cf", "A", "--exclude-tag=0", "many", "tags/plain"], ["-cvf", "A", "--exclude-caches-all", "tags/cache", "tags/plain"]]
 
 

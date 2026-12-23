@@ -210,7 +210,7 @@ pub fn Walker.survey(mut w: Walker, job: Job, p: btar.board.Place, top: bool, re
         if o.warnings & btar.warnings.XDEV != 0 { let text = w.about(s, "directory is on a different filesystem; not dumped"); w.say(.Note, text) }
         out.away = true
     }
-    let tag = if out.away { Option<u64>.None } else { tag_in(fd, o.tags, s.reach.tags) }
+    let tag = if out.away { Option<u64>.None } else { tag_in(fd, o.tags, s.reach.tags, o.dereference) }
     if tag is .Some(i) {
         let whole = o.tags[i].rule is .All
         w.say_tagged(job, s, o.tags[i].name, if whole { "directory" } else { "contents" })
@@ -674,7 +674,7 @@ priv fn Walker.directory(mut w: Walker, job: Job, b: btar.board.Board, dir: i32,
     all.sort(job.options.sort)
     let len = w.path.len()
     if w.path[len - 1] != '/' { w.path.push('/') }
-    let tag = if s.recursive { tag_in(fd, job.options.tags, s.reach.tags) } else { Option<u64>.None }
+    let tag = if s.recursive { tag_in(fd, job.options.tags, s.reach.tags, job.options.dereference) } else { Option<u64>.None }
     if tag is .Some(i) && job.options.tags[i].rule is .All {
         w.say_tagged(job, s, job.options.tags[i].name, "directory")
         w.path.truncate(len)
@@ -729,22 +729,18 @@ priv fn Walker.inside(mut w: Walker, job: Job, b: btar.board.Board, fd: i32, st:
 /// What it says about the exit status that a file isn't what it was when we first looked at it.
 pub fn differing(o: btar.options.Options) -> btar.report.Kind { if o.ignore_failed_read { .Note } else { .Differs } }
 
-/// Which of the first `n` tags says how to treat directory `fd`. It's the last one that's there.
-priv fn tag_in(fd: i32, tags: Vec<btar.options.Tag>, n: u64) -> Option<u64> needs { Files } {
+/// Which of the first `n` tags says how to treat directory `fd`. It's the last one that's there and can be
+/// opened. Links only count if they are followed.
+priv fn tag_in(fd: i32, tags: Vec<btar.options.Tag>, n: u64, follow: bool) -> Option<u64> needs { Files } {
     for k in 0..n {
         let i = n - 1 - k
         let name = btar.sys.cpath(tags[i].name)
-        if !tags[i].cache {
-            if (btar.sys.Sys.faccessat(fd, name, 0, 0) ?? -1) == 0 { return .Some(i) }
-            continue
-        }
+        let f = btar.sys.Sys.openat(fd, name, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | (if follow { 0 } else { std.os.o_nofollow() }), 0) ?? continue
+        if !tags[i].cache { btar.sys.close(f); return .Some(i) }
         let start = std.Vec.zeroed_u8(SIGNATURE.len())
-        let same = try {
-            let f = btar.sys.Sys.openat(fd, name, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0)?
-            let got = read_some(f, mut start) ?? 0
-            btar.sys.close(f)
-            got == start.len() && std.bytes.eq(start, SIGNATURE)
-        } catch { std.os.Errno { .. } => false }
+        let got = read_some(f, mut start) ?? 0
+        btar.sys.close(f)
+        let same = got == start.len() && std.bytes.eq(start, SIGNATURE)
         if same { return .Some(i) }
     }
     .None
