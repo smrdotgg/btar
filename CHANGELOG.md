@@ -5,6 +5,8 @@
 - gzip archives from a pipe (`curl … | tar -xz`) are decompressed on all CPUs from the start, and
   archives go to pipes in larger pieces.
 - `--zstd -cf` takes 10 to 25% less time, for archives that are 0.1% larger.
+- Any number of names to leave out (`--exclude`, `-X`) takes hardly longer than one. Before, each file was
+  compared with each name.
 - Listing a small archive takes less time than before.
 
 ## 0.2.0

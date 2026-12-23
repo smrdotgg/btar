@@ -55,6 +55,8 @@ def play(tool, lines, top):
         said = r.stdout.decode(errors="replace").replace(w, "$PWD")
         # GNU tar compresses in a process of its own, and gives up in its own way.
         said = re.sub(r"(?m)^tar \(child\): .*\n|^tar: Child returned status .*\n", "", said)
+        # A volume has the time when it was made.
+        said = re.sub(r"(?m)^(V-.* 0 )\S+ \S+", r"\1NOW", said)
         files = subprocess.run("find . -type f ! -name '*gz' ! -name '[0-9]' -exec cksum {} + | sort -k3", shell=True, cwd=w, capture_output=True).stdout.decode()
         out.append((line, f"{said}status {r.returncode}\n{files}", said))
     return out

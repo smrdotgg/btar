@@ -55,6 +55,7 @@ pub fn make(move o: btar.options.Options, move sink: btar.output.Sink, move know
     let voice = btar.archive.voice(o, if sink.open { 2 } else { 1 })?
     btar.report.Report.redirect(voice)
     let job = btar.walk.Job {
+        exclude: btar.glob.Patterns.new(o.exclude.clone()),
         header: btar.header.Writer { format: o.format, pax: o.pax.clone(), pid: btar.sys.Sys.getpid(), root: if o.numeric_owner { ([], []) } else { (btar.sys.name_of(0, false), btar.sys.name_of(0, true)) }, times: o.incremental },
         base_of: [], bases: [[]],
         track: o.dereference || o.items.len() > 1 && (o.transforms.len() > 0 || btar.names.overlap(o.items)),

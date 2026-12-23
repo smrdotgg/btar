@@ -441,11 +441,11 @@ pub fn directory(r: Rules, path: [u8], base: u64, w: Wanted) -> Made needs { Pla
     loop {
         let failed = try { let _ = btar.sys.Sys.mkdirat(btar.sys.AT_FDCWD, path, mode)?; return .New { mode } } catch { e => e }
         if failed.code == std.os.EEXIST {
+            if r.existing is .Skip { skipping(r, path, base); return .Nothing }
+            if r.existing is .Keep { return .Nothing }
             let st = std.sys.zero_stat()
             let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, trimmed_path(path), mut st, std.os.AT_SYMLINK_NOFOLLOW) ?? 0
             let kind = std.sys.stat_mode(st) & 0o170000
-            if r.existing is .Skip { skipping(r, path, base); return .Nothing }
-            if r.existing is .Keep { return .Nothing }
             if kind == 0o040000 {
                 if r.existing is .NoOverwriteDir { return .Nothing }
                 if !r.recursive_unlink && !(r.existing is .KeepNewer | .UnlinkFirst) { return .Old }

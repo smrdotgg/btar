@@ -6,6 +6,8 @@ pub bundle Files = { btar.sys.Sys, std.os.Libc, btar.report.Report, btar.transfo
 /// What all walkers go by.
 pub struct Job {
     pub options: btar.options.Options
+    /// What the options say to leave out.
+    pub exclude: btar.glob.Patterns
     pub header: btar.header.Writer
     /// For each item, which of `bases` its name counts from.
     pub base_of: Vec<u32>
@@ -467,8 +469,7 @@ priv fn Walker.excluded(w: Walker, job: Job, s: Spot) -> bool needs { btar.trans
     if s.patterns == 0 && w.ignored.len() == 0 { return false }
     let name = w.shown(s)
     for l in w.ignored { if l.leaves_out(name) { return true } }
-    for i in 0..s.patterns { if job.options.exclude[i].matches(name) { return true } }
-    false
+    job.exclude.match_any(name, s.patterns)
 }
 
 /// Look at each of `entries`, or leave some to others.

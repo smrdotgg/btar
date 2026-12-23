@@ -19,7 +19,7 @@ pub struct Picker {
     priv occurrence: u64
     /// Skip members until this one.
     priv start: Option<Vec<u8>>
-    priv exclude: Vec<btar.glob.Pattern>
+    priv exclude: btar.glob.Patterns
     priv newer: Option<btar.dates.Time>
     /// The directories that `-C` leads to. The first is where we are.
     pub bases: Vec<Vec<u8>>
@@ -30,7 +30,7 @@ pub struct Picker {
 pub fn Picker.new(o: btar.options.Options) -> Picker {
     let p = Picker {
         names: [], whole: Map.new(), exact: Map.new(), slow: [], occurrence: o.occurrence ?? 0, start: .None,
-        exclude: o.exclude.clone(), newer: o.newer, bases: [[]], base: 0,
+        exclude: btar.glob.Patterns.new(o.exclude.clone()), newer: o.newer, bases: [[]], base: 0,
     }
     for item in o.items {
         match item {
@@ -112,7 +112,7 @@ pub fn Picker.pick(mut p: Picker, m: btar.members.Member) -> Option<u32> {
         base = p.names[i].base
     }
     if p.newer is .Some(t) { if m.meta.kind != '5' && m.meta.mtime.before(t) { return .None } }
-    for e in p.exclude { if e.matches(name) { return .None } }
+    if p.exclude.match_any(name, p.exclude.len()) { return .None }
     .Some(base)
 }
 

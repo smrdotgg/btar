@@ -27,10 +27,79 @@ pub fn Pattern.matches(p: Pattern, name: [u8]) -> bool { answers(p.text, p.flags
 /// Whether `pattern` matches `name`, going by `f`.
 pub fn answers(pattern: [u8], f: Flags, name: [u8]) -> bool {
     if answers_at(pattern, f, name, 0) { return true }
-    if f.anchored { return false }
+    if f.anchored || pattern.len() == 0 { return false }
+    let first = pattern[0]
+    let wild = f.wildcards && (first == '*' || first == '?' || first == '[' || first == '\\')
+    // A star took all that's before a later start already.
+    if wild && first == '*' && f.slash { return false }
+    let any = wild || f.ignore_case
     // A part can start after any slash.
     for i in 1..name.len() {
-        if name[i - 1] == '/' && name[i] != '/' && answers_at(pattern, f, name, i) { return true }
+        if name[i - 1] == '/' && name[i] != '/' && (any || name[i] == first) && answers_at(pattern, f, name, i) { return true }
+    }
+    false
+}
+
+/// Many patterns at once. Those that are just names are looked up, and don't take longer if there are more
+/// of them.
+pub struct Patterns {
+    priv all: Vec<Pattern>
+    /// Those that have to be tried one by one, by their places in `all`.
+    priv slow: Vec<u64> = []
+    /// Names that count from the start, and names that count after any slash.
+    priv from_start: Names = Names {}
+    priv from_any: Names = Names {}
+}
+
+priv struct Names {
+    /// The first place of each in `all`.
+    places: Map<Vec<u8>, u64> = Map.new()
+    /// Bit `n` is set if there's one of `n` bytes, or for the last bit of that many or more.
+    lengths: [u64; 4] = [0; 4]
+}
+
+pub fn Patterns.new(move all: Vec<Pattern>) -> Patterns {
+    let p = Patterns { all }
+    for i in 0..p.all.len() {
+        let text = p.all[i].text.clone()
+        let f = p.all[i].flags
+        let n = text.len()
+        if n == 0 || text[n - 1] == '/' || f.ignore_case || !f.recursive || f.wildcards && has_wildcards(text) { p.slow.push(i); continue }
+        if f.anchored { p.from_start.add(move text, i) } else { p.from_any.add(move text, i) }
+    }
+    p
+}
+
+pub fn Patterns.len(p: Patterns) -> u64 { p.all.len() }
+
+priv fn Names.add(mut s: Names, move text: Vec<u8>, i: u64) {
+    let n = std.num.min<u64>(text.len(), 255)
+    s.lengths[n / 64] |= 1 << (n % 64)
+    if !s.places.contains(text) { s.places.insert(move text, i) }
+}
+
+/// Whether one of the first `most` patterns is a leading directory of `name[from..]`, or all of it.
+priv fn Names.has(s: Names, name: [u8], from: u64, most: u64) -> bool {
+    let end = from
+    while end < name.len() {
+        end = std.bytes.find_byte(name, end + 1, name.len(), '/')
+        let n = std.num.min<u64>(end - from, 255)
+        if s.lengths[n / 64] >> (n % 64) & 1 == 0 { continue }
+        if s.places.index_of_slice_opt(name[from..end]) is .Some(at) && s.places.values_view()[at] < most { return true }
+    }
+    false
+}
+
+/// Whether one of the first `most` patterns matches `name`.
+pub fn Patterns.match_any(p: Patterns, name: [u8], most: u64) -> bool {
+    if p.from_start.places.len() > 0 && p.from_start.has(name, 0, most) { return true }
+    if p.from_any.places.len() > 0 {
+        if p.from_any.has(name, 0, most) { return true }
+        for i in 1..name.len() { if name[i - 1] == '/' && name[i] != '/' && p.from_any.has(name, i, most) { return true } }
+    }
+    for i in p.slow {
+        if i >= most { break }
+        if p.all[i].matches(name) { return true }
     }
     false
 }
@@ -179,6 +248,9 @@ test "patterns can start after a slash" {
     assert p.matches(b"node_modules") && p.matches(b"a/node_modules/x") && !p.matches(b"a/node_modules2")
     let q = Pattern { text: std.bytes.of_str("a"), flags: Flags { anchored: true, ..EXCLUDE } }
     assert q.matches(b"a/b") && !q.matches(b"b/a")
+    let all = Patterns.new([p, q, Pattern { text: std.bytes.of_str("x/y"), flags: EXCLUDE }, Pattern { text: std.bytes.of_str("*.o"), flags: EXCLUDE }])
+    assert all.match_any(b"b/node_modules/c", 1) && all.match_any(b"a/b", 2) && !all.match_any(b"a/b", 1) && !all.match_any(b"b/a", 4)
+    assert all.match_any(b"b/x/y", 3) && all.match_any(b"x/y/z", 3) && !all.match_any(b"x/yy", 4) && !all.match_any(b"xx/y", 4) && all.match_any(b"d/x.o/z", 4)
     let literal = Pattern { text: std.bytes.of_str("[x]"), flags: Flags { wildcards: false, anchored: true, slash: false } }
     assert literal.matches(b"[x]") && literal.matches(b"[x]/y") && !literal.matches(b"x")
 }
