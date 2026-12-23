@@ -1,0 +1,31 @@
+# GNU tar's own tests, with btar in its place. They come from Ubuntu's source package, and are not kept here.
+name: GNU suite
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: suite-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/blood
+      - run: blood build -o build/btar
+      - name: Build GNU tar's tests
+        run: |
+          sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get update -q
+          sudo apt-get install -yq libacl1-dev libselinux1-dev libattr1-dev lzip lzop ncompress attr acl
+          mkdir build/suite && cd build/suite && apt-get source -q tar && mv tar-1.35* tar
+          cd tar && (./configure -q && make -s -j4 && make -s -C tests genfile checkseekhole ckmtime) > ../make.log 2>&1 || tail -40 ../make.log
+      - name: As a user
+        run: python3 tests/suite.py build/btar build/suite/tar/tests
+      - name: As root
+        if: always()
+        run: sudo python3 tests/suite.py build/btar build/suite/tar/tests

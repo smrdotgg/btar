@@ -27,6 +27,7 @@ SCENARIOS = {
     "several": [DEEP, "tar -cvf 0.tar -g s t/b t/a t/c", "touch t/b/b/b/m t/a/a/E t/new", "tar -cvf 1.tar -g s t/b t/a t/c", "tar -cvf 2.tar -g s t", "tar -cvf 3.tar -g s t/a"],
     "files": [DEEP, "tar -cvf 0.tar -g s t/m t/b t/E", "tar -cvf 1.tar -g s t/m t/b t/E", "touch t/m", "tar -cvf 2.tar -g s t/m t/b t/E", "tar -cvf 3.tar -g s2 t/m", "tar -cvf 4.tar -g s2 t/m"],
     "overlap": [DEEP, "new -cvf 0.tar -g s t t/b", "new -cvf 1.tar -g s t/b t", "new -cvf 2.tar -g s2 t/b/m t/b t/b", "new -cvf 3.tar -g s3 t t"],
+    "nested": [DEEP, *(l for i, a in enumerate(("b .", "a/ ./a", "c a a/b", ". ./b/b")) for l in (f"tar -cvf ../0{i}.tar -g ../s-{i} -C t {a}", "echo x >> t/b/b/m; echo x >> t/a/b/c/m; rm -f t/b/zz", f"tar -cvf ../1{i}.tar -g ../s-{i} -C t {a}", f"mv ../?{i}.tar ../s-{i} .")), "mkdir o", "tar -xvGf 00.tar -C o", "tar -xvGf 10.tar -C o"],
     "slashes": [DEEP, "tar -cvf 0.tar -g s t/", "touch t/b/m", "tar -cvf 1.tar -g s t//", "touch t/b/m", "new -cvf 2.tar -g s ./t", "tar -cvf 3.tar -g s2 ./t/a ./t/b/", "new -cvf 4.tar -g s2 t/a t/b"],
     "dot": [DEEP, "tar -cvf ../0.tar -g ../s -C t .", "touch t/b/m", "tar -cvf ../1.tar -g ../s -C t .", "new -cvf ../2.tar -g ../s -C t a b", "tar -cvf ../3.tar -g ../s2 -C t/a . -C ../b a b", "mv ../?.tar ../s ../s2 ."],
     "absolute": [DEEP, "tar -cvf 0.tar -g s $PWD/t/a", "touch t/a/m", "tar -cvPf 1.tar -g s $PWD/t/a"],

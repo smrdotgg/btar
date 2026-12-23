@@ -175,6 +175,8 @@ pub struct Survey {
     /// Whether it can be read, and whether it's wanted then.
     pub met: bool = false
     pub fine: bool = false
+    /// Whether it's on a file system that isn't wanted. Then it's taken to be empty.
+    pub away: bool = false
 }
 
 /// What entry `i` is called.
@@ -204,15 +206,15 @@ pub fn Walker.survey(mut w: Walker, job: Job, p: btar.board.Place, top: bool, re
     out.fine = true
     if o.one_file_system && p.dev != 0 && out.dev != p.dev {
         if o.warnings & btar.warnings.XDEV != 0 { let text = w.about(s, "directory is on a different filesystem; not dumped"); w.say(.Note, text) }
-        out.fine = false
+        out.away = true
     }
-    let tag = tag_in(fd, o.tags)
+    let tag = if out.away { Option<u64>.None } else { tag_in(fd, o.tags) }
     if tag is .Some(i) {
         let whole = o.tags[i].rule is .All
         w.say_tagged(job, s, o.tags[i].name, if whole { "directory" } else { "contents" })
         if whole { out.fine = false }
     }
-    if out.fine && (o.ignore_files.len() == 0 || w.find_ignored(job, fd, st)) {
+    if out.fine && !out.away && (o.ignore_files.len() == 0 || w.find_ignored(job, fd, st)) {
         all.sort(.Name)
         let len = w.path.len()
         if w.path[len - 1] != '/' { w.path.push('/') }
@@ -689,7 +691,12 @@ priv fn Walker.inside(mut w: Walker, job: Job, b: btar.board.Board, fd: i32, st:
     if !ok { return }
     let dev = std.sys.stat_dev(st)
     if job.options.one_file_system && !s.top && dev != s.dev {
-        if job.options.warnings & btar.warnings.XDEV != 0 { let text = w.about(s, "file is on a different filesystem; not dumped"); w.say(.Note, text) }
+        if job.options.warnings & btar.warnings.XDEV != 0 {
+            w.path.push('/')
+            let text = w.about(s, "file is on a different filesystem; not dumped")
+            w.path.truncate(len)
+            w.say(.Note, text)
+        }
         return
     }
     if job.options.remove_files && !old { w.remove(true) }

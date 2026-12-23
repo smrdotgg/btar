@@ -407,15 +407,27 @@ priv fn Scan.look(mut c: Scan, job: btar.walk.Job, mut w: btar.walk.Walker, mut 
     // A root in another is looked at only if it isn't met on the way.
     let seen: Map<Vec<u8>, u32> = Map.new()
     let several = waiting.len() > 1
+    // If it has a name of its own, such as `a` in `.`, that's the one it has in the archive.
+    let own: Map<Vec<u8>, Vec<u8>> = Map.new()
+    let here: Vec<u8> = []
+    if several {
+        let absolute = false
+        for r in waiting { if c.dirs[r.dir.to_u64()].place.path[0] == '/' { absolute = true } }
+        if absolute { here = btar.sys.real(b".\0") ?? [] }
+        for r in waiting {
+            let p = c.dirs[r.dir.to_u64()].place
+            let _ = own.put(whole(p, here), p.path[p.base..p.path.len()].to_vec())
+        }
+    }
     while waiting.len() > 0 {
         let later: Vec<Root> = []
         let level: Vec<u32> = []
         let names: Vec<Vec<u8>> = []
         for r in move waiting {
-            let p = c.dirs[r.dir.to_u64()].place
-            let name = p.path[0..p.base].to_vec()
-            name.push_bytes(key(p.path[p.base..p.path.len()]))
             if several {
+                let name = whole(c.dirs[r.dir.to_u64()].place, here)
+                let i = own.index_of_slice(name) ?? NOWHERE
+                if i != NOWHERE && !std.bytes.eq(own.values_view()[i], c.dirs[r.dir.to_u64()].shown()) { continue }
                 let met = seen.index_of_slice(name) ?? NOWHERE
                 if met != NOWHERE { c.dirs[seen.values_view()[met].to_u64()].named = true; continue }
                 let inside = false
@@ -432,13 +444,8 @@ priv fn Scan.look(mut c: Scan, job: btar.walk.Job, mut w: btar.walk.Walker, mut 
             for i in 0..level.len() {
                 let d = level[i]
                 c.dirs[d.to_u64()].found = found[i].take() ?? btar.walk.Survey {}
-                if several {
-                    let p = c.dirs[d.to_u64()].place
-                    let name = p.path[0..p.base].to_vec()
-                    name.push_bytes(key(p.path[p.base..p.path.len()]))
-                    seen.insert(name, d)
-                }
-                c.descend(d, mut next)
+                if several { seen.insert(whole(c.dirs[d.to_u64()].place, here), d) }
+                c.descend(d, own, here, mut next)
             }
             level = next
         }
@@ -451,8 +458,18 @@ priv fn within(name: [u8], dir: [u8]) -> bool {
     dir.len() == 0 && !(name.len() > 0 && name[0] == '/') || std.bytes.starts_with(name, dir) && name.len() > dir.len() && (name[dir.len()] == '/' || dir[dir.len() - 1] == '/')
 }
 
-/// Add the directories in `d` to all, and to `next`.
-priv fn Scan.descend(mut c: Scan, d: u32, mut next: Vec<u32>) {
+/// The name of `p` that doesn't depend on where names count from, if `here` is the current directory.
+priv fn whole(p: btar.board.Place, here: [u8]) -> Vec<u8> {
+    let all: Vec<u8> = []
+    if p.path[0] != '/' && here.len() > 0 { all.push_bytes(here); all.push('/') }
+    all.push_bytes(key(p.path[0..p.base]))
+    all.push_bytes(key(p.path[p.base..p.path.len()]))
+    while all.len() > 1 && all[all.len() - 1] == '/' { all.truncate(all.len() - 1) }
+    all
+}
+
+/// Add the directories in `d` to all, and to `next`, but not those that have a name of their `own`.
+priv fn Scan.descend(mut c: Scan, d: u32, own: Map<Vec<u8>, Vec<u8>>, here: Vec<u8>, mut next: Vec<u32>) {
     let at = d.to_u64()
     if !c.dirs[at].found.fine { return }
     let kids: Vec<u32> = []
@@ -460,6 +477,10 @@ priv fn Scan.descend(mut c: Scan, d: u32, mut next: Vec<u32>) {
         if c.dirs[at].found.marks[i] != 'D' { continue }
         let p = c.dirs[at].place
         let place = btar.board.Place { path: join(p.path, c.dirs[at].found.name(i)), base: p.base, cut: p.cut, dev: c.dirs[at].found.dev, ignore: c.dirs[at].found.ignore.clone(), patterns: p.patterns }
+        if own.len() > 0 {
+            let i = own.index_of_slice(whole(place, here)) ?? NOWHERE
+            if i != NOWHERE && !std.bytes.eq(own.values_view()[i], place.path[place.base..place.path.len()]) { kids.push(NONE); continue }
+        }
         let kid = c.dirs.len().to_u32()
         kids.push(kid)
         next.push(kid)
@@ -644,7 +665,8 @@ priv fn Scan.finish_marks(mut c: Scan, s: Snapshot) {
                 // It may have been left out so far.
                 'N' => if old == NONE || s.known[old.to_u64()].list.letter(c.dirs[i].found.name(j)) == 0 { c.dirs[i].found.marks[j] = 'Y' },
                 'D' => {
-                    if !c.dirs[c.dirs[i].kids[kid].to_u64()].found.fine { c.dirs[i].found.marks[j] = '-' }
+                    let k = c.dirs[i].kids[kid]
+                    if k != NONE && !c.dirs[k.to_u64()].found.fine { c.dirs[i].found.marks[j] = '-' }
                     kid += 1
                 }
                 _ => {}
@@ -662,9 +684,9 @@ priv fn Scan.visit(mut c: Scan, job: btar.walk.Job, s: Snapshot, root: u32) -> V
         let d = left.pop() ?? NONE
         if !c.dirs[d.to_u64()].found.fine { continue }
         order.push(d)
-        for k in c.dirs[d.to_u64()].kids { c.say(job, s, k)? }
+        for k in c.dirs[d.to_u64()].kids { if k != NONE { c.say(job, s, k)? } }
         let n = c.dirs[d.to_u64()].kids.len()
-        for i in 0..n { left.push(c.dirs[d.to_u64()].kids[n - 1 - i]) }
+        for i in 0..n { if c.dirs[d.to_u64()].kids[n - 1 - i] != NONE { left.push(c.dirs[d.to_u64()].kids[n - 1 - i]) } }
     }
     order
 }
@@ -682,7 +704,7 @@ priv fn Scan.say(c: Scan, job: btar.walk.Job, s: Snapshot, d: u32) needs { btar.
             out.push_str(": Directory has been renamed from ")
             btar.report.Report.push_quoted(mut out, s.known[dir.old.to_u64()].name)
         } else if dir.old != NONE { which = 0 } else if there != NONE {
-            if s.known[there.to_u64()].is(o, dir.found.dev, dir.found.ino) { which = 0 } else { out.push_str(": Directory has been renamed") }
+            if s.known[there.to_u64()].is(o, dir.found.dev, dir.found.ino) || dir.found.away { which = 0 } else { out.push_str(": Directory has been renamed") }
         } else {
             which = btar.warnings.NEW_DIRECTORY
             out.push_str(": Directory is new")
