@@ -139,7 +139,10 @@ for path in args.trees:
         kind, _, coding = task.partition("-")
         times, sizes, fine, heavy = {}, {}, {}, {}
         for round in range(args.rounds + 1):
-            for name, command in tools(task):
+            # Nobody should always come after the same one, whose files the disk may still be busy with.
+            order = list(tools(task))
+            turn = round % len(order)
+            for name, command in order[turn:] + order[:turn]:
                 if chosen and name not in chosen or not shutil.which(command[0]) or fine.get(name) == "failed":
                     continue
                 if times.get(name) and min(times[name])[0] > args.slow:
