@@ -54,7 +54,7 @@ CASES += [
     ["-cvvf", "A", "--full-time", "--utc", "tags"], ["-cvvf", "A", "--owner=" + "x" * 30, "tags"], ["-cvvf", "A", "--numeric-owner", "tags"],
     ["-cvf", "A", "./tags/", ".//tags//", "./"[:2] + "tags/../tags"], ["-cf", "A", "."], ["-cvf", "A", "tags//cache"], ["-cvf", "A", "mixed/links/todir", "mixed/links/todir/"],
     ["-cvf", "A", "-T", "../list"], ["-cvf", "A", "--null", "-T", "../list0"], ["-cvf", "A", "--no-unquote", "-T", "../list"], ["-cvf", "A", "-T", "../listc"],
-    ["-cvf", "A", "--index-file=../INDEX", "tags"], ["-cf", "A", "--warning=no-file-ignored", "mixed/special"], ["-cvf", "missing/A", "tags"], ["-cf", "/dev/full", "tags"],
+    ["-cvf", "A", "--index-file=../INDEX", "tags"], ["-cf", "A", "--warning=no-file-ignored", "mixed/special"], ["-cf", "A", "--format=v7", "--warning=no-file-ignored", "mixed/special"], ["-cf", "A", "--format=v7", "--warning=no-all", "mixed/special"], ["-cvf", "missing/A", "tags"], ["-cf", "/dev/full", "tags"],
     ["-cf", "/dev/null", "-v", "mixed"], ["-cf", "-", "tags"], ["-cvf", "-", "tags"], ["-cf", "A", "--group-map=../gmap", "--owner-map=../umap", "tags"],
     ["-cf", "A", "--atime-preserve", "tags"], ["-cf", "A", "--atime-preserve=system", "tags"], ["-cvf", "A", "--one-file-system", "mixed"],
     ["-cf", "A", "", "tags"], ["-cvf", "A", "--no-null", "mixed/size", "--exclude=1*"], ["-cvf", "A", "-X", "../excludes", "mixed"],

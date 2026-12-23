@@ -387,6 +387,12 @@ priv fn Walker.settle(mut w: Walker) {
     w.log.clear()
 }
 
+/// Leave out what the format has no type for. That's a failure, also if nothing is said.
+priv fn Walker.ignore(mut w: Walker, job: Job, s: Spot) needs { btar.report.Report } {
+    let text = if job.options.warnings & btar.warnings.FILE_IGNORED != 0 { w.about(s, "Unknown file type; file ignored") } else { [] }
+    w.say(.Failure, text)
+}
+
 priv fn Walker.say(mut w: Walker, kind: btar.report.Kind, move text: Vec<u8>) {
     w.settle()
     w.events.push(.Say { kind, text })
@@ -527,12 +533,12 @@ priv fn Walker.other(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, nam
         0o040000 => w.directory(job, b, dir, name, s),
         0o100000 => if job.nowhere { w.special(job, dir, name, s, st, '0') } else { w.regular(job, b, dir, name, s) },
         0o120000 => w.special(job, dir, name, s, st, '2'),
-        0o020000 | 0o060000 | 0o010000 if job.options.format is .V7 => { let text = w.about(s, "Unknown file type; file ignored"); w.say(.Failure, text) }
+        0o020000 | 0o060000 | 0o010000 if job.options.format is .V7 => w.ignore(job, s),
         0o020000 => w.special(job, dir, name, s, st, '3'),
         0o060000 => w.special(job, dir, name, s, st, '4'),
         0o010000 => w.special(job, dir, name, s, st, '6'),
         0o140000 => if job.options.warnings & btar.warnings.FILE_IGNORED != 0 { let text = w.about(s, "socket ignored"); w.say(.Note, text) },
-        _ => { let text = w.about(s, "Unknown file type; file ignored"); w.say(.Failure, text) }
+        _ => w.ignore(job, s),
     }
 }
 
