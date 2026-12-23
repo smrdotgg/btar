@@ -69,6 +69,7 @@ Some things are better on purpose:
 - Long lists of names cost next to nothing. GNU tar compares each member with each name: with 30,000 names
   after `-T`, it needs 54 seconds to list an archive of 100,000 files, and btar 0.1. The same goes for
   extracting and `--delete`.
+- `-d` compares the modes of directories in incremental archives, too.
 - `-u --wildcards` updates the members that a pattern matches, each of them once.
 
 ## Benchmarks

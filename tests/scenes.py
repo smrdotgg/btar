@@ -221,6 +221,8 @@ tar: Error is not recoverable: exiting now
 5 last
 5 last
 """),
+    ("the same files by absolute and other names", "mkdir -p w/d; put() { for i in $(seq 60); do yes $1 | head -c $((i * 7000)) > w/d/$i; done; }; put old; tar -cPf a.tar -C w d; put new; tar -rPf a.tar $PWD/w/d\n"
+     "for i in 1 2 3 4 5; do rm -r w/d; tar -xPf a.tar -C w; head -qn 1 w/d/*; done | sort | uniq -c | xargs", "300 new\n"),
     ("arguments that are gone", "echo > a; tar -cvf x.tar gone a; echo $?; tar -cvf x.tar --ignore-failed-read gone a; echo $?", """
 tar: gone: Cannot stat: No such file or directory
 a

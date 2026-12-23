@@ -51,6 +51,8 @@ pub struct Task {
     /// The size of a file that's sparse or compared.
     pub size: u64 = 0
     pub say: btar.report.Kind = .Note
+    /// How much of the target of a hard link isn't shown.
+    pub start: u32 = 0
     /// Whether the target of a hard link has to be looked at first.
     pub look: bool = false
     /// Whether a file has to have the time that it's compared with to the nanosecond.
@@ -297,7 +299,7 @@ pub fn Worker.run(mut w: Worker, r: btar.place.Rules, job: Job) needs { btar.pla
             .Close => btar.sys.close(t.fd),
             .Compare => btar.compare.compare(mut w.eye, r, job, t, path),
             .Symlink => if btar.place.prepare(r, path, base, t.wanted) { btar.place.symlink(r, path, base, t.target.of(job.text), t.wanted, t.more.among(job.attributes)) },
-            .Link => if btar.place.prepare(r, path, base, t.wanted) { btar.place.link(r, path, base, t.target.of(job.text), t.look) },
+            .Link => if btar.place.prepare(r, path, base, t.wanted) { btar.place.link(r, path, base, t.target.of(job.text), t.start.to_u64(), t.look) },
             .Node => if btar.place.prepare(r, path, base, t.wanted) { btar.place.node(r, path, base, t.kind, t.major.to_u64(), t.minor.to_u64(), t.wanted, t.more.among(job.attributes)) },
         }
     }

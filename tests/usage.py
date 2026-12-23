@@ -41,6 +41,9 @@ xbf
 -xf nothing --one-top-level
 -xf nothing.TAR --one-top-level
 -x --one-top-level
+-xPf nothing.tar --one-top-level
+-tf nothing.tar --one-top-level=b -P
+-dPf nothing.tar --one-top-level -k --skip-old-files
 -xf nothing.tar --backup=zz
 -xf nothing.tar --backup=n
 -cf /dev/null --mode=zz a

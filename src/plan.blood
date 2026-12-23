@@ -43,6 +43,8 @@ priv struct Held {
     path: btar.crew.Part
     base: u32
     target: btar.crew.Part
+    /// How much of `target` isn't shown.
+    start: u32
     hard: bool
     wanted: btar.place.Wanted
     more: btar.crew.Part
@@ -121,6 +123,8 @@ pub struct Planner {
     pub name: Vec<u8> = []
     priv link: Vec<u8> = []
     priv at: u32 = 0
+    /// Which of them was given with `--directory` before the name that asked for `m`.
+    priv home: u32 = 0
     priv entered: Vec<bool>
     /// Whether a member was dealt with before.
     priv placed: bool = false
@@ -154,6 +158,8 @@ pub struct Planner {
     priv said_contiguous: bool = false
     /// Whether that was said about the member at hand.
     priv told: bool = false
+    /// Whether what the list of the directory at hand asks for is done.
+    priv caught_up: bool = false
     /// How much of the member's name is there because of `--one-top-level`.
     priv added: u64 = 0
     /// The file that's being written, if there is one, and how many there were.
@@ -218,6 +224,7 @@ pub fn Planner.step(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.E
             p.hear(log)
             p.have = true
             p.told = false
+            p.caught_up = false
         }
         if !p.deal(log)? { p.give_away(); return .Drain }
         p.hear(log)
@@ -337,12 +344,6 @@ priv fn Planner.choose(mut p: Planner) -> bool needs { Planning } fails { btar.r
         if kind == '1' || kind == '2' { p.namer.link(p.m.link, kind == '2', mut p.link) }
         if kind == '1' && p.o.strip > 0 { p.link = after_slashes(p.link) }
     }
-    if kind != 'V' {
-        // Two directories may be the same, or one in the other.
-        if p.placed && p.at != base { p.alias = true }
-        p.placed = true
-    }
-    p.at = base
     if p.answers is .Some(from) { if kind != 'V' && !btar.report.agreed("extract", p.name[0..btar.names.trimmed(p.name)], from) { return false } }
     if p.o.verbose > 0 {
         let out = std.bytes.Bytes.new()
@@ -371,7 +372,19 @@ priv fn Planner.choose(mut p: Planner) -> bool needs { Planning } fails { btar.r
         p.added = p.name.len().saturating_sub(before)
         if kind == '1' { p.link = if compare { within(top, p.link) } else { btar.names.below(top, p.link) } }
     }
+    p.home = base
+    let at = p.dir_of(p.name)
+    // Two directories may be the same, or one in the other.
+    if p.placed && p.at != at { p.alias = true }
+    p.placed = true
+    p.at = at
     true
+}
+
+/// Which of the picker's directories `name` is in. The first is for names that are absolute.
+priv fn Planner.dir_of(p: Planner, name: [u8]) -> u32 {
+    let absolute = if p.o.top_level is .Some(top) { top.len() > 0 && top[0] == '/' } else { name.len() > 0 && name[0] == '/' }
+    if absolute { 0 } else { p.home }
 }
 
 priv fn after_slashes(name: Vec<u8>) -> Vec<u8> {
@@ -458,11 +471,12 @@ priv fn Planner.deal(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
     path.push_bytes(p.name)
     if kind == '5' || kind == 'D' { path.truncate(btar.names.trimmed(path)) }
     // What's to be made anew isn't looked into.
-    if p.o.incremental && p.m.is_listed() && !(p.rules.existing is .UnlinkFirst) && !(p.lead_to(path, key_of(path, p.folds).parent, false) is .Outside) {
+    if p.o.incremental && p.m.is_listed() && !p.caught_up && !(p.rules.existing is .UnlinkFirst) && !(p.lead_to(path, key_of(path, p.folds).parent, false) is .Outside) {
         if !p.quiet() { return false }
         let list = p.reader.list_of(p.m)?
         p.turn()
         p.catch_up(path, base.to_u64(), list)
+        p.caught_up = true
         p.hear(log)
     }
     let k = key_of(path, p.folds)
@@ -489,7 +503,7 @@ priv fn Planner.deal(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
     let wanted = p.wanted()
     if kind == '1' { return p.hard_link(path, base, k.own, lead, before, wanted) }
     if refusal(lead) is .Some(code) { p.refuse(path, base.to_u64(), code); return true }
-    if kind == '2' && p.leads_out() { return p.hold(path, base, k.own, lead, before, btar.sys.cpath(p.link), false, wanted) }
+    if kind == '2' && p.leads_out() { return p.hold(path, base, k.own, lead, before, btar.sys.cpath(p.link), 0, false, wanted) }
     p.follow(k.own, path, lead, before)
     let t = btar.crew.Task { what: .File, kind, base, wanted }
     if p.more.len() > 0 && !clear { t.more = take_in(mut p.job.attributes, std.mem.take(mut p.more)) }
@@ -614,7 +628,7 @@ priv fn Planner.place_of(mut p: Planner, name: Vec<u8>) -> Option<Vec<u8>> needs
     if p.o.strip > 0 { out = after_slashes(out) }
     if out.len() == 0 { return .None }
     if p.o.top_level is .Some(top) { out = btar.names.below(top, out) }
-    let path = p.picker.bases[p.at.to_u64()].clone()
+    let path = p.picker.bases[p.dir_of(out).to_u64()].clone()
     path.push_bytes(out)
     path.truncate(btar.names.trimmed(path))
     .Some(path)
@@ -732,7 +746,8 @@ priv fn Planner.check(mut p: Planner, far: bool, stream: bool) needs { Planning 
         size: if p.m.sparse { p.m.meta.size } else { p.m.offset + p.m.stored }, major: (p.m.meta.major & 0xffff_ffff).to_u32(), minor: (p.m.meta.minor & 0xffff_ffff).to_u32(),
     }
     if kind == '1' {
-        let target = path.clone()
+        let target = p.picker.bases[p.dir_of(p.link).to_u64()].clone()
+        if p.o.top_level is .Some(top) { target.push_bytes(top); target.push('/') }
         target.push_bytes(p.link)
         target.push(0)
         t.target = add(mut p.job.text, target)
@@ -797,6 +812,9 @@ priv fn Planner.leads_out(p: Planner) -> bool { !p.o.absolute_names && (p.link.l
 
 /// Deal with a hard link.
 priv fn Planner.hard_link(mut p: Planner, path: Vec<u8>, base: u32, own: u64, lead: Lead, before: Option<Seen>, wanted: btar.place.Wanted) -> bool needs { Planning } {
+    let at = p.at
+    p.at = p.dir_of(p.link)
+    if p.at != at { p.alias = true }
     let target = p.picker.bases[p.at.to_u64()].clone()
     let start = target.len()
     target.push_bytes(p.link)
@@ -804,6 +822,7 @@ priv fn Planner.hard_link(mut p: Planner, path: Vec<u8>, base: u32, own: u64, le
     // To write over a file in place is to write over all its names.
     if l.dots > start || p.rules.existing is .Overwrite { p.alias = true }
     let to = p.lead_to(target, l.parent, false)
+    p.at = at
     let known: Option<Seen> = if p.seen.index_of_opt(l.own) is .Some(i) { .Some(p.seen.values_view()[i]) } else { .None }
     let held = known is .Some(s) && s.is is .Held
     target.push(0)
@@ -819,11 +838,11 @@ priv fn Planner.hard_link(mut p: Planner, path: Vec<u8>, base: u32, own: u64, le
         btar.place.cannot_link("hard link", p.name, p.link, e)
         return true
     }
-    if held { return p.hold(path, base, own, lead, before, target, true, wanted) }
+    if held { return p.hold(path, base, own, lead, before, target, start.to_u32(), true, wanted) }
     if to is .After { job } { p.need(job) }
     if known is .Some(s) { p.need(s.job) } else { p.job.alone = true }
     p.follow(own, path, lead, before)
-    p.job.tasks.push(btar.crew.Task { what: .Link, kind: '1', base, wanted, look: p.held.len() > 0, target: add(mut p.job.text, target), path: add(mut p.job.text, path) })
+    p.job.tasks.push(btar.crew.Task { what: .Link, kind: '1', base, start: start.to_u32(), wanted, look: p.held.len() > 0, target: add(mut p.job.text, target), path: add(mut p.job.text, path) })
     let _ = p.seen.put(own, Seen { is: .File, job: p.job.id })
     true
 }
@@ -848,7 +867,7 @@ priv fn Planner.need(mut p: Planner, job: u64) {
 }
 
 /// Make a link at the end, if there's room for it. False if all jobs have to be done to tell.
-priv fn Planner.hold(mut p: Planner, path: Vec<u8>, base: u32, own: u64, lead: Lead, before: Option<Seen>, target: Vec<u8>, hard: bool, wanted: btar.place.Wanted) -> bool needs { Planning } {
+priv fn Planner.hold(mut p: Planner, path: Vec<u8>, base: u32, own: u64, lead: Lead, before: Option<Seen>, target: Vec<u8>, start: u32, hard: bool, wanted: btar.place.Wanted) -> bool needs { Planning } {
     let certain = lead is .Fine && !p.alias && (before is .None || before is .Some(b) && b.is is .Held)
     if !certain || !btar.place.vacant(path) {
         if !p.idle() { return false }
@@ -861,7 +880,7 @@ priv fn Planner.hold(mut p: Planner, path: Vec<u8>, base: u32, own: u64, lead: L
         .Held => p.held[b.index.to_u64()].void = true,
     } }
     let index = p.held.len().to_u32()
-    p.held.push(Held { path: add(mut p.text, path), base, target: add(mut p.text, target), hard, wanted, more: take_in(mut p.attributes, std.mem.take(mut p.more)) })
+    p.held.push(Held { path: add(mut p.text, path), base, target: add(mut p.text, target), start, hard, wanted, more: take_in(mut p.attributes, std.mem.take(mut p.more)) })
     let _ = p.seen.put(own, Seen { is: .Held, job: p.job.id, index })
     true
 }
@@ -1181,7 +1200,7 @@ pub fn Planner.settle(p: Planner) needs { Planning } {
         if h.void { continue }
         let path = h.path.of(p.text)
         let target = h.target.of(p.text)
-        if h.hard { btar.place.link(p.rules, path, h.base.to_u64(), target, false) } else { btar.place.symlink(p.rules, path, h.base.to_u64(), target, h.wanted, h.more.among(p.attributes)) }
+        if h.hard { btar.place.link(p.rules, path, h.base.to_u64(), target, h.start.to_u64(), false) } else { btar.place.symlink(p.rules, path, h.base.to_u64(), target, h.wanted, h.more.among(p.attributes)) }
     }
     // The deepest come first: what's done to a directory may close it, and changes the one it's in.
     let order: Vec<u64> = []

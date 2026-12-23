@@ -17,6 +17,11 @@
 - Extracting takes a fifth of the memory it did.
 - Large files can be extracted to mounts that take writes in order only, as some for storage on the net
   do (`rclone mount`, for example).
+- With `-P`, members with absolute names are extracted to and compared with files of just that name. Before,
+  they were looked for in the directory given with `-C`.
+- Restoring from an incremental archive no longer goes on forever if a directory can't be renamed and
+  there are absolute names.
+- `-P` with `--one-top-level` is refused, as GNU tar does.
 - Any number of names to leave out (`--exclude`, `-X`) takes hardly longer than one. Before, each file was
   compared with each name.
 - Listing a small archive takes less time than before.

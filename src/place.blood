@@ -349,11 +349,14 @@ pub fn cannot_link(what: str, name: [u8], target: [u8], e: std.os.Errno) needs {
     btar.report.failure(out.view_of())
 }
 
-/// Make `path` another name of `target`. With `look`, it's said if the target can't be looked at.
-pub fn link(r: Rules, path: [u8], base: u64, target: [u8], look: bool) needs { Placing } {
+/// Make `path` another name of `target`, of which the first `start` bytes aren't shown. With `look`, it's
+/// said if the target can't be looked at.
+pub fn link(r: Rules, path: [u8], base: u64, target: [u8], start: u64, look: bool) needs { Placing } {
     let tries: u32 = 0
     loop {
-        let failed = try { let _ = btar.sys.Sys.linkat(btar.sys.AT_FDCWD, target, btar.sys.AT_FDCWD, path, 0)?; return } catch { e => e }
+        let failed = if start + 1 >= target.len() { std.os.Errno { code: std.os.ENOENT } } else {
+            try { let _ = btar.sys.Sys.linkat(btar.sys.AT_FDCWD, target, btar.sys.AT_FDCWD, path, 0)?; return } catch { e => e }
+        }
         // Of a directory, macOS says first that it can't have links.
         if (failed.code == std.os.EEXIST || std.os.macos() && failed.code == std.os.EPERM) && same(path, target) { return }
         // This may be about the target, so directories could be missing too.
@@ -371,10 +374,10 @@ pub fn link(r: Rules, path: [u8], base: u64, target: [u8], look: bool) needs { P
                 let st = std.sys.zero_stat()
                 if look {
                     try { let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, target, mut st, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
-                        e => if e.code != std.os.ENOENT { btar.report.cannot("stat", shown(target, base), e) },
+                        e => if e.code != std.os.ENOENT { btar.report.cannot("stat", shown(target, start), e) },
                     }
                 }
-                cannot_link("hard link", shown(path, base), shown(target, base), failed)
+                cannot_link("hard link", shown(path, base), shown(target, start), failed)
                 return
             }
         }
