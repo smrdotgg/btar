@@ -1,0 +1,376 @@
+/// Member headers, in every format GNU tar writes.
+namespace btar.header
+
+pub const BLOCK: u64 = 512
+
+/// What a header says in numbers.
+@derive(Copy)
+pub struct Meta {
+    /// The member's type, as in the archive.
+    pub kind: u8
+    pub mode: u32 = 0
+    pub uid: u64 = 0
+    pub gid: u64 = 0
+    /// Bytes of data that follow in the archive.
+    pub size: u64 = 0
+    pub mtime: btar.dates.Time = btar.dates.Time { sec: 0 }
+    pub atime: btar.dates.Time = btar.dates.Time { sec: 0 }
+    pub ctime: btar.dates.Time = btar.dates.Time { sec: 0 }
+    pub major: u64 = 0
+    pub minor: u64 = 0
+    /// The time of an extended header about it.
+    pub stamp: btar.dates.Time = btar.dates.Time { sec: 0 }
+}
+
+/// Names that go with it.
+pub struct Names {
+    pub member: [u8]
+    /// The member's name before `--transform`, which extended headers are named after.
+    pub plain: [u8]
+    pub link: [u8]
+    pub user: [u8]
+    pub group: [u8]
+}
+
+pub struct Writer {
+    pub format: btar.options.Format
+    pub pax: btar.pax.Rules
+    /// For `%p` in the names of extended headers.
+    pub pid: u32
+}
+
+/// Why a member can't be in this kind of archive.
+pub struct Refused { pub why: Vec<u8> }
+
+const NAME: u64 = 0
+const MODE: u64 = 100
+const UID: u64 = 108
+const GID: u64 = 116
+const SIZE: u64 = 124
+const MTIME: u64 = 136
+const SUM: u64 = 148
+const KIND: u64 = 156
+const LINK: u64 = 157
+const MAGIC: u64 = 257
+const USER: u64 = 265
+const GROUP: u64 = 297
+const MAJOR: u64 = 329
+const MINOR: u64 = 337
+const PREFIX: u64 = 345
+
+/// Write `v` in octal over all but the last byte of a field, which stays zero.
+@overflow(wrap)
+priv fn octal(mut h: [u8], at: u64, width: u64, v: u64) {
+    let i = at + width - 1
+    let left = v
+    while i > at {
+        i -= 1
+        h[i] = '0' + (left & 7).to_u8()
+        left >>= 3
+    }
+}
+
+/// Write `v` as GNU does what doesn't fit in octal: in base 256, marked by the first bit.
+priv fn base256(mut h: [u8], at: u64, width: u64, v: i64) {
+    let i = at + width
+    let left = v
+    while i > at {
+        i -= 1
+        h[i] = (left & 0xff).to_u8()
+        left >>= 8
+    }
+    h[at] = if v < 0 { 0xff } else { 0x80 }
+}
+
+priv fn put(mut h: [u8], at: u64, width: u64, text: [u8]) {
+    let n = std.num.min<u64>(text.len(), width)
+    let _ = std.slice.copy_bytes(mut h[at..at + n], text[0..n])
+}
+
+/// The sum of a header's bytes, with spaces for the sum itself.
+@overflow(wrap)
+pub fn checksum(h: [u8]) -> u32 {
+    let sum: u32 = 0
+    for c in h { sum += c.to_u32() }
+    for c in h[SUM..SUM + 8] { sum -= c.to_u32() }
+    sum + 8 * 32
+}
+
+/// Put the checksum in, now that the rest is there.
+pub fn seal(mut h: [u8]) {
+    let sum = checksum(h)
+    octal(mut h, SUM, 7, sum.to_u64())
+    h[SUM + 6] = 0
+    h[SUM + 7] = ' '
+}
+
+/// The next block of `out`, zeroed.
+priv fn block(mut out: btar.buffer.Buffer) -> u64 {
+    out.push_zeros(BLOCK)
+    out.len - BLOCK
+}
+
+/// Whether `v` fits `width` octal digits.
+@inline
+priv fn fits(v: u64, width: u64) -> bool { v >> (3 * width) == 0 }
+
+/// Put a number in a field, or say that it doesn't fit.
+priv fn Writer.number(w: Writer, mut h: [u8], at: u64, width: u64, v: i64, what: str) fails { Refused } {
+    if v >= 0 && fits(v.to_u64(), width - 1) { octal(mut h, at, width, v.to_u64()); return }
+    match w.format {
+        .Gnu | .OldGnu | .Default => base256(mut h, at, width, v),
+        // The extended header has it.
+        .Pax => octal(mut h, at, width, 0),
+        _ => {
+            let most: u64 = (1 << (3 * (width - 1))) - 1
+            fail Refused { why: std.bytes.of_str("value $v out of $what range 0..$most") }
+        }
+    }
+}
+
+/// Append the header or headers of a member. Fails if the format has no way to say it. Returns
+/// what to complain about, if that isn't a reason to give up.
+pub fn Writer.push(w: Writer, mut out: btar.buffer.Buffer, m: Meta, n: Names, records: [(Vec<u8>, Vec<u8>)]) -> Vec<u8> needs { btar.report.Report } fails { Refused } {
+    let from = out.len
+    errdefer { out.len = from }
+    let split: u64 = 0
+    match w.format {
+        .Gnu | .OldGnu | .Default => {
+            let most = w.longest()
+            if n.link.len() > most { w.long(mut out, 'K', n.link) }
+            if n.member.len() > most { w.long(mut out, 'L', n.member) }
+        }
+        .Pax => w.extended(mut out, m, n, records),
+        .Ustar => if n.member.len() > 100 { split = split_at(n.member)? },
+        .V7 => if n.member.len() > 99 {
+            fail Refused { why: btar.report.about("", n.member, ": file name is too long (max 99); not dumped").view_of().to_vec() }
+        },
+    }
+    let complaint: Vec<u8> = []
+    if w.format is .Ustar | .V7 && n.link.len() > 100 {
+        complaint = btar.report.about("", n.link, ": link name is too long; not dumped").view_of().to_vec()
+    }
+    let at = block(mut out)
+    let h = out.data.slice_mut(at, at + BLOCK)
+    if split > 0 {
+        put(mut h, PREFIX, 155, n.member[0..split])
+        put(mut h, NAME, 100, n.member[split + 1..n.member.len()])
+    } else {
+        put(mut h, NAME, w.longest(), n.member)
+    }
+    w.fill(mut h, m, n)?
+    complaint
+}
+
+/// Fill in all but the member's name.
+priv fn Writer.fill(w: Writer, mut h: [u8], m: Meta, n: Names) fails { Refused } {
+    w.number(mut h, MODE, 8, m.mode.to_i64(), "mode_t")?
+    w.number(mut h, UID, 8, m.uid.to_i64(), "uid_t")?
+    w.number(mut h, GID, 8, m.gid.to_i64(), "gid_t")?
+    w.number(mut h, SIZE, 12, m.size.to_i64(), "off_t")?
+    w.number(mut h, MTIME, 12, m.mtime.sec, "time_t")?
+    put(mut h, LINK, 100, n.link)
+    if m.kind == '3' || m.kind == '4' {
+        w.number(mut h, MAJOR, 8, m.major.to_i64(), "major_t")?
+        w.number(mut h, MINOR, 8, m.minor.to_i64(), "minor_t")?
+    }
+    match w.format {
+        .V7 => h[KIND] = if m.kind == '0' { 0 } else { m.kind },
+        .Gnu | .OldGnu | .Default => {
+            h[KIND] = m.kind
+            put(mut h, MAGIC, 8, b"ustar  \0")
+        }
+        .Ustar | .Pax => {
+            h[KIND] = m.kind
+            put(mut h, MAGIC, 8, b"ustar\000")
+        }
+    }
+    if !(w.format is .V7) {
+        put(mut h, USER, 31, n.user)
+        put(mut h, GROUP, 31, n.group)
+    }
+    seal(mut h)
+}
+
+/// How long a name can be to fit in the header.
+priv fn Writer.longest(w: Writer) -> u64 { if w.format is .OldGnu { 99 } else { 100 } }
+
+/// How many blocks of a member's headers are over when it's listed.
+pub fn Writer.before_line(w: Writer, link: [u8]) -> u64 {
+    if w.format is .Gnu | .OldGnu | .Default && link.len() > w.longest() { 1 + (link.len() + 512) / 512 } else { 0 }
+}
+
+/// Append an entry that has the whole of a long name.
+priv fn Writer.long(w: Writer, mut out: btar.buffer.Buffer, kind: u8, name: [u8]) {
+    let at = block(mut out)
+    let h = out.data.slice_mut(at, at + BLOCK)
+    put(mut h, NAME, 100, b"././@LongLink")
+    octal(mut h, MODE, 8, 0o644)
+    octal(mut h, UID, 8, 0)
+    octal(mut h, GID, 8, 0)
+    octal(mut h, SIZE, 12, name.len() + 1)
+    octal(mut h, MTIME, 12, 0)
+    h[KIND] = kind
+    put(mut h, MAGIC, 8, b"ustar  \0")
+    put(mut h, USER, 32, b"root")
+    put(mut h, GROUP, 32, b"root")
+    seal(mut h)
+    let _ = w
+    out.push_bytes(name)
+    out.push_zeros(1)
+    out.pad()
+}
+
+/// The slash that parts a long name into a prefix of 155 bytes at most and a name of 100.
+priv fn split_at(name: [u8]) -> u64 needs { btar.report.Report } fails { Refused } {
+    let i = std.num.min<u64>(156, name.len() - 1)
+    // A slash at the very end parts nothing.
+    if name.len() > 0 && name[name.len() - 1] == '/' && i == name.len() - 1 { i -= 1 }
+    while i > 0 {
+        i -= 1
+        if name[i] == '/' {
+            if i > 0 && name.len() - i - 1 <= 100 { return i }
+            break
+        }
+    }
+    let why = if name.len() > 256 { ": file name is too long (max 256); not dumped" } else { ": file name is too long (cannot be split); not dumped" }
+    fail Refused { why: btar.report.about("", name, why).view_of().to_vec() }
+}
+
+priv fn is_ascii(s: [u8]) -> bool { std.bytes.is_ascii(s) }
+
+/// Append `LENGTH KEY=VALUE\n`, where the length counts itself.
+priv fn record(mut out: Vec<u8>, key: [u8], value: [u8]) {
+    let rest = key.len() + value.len() + 3
+    let digits: u64 = 1
+    while tens(digits) <= rest + digits { digits += 1 }
+    out.push_bytes("${rest + digits} ")
+    out.push_bytes(key)
+    out.push('=')
+    out.push_bytes(value)
+    out.push(10)
+}
+
+priv fn tens(n: u64) -> u64 { let v: u64 = 1; for _ in 0..n { v *= 10 }; v }
+
+/// Seconds, and as many digits of a fraction as it takes.
+pub fn time_text(t: btar.dates.Time) -> str {
+    let sec = t.sec
+    let nsec = t.nsec
+    let sign = ""
+    if sec < 0 && nsec > 0 {
+        sec += 1
+        nsec = 1_000_000_000 - nsec
+        if sec == 0 { sign = "-" }
+    }
+    if nsec == 0 { return "$sec" }
+    let digits: u64 = 9
+    while nsec % 10 == 0 { nsec /= 10; digits -= 1 }
+    let part = "$nsec"
+    let zeros = ""
+    while zeros.len() + part.len() < digits { zeros.push("0") }
+    "$sign$sec.$zeros$part"
+}
+
+/// Append the extended header of a member, if it needs one.
+priv fn Writer.extended(w: Writer, mut out: btar.buffer.Buffer, m: Meta, n: Names, records: [(Vec<u8>, Vec<u8>)]) {
+    let text: Vec<u8> = []
+    for r in records { w.add(mut text, r.0, r.1) }
+    if n.link.len() > 100 || !is_ascii(n.link) { w.add(mut text, b"linkpath", n.link) }
+    if n.member.len() > 100 || !is_ascii(n.member) { w.add(mut text, b"path", n.member) }
+    if !fits(m.uid, 7) { w.add(mut text, b"uid", "${m.uid}") }
+    if !fits(m.gid, 7) { w.add(mut text, b"gid", "${m.gid}") }
+    if !fits(m.size, 11) { w.add(mut text, b"size", "${m.size}") }
+    if m.mtime.nsec != 0 || m.mtime.sec < 0 || !fits(m.mtime.sec.to_u64(), 11) { w.add(mut text, b"mtime", time_text(m.mtime)) }
+    w.add(mut text, b"atime", time_text(m.atime))
+    w.add(mut text, b"ctime", time_text(m.ctime))
+    if n.user.len() > 32 || !is_ascii(n.user) { w.add(mut text, b"uname", n.user) }
+    if n.group.len() > 32 || !is_ascii(n.group) { w.add(mut text, b"gname", n.group) }
+    if text.len() == 0 { return }
+    push_reversed(mut text, w.pax.each)
+    w.pax_block(mut out, 'x', w.pax_name(n.plain), w.pax.mtime ?? m.stamp, text)
+}
+
+/// Append a record, unless the user has something against it.
+priv fn Writer.add(w: Writer, mut text: Vec<u8>, key: [u8], value: [u8]) {
+    if !w.pax.drops(key) { record(mut text, key, value) }
+}
+
+/// Append records from the command line, the last one first.
+priv fn push_reversed(mut text: Vec<u8>, records: Vec<(Vec<u8>, Vec<u8>)>) {
+    let i = records.len()
+    while i > 0 { i -= 1; record(mut text, records[i].0, records[i].1) }
+}
+
+/// Append what comes before all members: the volume's label, and records for the whole archive.
+pub fn Writer.start(w: Writer, mut out: btar.buffer.Buffer, label: Option<Vec<u8>>, now: btar.dates.Time, temporary: str) {
+    if !(w.format is .Pax) {
+        if label is .Some(name) {
+            let at = block(mut out)
+            let h = out.data.slice_mut(at, at + BLOCK)
+            put(mut h, NAME, 100, name)
+            octal(mut h, MTIME, 12, now.sec.to_u64())
+            h[KIND] = 'V'
+            seal(mut h)
+        }
+        return
+    }
+    if label is .None && w.pax.global.len() == 0 { return }
+    let text: Vec<u8> = []
+    if label is .Some(name) { record(mut text, b"GNU.volume.label", name) }
+    push_reversed(mut text, w.pax.global)
+    push_reversed(mut text, w.pax.each)
+    let form: Vec<u8> = if w.pax.global_name.len() > 0 { w.pax.global_name.clone() } else { std.bytes.of_str("$temporary/GlobalHead.%n") }
+    w.pax_block(mut out, 'g', expand(form, b"", b"", w.pid, 1), w.pax.global_mtime ?? now, text)
+}
+
+/// The name of the extended header of `member`.
+priv fn Writer.pax_name(w: Writer, member: [u8]) -> Vec<u8> {
+    let end = member.len()
+    while end > 1 && member[end - 1] == '/' { end -= 1 }
+    let slash = std.bytes.rfind_byte(member[0..end], '/')
+    let dir: [u8] = if slash is .Some(s) { if s == 0 { member[0..1] } else { member[0..s] } } else { b"." }
+    let base = member[(if slash is .Some(s) { s + 1 } else { 0 })..member.len()]
+    let form: [u8] = if w.pax.name.len() > 0 { w.pax.name.view_of() } else { b"%d/PaxHeaders/%f" }
+    let name = expand(form, dir, base, w.pid, 0)
+    while name.len() > 1 && name[name.len() - 1] == '/' { name.truncate(name.len() - 1) }
+    name
+}
+
+/// Fill in `%d`, `%f`, `%p` and `%n`.
+pub fn expand(form: [u8], dir: [u8], base: [u8], pid: u32, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < form.len() {
+        if form[i] != '%' || i + 1 == form.len() { out.push(form[i]); i += 1; continue }
+        match form[i + 1] {
+            'd' => out.push_bytes(dir),
+            'f' => out.push_bytes(base),
+            'p' => out.push_bytes("$pid"),
+            'n' => out.push_bytes("$n"),
+            '%' => out.push('%'),
+            c => { out.push('%'); out.push(c) }
+        }
+        i += 2
+    }
+    out
+}
+
+/// Append an extended header with `text`.
+pub fn Writer.pax_block(w: Writer, mut out: btar.buffer.Buffer, kind: u8, name: Vec<u8>, mtime: btar.dates.Time, text: Vec<u8>) {
+    let _ = w
+    let at = block(mut out)
+    let h = out.data.slice_mut(at, at + BLOCK)
+    put(mut h, NAME, 100, name)
+    octal(mut h, MODE, 8, 0o644)
+    octal(mut h, UID, 8, 0)
+    octal(mut h, GID, 8, 0)
+    octal(mut h, SIZE, 12, text.len())
+    let t = if mtime.sec < 0 { 0 } else { std.num.min<u64>(mtime.sec.to_u64(), 0o77777777777) }
+    octal(mut h, MTIME, 12, t)
+    h[KIND] = kind
+    put(mut h, MAGIC, 8, b"ustar\000")
+    seal(mut h)
+    out.push_bytes(text)
+    out.pad()
+}

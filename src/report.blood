@@ -16,7 +16,7 @@ pub enum Kind {
 }
 
 pub shareable service Report {
-    /// Say `text`, after the program's name.
+    /// Say `text`, after the program's name. Without any, only the exit status changes.
     fn say(kind: Kind, text: [u8]);
     /// How names are shown.
     fn style() -> btar.quote.Style;
@@ -31,13 +31,14 @@ pub shareable service Report {
 /// Says things at once.
 pub layer Report.Terminal(move program: Vec<u8>, move quoting: btar.quote.Quoting, move status: Shared<Atomic<u8>>): Report needs { std.os.Libc, btar.sys.Sys } {
     fn say(kind: Kind, text: [u8]) {
+        status.with { s => raise(s, kind) }
+        if text.len() == 0 { return }
         let line = std.bytes.Bytes.with_capacity(program.len() + text.len() + 3)
         line.push_bytes(program)
         line.push_str(": ")
         line.push_bytes(text)
         line.push_byte('\n')
         btar.sys.write_all(2, line.view_of()) ?? ()
-        status.with { s => raise(s, kind) }
     }
     fn style() -> btar.quote.Style { quoting.style }
     fn push_name(mut out: std.bytes.Bytes, name: [u8]) { quoting.push(mut out, name) }
@@ -48,21 +49,6 @@ pub layer Report.Terminal(move program: Vec<u8>, move quoting: btar.quote.Quotin
         btar.sys.write_all(2, "Try '$name --help' or '$name --usage' for more information.\n") ?? ()
     }
     fn program() -> str { std.text.from_utf8_lossy(program) }
-}
-
-/// Things to say later, in the order they came.
-pub struct Later {
-    pub said: Vec<(Kind, Vec<u8>)>
-}
-
-/// Keeps what is said until its turn comes.
-pub layer Report.Kept(move later: Shared<Mutex<Later>>, move quoting: btar.quote.Quoting): Report needs { btar.sys.Sys } {
-    fn say(kind: Kind, text: [u8]) { later.with_mutex { mut l => l.said.push((kind, text.to_vec())) } }
-    fn style() -> btar.quote.Style { quoting.style }
-    fn push_name(mut out: std.bytes.Bytes, name: [u8]) { quoting.push(mut out, name) }
-    fn push_quoted(mut out: std.bytes.Bytes, text: [u8]) { btar.quote.Quoting { style: .Locale, utf8: quoting.utf8 }.push(mut out, text) }
-    fn hint(short: bool) { let _ = short }
-    fn program() -> str { "" }
 }
 
 priv fn raise(status: Atomic<u8>, kind: Kind) {
@@ -98,6 +84,11 @@ pub fn cannot(what: str, name: [u8], e: std.os.Errno) needs { Report, btar.sys.S
 /// Say why, and that this is the end.
 pub fn fatal(text: [u8]) -> Stop needs { Report } {
     failure(text)
+    gone()
+}
+
+/// Say that this is the end.
+pub fn gone() -> Stop needs { Report } {
     failure(b"Error is not recoverable: exiting now")
     Stop { code: 2 }
 }

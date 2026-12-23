@@ -1,0 +1,90 @@
+/// Where archives are written to.
+namespace btar.output
+
+pub struct Sink {
+    pub fd: i32
+    pub name: Vec<u8>
+    /// Bytes per record.
+    pub record: u64
+    /// Whether bytes go nowhere, so that they needn't be written.
+    pub nowhere: bool
+    /// Bytes so far.
+    pub total: u64 = 0
+}
+
+/// Open the archive called `name` for writing.
+pub fn open(name: Vec<u8>, record: u64) -> Sink needs { btar.sys.Sys, std.os.Libc, btar.report.Report } fails { btar.report.Stop } {
+    let fd: i32 = 1
+    if std.bytes.eq(name, b"-") {
+        if btar.sys.Sys.isatty(1) == 1 { fail btar.report.fatal(b"Refusing to write archive contents to terminal (missing -f option?)") }
+    } else {
+        let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC
+        fd = try { btar.sys.Sys.openat(btar.sys.AT_FDCWD, btar.sys.cpath(name), flags, 0o666)? } catch {
+            e => { btar.report.cannot("open", name, e); fail btar.report.gone() }
+        }
+    }
+    let nowhere = is_null(fd)
+    Sink { fd, name: name.clone(), record, nowhere }
+}
+
+/// Whether `fd` is `/dev/null`.
+priv fn is_null(fd: i32) -> bool needs { std.os.Libc, btar.sys.Sys } {
+    let (a, b) = (std.sys.zero_stat(), std.sys.zero_stat())
+    let ok = try {
+        let _ = std.os.Libc.fstat(fd, mut a)?
+        let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, b"/dev/null\0", mut b, 0)?
+        true
+    } catch { std.os.Errno { .. } => false }
+    ok && std.sys.stat_mode(a) & 0o170000 == 0o020000 && std.sys.stat_rdev(a) == std.sys.stat_rdev(b)
+}
+
+pub fn Sink.write(mut s: Sink, bytes: [u8]) needs { btar.sys.Sys, std.os.Libc, btar.report.Report } fails { btar.report.Stop } {
+    s.total += bytes.len()
+    if s.nowhere { return }
+    try { btar.sys.write_all(s.fd, bytes)? } catch { e => { btar.report.cannot("write", s.name, e); fail btar.report.gone() } }
+}
+
+/// Write the data of all `pieces`.
+pub fn Sink.write_pieces(mut s: Sink, pieces: Vec<btar.board.Piece>) needs { btar.sys.Sys, std.os.Libc, btar.report.Report } fails { btar.report.Stop } {
+    for p in pieces { s.total += p.data.len }
+    if s.nowhere { return }
+    try { write_all(s.fd, pieces)? } catch { e => { btar.report.cannot("write", s.name, e); fail btar.report.gone() } }
+}
+
+/// How many pieces the system takes at once.
+const MOST: u64 = 1000
+
+priv fn write_all(fd: i32, pieces: Vec<btar.board.Piece>) needs { std.os.Libc, btar.sys.Sys } fails { std.os.Errno } {
+    let i: u64 = 0
+    while i < pieces.len() {
+        let end = std.num.min<u64>(i + MOST, pieces.len())
+        if end - i == 1 { btar.sys.write_all(fd, pieces[i].data.view_of())?; return }
+        let done = try { gather(fd, pieces, i, end)?.to_u64() } catch { e => if e.code == std.os.EINTR { continue } else { fail e } }
+        while i < end && done >= pieces[i].data.len { done -= pieces[i].data.len; i += 1 }
+        if done > 0 {
+            btar.sys.write_all(fd, pieces[i].data.data[done..pieces[i].data.len])?
+            i += 1
+        }
+    }
+}
+
+/// Write pieces `from..to`, or as much of them as the system takes.
+priv fn gather(fd: i32, pieces: Vec<btar.board.Piece>, from: u64, to: u64) -> i64 needs { btar.sys.Sys } fails { std.os.Errno } {
+    let spans: Vec<btar.sys.Span> = Vec.with_capacity(to - from)
+    for i in from..to {
+        let len = pieces[i].data.len
+        if len > 0 { spans.push(btar.sys.Span { at: btar.sys.address(pieces[i].data.data), len }) }
+    }
+    btar.sys.Sys.writev(fd, spans, spans.len().to_i32())?
+}
+
+/// End the archive, and fill up the last record.
+pub fn Sink.finish(mut s: Sink) needs { btar.sys.Sys, std.os.Libc, btar.report.Report } fails { btar.report.Stop } {
+    let end = s.total + 1024
+    let last = (s.record - end % s.record) % s.record
+    let zeros = std.Vec.zeroed_u8(1024 + last)
+    s.write(zeros)?
+    if s.fd != 1 {
+        try { let _ = btar.sys.Sys.close(s.fd)? } catch { e => { btar.report.cannot("close", s.name, e); fail btar.report.gone() } }
+    }
+}

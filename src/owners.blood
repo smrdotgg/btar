@@ -1,0 +1,47 @@
+/// Who files belong to in archives, with the user's changes.
+namespace btar.owners
+
+/// What is said about files of one user or group.
+pub struct Known {
+    pub from: u32
+    pub id: u64
+    pub name: Vec<u8>
+}
+
+/// Looks each user or group up once.
+pub struct Owners {
+    pub known: Vec<Known>
+    priv group: bool
+}
+
+pub fn Owners.new(group: bool) -> Owners { Owners { known: [], group } }
+
+/// Which of `known` is about number `id`.
+@inline
+pub fn Owners.find(mut s: Owners, o: btar.options.Options, id: u32) -> u64 needs { btar.sys.Sys } {
+    if s.known.len() > 0 && s.known[0].from == id { return 0 }
+    s.search(o, id)
+}
+
+priv fn Owners.search(mut s: Owners, o: btar.options.Options, id: u32) -> u64 needs { btar.sys.Sys } {
+    for i in 0..s.known.len() { if s.known[i].from == id { return i } }
+    let name = btar.sys.name_of(id, s.group)
+    let known = if s.group { changed(id, name, o.group, o.group_map) } else { changed(id, name, o.owner, o.owner_map) }
+    if o.numeric_owner { known.name = [] }
+    s.known.push(known)
+    s.known.len() - 1
+}
+
+/// What user or group `id` becomes, by the first line of `map` about it, or else by `all`.
+priv fn changed(id: u32, name: Vec<u8>, all: btar.options.Owner, map: Vec<btar.options.Mapping>) -> Known {
+    for m in map {
+        let same = if m.from_id is .Some(want) { want == id.to_u64() } else { std.bytes.eq(m.from, name) }
+        if same { return becoming(id, name, m.to) }
+    }
+    becoming(id, name, all)
+}
+
+/// What `to` says, and what it was where that says nothing.
+priv fn becoming(id: u32, name: Vec<u8>, to: btar.options.Owner) -> Known {
+    Known { from: id, id: to.id ?? id.to_u64(), name: if to.name is .Some(n) { n.clone() } else { name.clone() } }
+}

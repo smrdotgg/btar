@@ -1,0 +1,643 @@
+/// Reading files and directories. Any number of walkers can be at it at once.
+namespace btar.walk
+
+pub bundle Files = { btar.sys.Sys, std.os.Libc, btar.report.Report, btar.transform.Regex }
+
+/// What all walkers go by.
+pub struct Job {
+    pub options: btar.options.Options
+    pub header: btar.header.Writer
+    /// For each item, which of `bases` its name counts from.
+    pub base_of: Vec<u32>
+    /// Directories to look names up from, each with a slash at its end unless it's empty.
+    pub bases: Vec<Vec<u8>>
+    /// Whether to look out for files that come up twice even if they have a single link.
+    pub track: bool
+    /// Whether the archive goes nowhere, so that contents needn't be read.
+    pub nowhere: bool
+    /// The archive's device and number.
+    pub archive: Option<(u64, u64)>
+    /// Files that weren't touched since this second aren't being written to.
+    pub settled: i64
+    /// Whether lines of the listing depend on the ones before.
+    pub lines: bool
+}
+
+/// Where the current name stands. See `btar.board.Place`.
+@derive(Copy)
+priv struct Spot {
+    base: u64
+    cut: u64
+    dev: u64
+    ignore: u64
+    patterns: u64
+    /// Whether it's from the command line.
+    top: bool = false
+    recursive: bool = true
+}
+
+pub struct Walker {
+    /// Headers and contents of the piece at hand.
+    priv out: btar.buffer.Buffer
+    /// The header at hand.
+    priv head: btar.buffer.Buffer
+    priv log: std.bytes.Bytes
+    priv events: Vec<btar.board.Event>
+    priv links: Vec<btar.board.Link>
+    priv parts: Vec<btar.board.Part>
+    /// Bytes in `parts`.
+    priv gathered: u64
+    priv files: u64
+    priv unread: u64
+    /// The name of the current file, as it's opened from the directory we are in.
+    priv path: Vec<u8>
+    /// How far below the task's own directory it is.
+    priv depth: u64
+    /// Whether this task said what it cuts off names.
+    priv told: bool
+    priv users: btar.owners.Owners
+    priv groups: btar.owners.Owners
+    priv chunk: std.bytes.Bytes
+}
+
+/// The size of a piece's buffer. There is always room for `READ` bytes and a header.
+pub const BUFFER: u64 = 640 << 10
+const READ: u64 = 256 << 10
+const HEADER: u64 = 16 << 10
+/// A task that has found this much leaves the rest to others.
+const FULL: u64 = 256 << 10
+const MANY: u64 = 64
+/// A file larger than this is copied by the writer.
+const BIG: u64 = 2 << 20
+/// A piece smaller than this is copied, so that its buffer can be used again while it's warm.
+const SMALL: u64 = 32 << 10
+
+pub fn Walker.new() -> Walker {
+    Walker {
+        out: btar.buffer.Buffer { data: [], len: 0 },
+        head: btar.buffer.Buffer.new(4096),
+        log: std.bytes.Bytes.new(), events: [], links: [], parts: [],
+        gathered: 0, files: 0, unread: 0, path: [], depth: 0, told: false,
+        users: btar.owners.Owners.new(false), groups: btar.owners.Owners.new(true),
+        chunk: std.bytes.Bytes.new(),
+    }
+}
+
+/// Do `task`, or as much of it as makes a piece worth writing.
+pub fn Walker.run(mut w: Walker, job: Job, b: btar.board.Board, move task: btar.board.Task) -> Vec<btar.board.Part> needs { Files } {
+    w.gathered = 0
+    w.files = 0
+    w.depth = 0
+    w.told = false
+    if w.out.data.len() < BUFFER { w.out = b.buffer(BUFFER) }
+    match task {
+        .Items { from, to } => w.items(job, b, from, to),
+        .Directory { place } => {
+            let s = w.move_to(place)
+            let name = btar.sys.cpath(w.path)
+            w.directory(job, b, btar.sys.AT_FDCWD, name, s)
+        }
+        .Entries { place, entries } => {
+            let s = w.move_to(place)
+            let name = btar.sys.cpath(w.path)
+            let fd = try { open_directory(btar.sys.AT_FDCWD, name, true)? } catch { e => { w.unusable(job, "open", e, s); return w.finish(b) } }
+            w.depth = 1
+            w.entries(job, b, fd, entries, s)
+            btar.sys.close(fd)
+        }
+    }
+    w.finish(b)
+}
+
+priv fn Walker.move_to(mut w: Walker, p: btar.board.Place) -> Spot {
+    w.path = p.path.clone()
+    Spot { base: p.base, cut: p.cut, dev: p.dev, ignore: p.ignore, patterns: p.patterns }
+}
+
+priv fn Walker.finish(mut w: Walker, b: btar.board.Board) -> Vec<btar.board.Part> {
+    w.flush(b, .None)
+    std.mem.take(mut w.parts)
+}
+
+/// Whether the last task was more than a handful of files.
+pub fn Walker.worked(w: Walker) -> bool { w.full() }
+
+/// Whether it's time to leave the rest to others.
+priv fn Walker.full(w: Walker) -> bool { w.gathered + w.out.len >= FULL || w.files >= MANY }
+
+/// Make a piece of what there is.
+priv fn Walker.flush(mut w: Walker, b: btar.board.Board, move contents: Option<btar.board.Contents>) {
+    w.settle()
+    if w.out.len == 0 && w.events.len() == 0 && w.unread == 0 && contents is .None { return }
+    w.gathered += w.out.len
+    let data = if w.out.len < SMALL {
+        let small = w.out.view_of().to_vec()
+        btar.buffer.Buffer { len: small.len(), data: small }
+    } else {
+        std.mem.replace(mut w.out, b.buffer(BUFFER))
+    }
+    w.out.len = 0
+    let unread = w.unread
+    w.unread = 0
+    w.parts.push(.Piece { piece: btar.board.Piece { data, links: std.mem.take(mut w.links), events: std.mem.take(mut w.events), contents, unread } })
+}
+
+/// Put the names logged so far among the events.
+priv fn Walker.settle(mut w: Walker) {
+    if w.log.len() == 0 { return }
+    w.events.push(.Log { text: w.log.view_of().to_vec() })
+    w.log.clear()
+}
+
+priv fn Walker.say(mut w: Walker, kind: btar.report.Kind, move text: Vec<u8>) {
+    w.settle()
+    w.events.push(.Say { kind, text })
+}
+
+/// The current name as the user knows it.
+priv fn Walker.shown(w: Walker, s: Spot) -> [u8] from { w } { w.path[s.base..w.path.len()] }
+
+/// `NAME: TEXT`.
+priv fn Walker.about(w: Walker, s: Spot, text: str) -> Vec<u8> needs { btar.report.Report } {
+    let name = w.shown(s)
+    let out = std.bytes.Bytes.new()
+    btar.report.Report.push_name(mut out, name)
+    out.push_str(": ")
+    out.push_str(text)
+    out.view_of().to_vec()
+}
+
+/// Say that the current file can't be read.
+priv fn Walker.unusable(mut w: Walker, job: Job, what: str, e: std.os.Errno, s: Spot) needs { Files } {
+    let warnings = job.options.warnings
+    if e.code == std.os.ENOENT && !s.top {
+        let text = if warnings & btar.warnings.FILE_REMOVED != 0 { w.about(s, "File removed before we read it") } else { [] }
+        w.say(.Differs, text)
+        return
+    }
+    let why = btar.sys.message(e.code)
+    if job.options.ignore_failed_read {
+        if warnings & btar.warnings.FAILED_READ != 0 { let text = w.about(s, "Warning: Cannot $what: $why"); w.say(.Note, text) }
+        return
+    }
+    let text = w.about(s, "Cannot $what: $why")
+    w.say(.Failure, text)
+}
+
+priv fn Walker.items(mut w: Walker, job: Job, b: btar.board.Board, from: u64, to: u64) needs { Files } {
+    for i in from..to {
+        if w.full() {
+            w.flush(b, .None)
+            w.parts.push(.Task { task: .Items { from: i, to } })
+            return
+        }
+        match job.options.items[i] {
+            .Directory { path } => {
+                let here = btar.sys.cpath(job.bases[job.base_of[i].to_u64()])
+                let fd = try { open_directory(btar.sys.AT_FDCWD, here, true)? } catch {
+                    e => {
+                        let text = btar.report.about("", path, ": Cannot open: ${btar.sys.message(e.code)}")
+                        w.say(.Failure, text.view_of().to_vec())
+                        w.say(.Failure, std.bytes.of_str("Error is not recoverable: exiting now"))
+                        w.events.push(.Stop)
+                        return
+                    }
+                }
+                btar.sys.close(fd)
+            }
+            .Name { text, flags, patterns } => w.item(job, b, job.bases[job.base_of[i].to_u64()], text, flags.recursive, patterns),
+        }
+    }
+}
+
+priv fn Walker.item(mut w: Walker, job: Job, b: btar.board.Board, base: Vec<u8>, text: Vec<u8>, recursive: bool, patterns: u64) needs { Files } {
+    let name = text[0..btar.names.trimmed(text)]
+    w.path.clear()
+    let s = Spot { base: 0, cut: 0, dev: 0, ignore: 0, patterns, top: true, recursive }
+    if name.len() == 0 { w.say(.Note, std.bytes.of_str("Substituting `.' for empty member name")) }
+    if name.len() == 0 || name[0] != '/' { w.path.push_bytes(base); s.base = base.len() }
+    if !job.options.absolute_names { s.cut = btar.names.unsafe_prefix(name) }
+    w.path.push_bytes(name)
+    w.told = false
+    w.depth = 0
+    if w.excluded(job, s) { return }
+    let path: Vec<u8> = if name.len() == 0 { [0] } else { btar.sys.cpath(w.path) }
+    w.other(job, b, btar.sys.AT_FDCWD, path, s)
+}
+
+priv fn Walker.excluded(w: Walker, job: Job, s: Spot) -> bool {
+    if s.patterns == 0 { return false }
+    let name = w.shown(s)
+    for i in 0..s.patterns { if job.options.exclude[i].matches(name) { return true } }
+    false
+}
+
+/// Look at each of `entries`, or leave some to others.
+priv fn Walker.entries(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, entries: btar.board.Entries, s: Spot) needs { Files } {
+    let base = w.path.len()
+    let slash = base > 0 && w.path[base - 1] != '/'
+    let i: u64 = 0
+    while i < entries.list.len() {
+        if w.full() { break }
+        let e = entries.list[i]
+        let at = e.at.to_u64()
+        let name = entries.text[at..at + e.len.to_u64() + 1]
+        if slash { w.path.push('/') }
+        w.path.push_bytes(name[0..name.len() - 1])
+        if !w.excluded(job, s) {
+            match e.kind {
+                4 => w.directory(job, b, dir, name, s),
+                8 => w.regular(job, b, dir, name, s),
+                _ => w.other(job, b, dir, name, s),
+            }
+        }
+        w.path.truncate(base)
+        i += 1
+    }
+    if i == entries.list.len() { return }
+    w.flush(b, .None)
+    while i < entries.list.len() {
+        let end = std.num.min<u64>(i + MANY, entries.list.len())
+        let some = btar.board.Entries { text: [], list: Vec.with_capacity(end - i) }
+        while i < end {
+            let e = entries.list[i]
+            let at = some.text.len().to_u32()
+            some.text.push_bytes(entries.text[e.at.to_u64()..e.at.to_u64() + e.len.to_u64() + 1])
+            some.list.push(btar.board.Entry { at, ..e })
+            i += 1
+        }
+        w.parts.push(.Task { task: .Entries { place: w.place(s), entries: some } })
+    }
+}
+
+priv fn Walker.place(w: Walker, s: Spot) -> btar.board.Place {
+    btar.board.Place { path: w.path.clone(), base: s.base, cut: s.cut, dev: s.dev, ignore: s.ignore, patterns: s.patterns }
+}
+
+/// Something that isn't known to be a file or a directory.
+priv fn Walker.other(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, name: [u8], s: Spot) needs { Files } {
+    let st = std.sys.zero_stat()
+    try {
+        let _ = btar.sys.Sys.fstatat(dir, name, mut st, if job.options.dereference { 0 } else { std.os.AT_SYMLINK_NOFOLLOW })?
+    } catch { e => { w.unusable(job, "stat", e, s); return } }
+    match std.sys.stat_mode(st) & 0o170000 {
+        0o040000 => w.directory(job, b, dir, name, s),
+        0o100000 => if job.nowhere { w.special(job, dir, name, s, st, '0') } else { w.regular(job, b, dir, name, s) },
+        0o120000 => w.special(job, dir, name, s, st, '2'),
+        0o020000 | 0o060000 | 0o010000 if job.options.format is .V7 => { let text = w.about(s, "Unknown file type; file ignored"); w.say(.Failure, text) }
+        0o020000 => w.special(job, dir, name, s, st, '3'),
+        0o060000 => w.special(job, dir, name, s, st, '4'),
+        0o010000 => w.special(job, dir, name, s, st, '6'),
+        0o140000 => if job.options.warnings & btar.warnings.FILE_IGNORED != 0 { let text = w.about(s, "socket ignored"); w.say(.Note, text) },
+        _ => { let text = w.about(s, "Unknown file type; file ignored"); w.say(.Failure, text) }
+    }
+}
+
+/// Whether the file is too old to be stored, or is the archive.
+priv fn Walker.unwanted(mut w: Walker, job: Job, s: Spot, st: std.sys.CStat) -> bool needs { Files } {
+    if job.options.newer is .Some(t) {
+        let c = std.sys.stat_ctime(st)
+        let old = btar.sys.mtime(st).before(t) && (job.options.newer_contents || btar.dates.Time { sec: c.sec, nsec: c.nsec }.before(t))
+        if old {
+            if job.options.verbose > 0 && job.options.warnings & btar.warnings.FILE_UNCHANGED != 0 { let text = w.about(s, "file is unchanged; not dumped"); w.say(.Note, text) }
+            return true
+        }
+    }
+    if job.archive is .Some(a) {
+        if a.1 == std.sys.stat_ino(st) && a.0 == std.sys.stat_dev(st) {
+            if job.options.warnings & btar.warnings.IGNORE_ARCHIVE != 0 { let text = w.about(s, "archive cannot contain itself; not dumped"); w.say(.Note, text) }
+            return true
+        }
+    }
+    false
+}
+
+/// A member without contents, or whose contents don't matter.
+priv fn Walker.special(mut w: Walker, job: Job, dir: i32, name: [u8], s: Spot, st: std.sys.CStat, kind: u8) needs { Files } {
+    w.files += 1
+    if w.unwanted(job, s, st) { return }
+    let target: Vec<u8> = []
+    if kind == '2' {
+        target = try { read_link(dir, name)? } catch { e => { w.unusable(job, "readlink", e, s); return } }
+        if job.options.transforms.len() > 0 { target = btar.transform.apply(job.options.transforms, target) { r => r.symlinks } }
+    }
+    let size = if kind == '0' { std.sys.stat_size(st).to_u64() } else { 0 }
+    if !w.member(job, s, st, kind, size, target) { return }
+    let from = w.out.len
+    w.out.push_bytes(w.head.view_of())
+    w.unread += (size + 511) / 512 * 512
+    w.link(job, s, st, kind, size, target, from)
+    if job.options.remove_files { w.remove(false) }
+}
+
+priv fn Walker.remove(mut w: Walker, directory: bool) { w.events.push(.Remove { path: w.path.clone(), directory }) }
+
+priv fn read_link(dir: i32, name: [u8]) -> Vec<u8> needs { btar.sys.Sys } fails { std.os.Errno } {
+    let size: u64 = 256
+    loop {
+        let into = std.Vec.zeroed_u8(size)
+        let got = btar.sys.Sys.readlinkat(dir, name, mut into)?.to_u64()
+        if got < size { into.truncate(got); return into }
+        size *= 4
+    }
+}
+
+priv fn open_directory(dir: i32, name: [u8], follow: bool) -> i32 needs { btar.sys.Sys } fails { std.os.Errno } {
+    let flags = std.os.O_RDONLY | std.os.o_directory() | std.os.O_NONBLOCK | std.os.O_CLOEXEC | (if follow { 0 } else { std.os.o_nofollow() })
+    btar.sys.Sys.openat(dir, name, flags, 0)?
+}
+
+/// Everything in directory `fd`.
+priv fn Walker.read_directory(mut w: Walker, fd: i32) -> btar.board.Entries needs { std.os.Libc } fails { std.os.Errno } {
+    let all = btar.board.Entries { text: [], list: [] }
+    let d = std.os.DirFd.from_raw(fd)
+    let cursor = std.os.DirCursor.new()
+    let failed = try {
+        while cursor.read_chunk(d, mut w.chunk, 32 << 10)? {
+            while cursor.next_in_chunk(w.chunk)? is .Some(e) {
+                let at = all.text.len().to_u32()
+                all.text.push_bytes(w.chunk.view_range(e.name_off, e.name_off + e.name_len + 1))
+                all.list.push(btar.board.Entry { at, len: e.name_len.to_u32(), kind: e.dtype, ino: e.ino })
+            }
+        }
+        Option<std.os.Errno>.None
+    } catch { e => .Some(e) }
+    let _ = d.into_raw()
+    if failed is .Some(e) { fail e }
+    all
+}
+
+priv fn btar.board.Entries.sort(mut all: btar.board.Entries, by: btar.options.Order) {
+    let text = std.mem.take(mut all.text)
+    match by {
+        .None => {}
+        .Name => all.list.sort_unstable_by { (x: btar.board.Entry, y: btar.board.Entry) -> std.Ordering =>
+            std.bytes.cmp(text[x.at.to_u64()..(x.at + x.len).to_u64()], text[y.at.to_u64()..(y.at + y.len).to_u64()])
+        },
+        .Inode => all.list.sort_by { (x: btar.board.Entry, y: btar.board.Entry) -> std.Ordering => x.ino.cmp(y.ino) },
+    }
+    all.text = text
+}
+
+/// A directory, and what is in it.
+priv fn Walker.directory(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, name: [u8], given: Spot) needs { Files } {
+    if w.depth > 0 && (w.depth >= 32 || b.hungry() || w.full()) {
+        w.flush(b, .None)
+        w.parts.push(.Task { task: .Directory { place: w.place(given) } })
+        return
+    }
+    let s = given
+    let fd = try { open_directory(dir, name, job.options.dereference)? } catch { e => { w.unusable(job, "open", e, s); return } }
+    defer btar.sys.close(fd)
+    let st = std.sys.zero_stat()
+    let all = try {
+        let _ = std.os.Libc.fstat(fd, mut st)?
+        if s.recursive { w.read_directory(fd)? } else { btar.board.Entries { text: [], list: [] } }
+    } catch { e => { w.unusable(job, "read", e, s); return } }
+    all.sort(job.options.sort)
+    let len = w.path.len()
+    if w.path[len - 1] != '/' { w.path.push('/') }
+    let ok = w.member(job, s, st, '5', 0, [])
+    if ok {
+        w.out.push_bytes(w.head.view_of())
+        w.announce(job, s, st, '5', 0, [], w.out.len - w.head.len)
+    }
+    w.path.truncate(len)
+    if !ok { return }
+    let dev = std.sys.stat_dev(st)
+    if job.options.one_file_system && !s.top && dev != s.dev {
+        if job.options.warnings & btar.warnings.XDEV != 0 { let text = w.about(s, "file is on a different filesystem; not dumped"); w.say(.Note, text) }
+        return
+    }
+    if job.options.remove_files { w.remove(true) }
+    s.dev = dev
+    s.top = false
+    w.depth += 1
+    w.entries(job, b, fd, all, s)
+    w.depth -= 1
+}
+
+/// A file with contents.
+priv fn Walker.regular(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, name: [u8], s: Spot) needs { Files } {
+    if job.nowhere { w.other(job, b, dir, name, s); return }
+    w.files += 1
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | (if job.options.dereference { 0 } else { std.os.o_nofollow() })
+    let fd = try { btar.sys.Sys.openat(dir, name, flags, 0)? } catch { e => { w.unusable(job, "open", e, s); return } }
+    let handed = false
+    defer if !handed { btar.sys.close(fd) }
+    if w.out.room() < READ + HEADER { w.flush(b, .None) }
+    // The contents go where they belong if the header is as long as the last one.
+    let from = w.out.len
+    let head = std.num.max<u64>(w.head.len, 512)
+    let st = std.sys.zero_stat()
+    let got: u64 = 0
+    try {
+        if job.options.access_time is .Replace { let _ = std.os.Libc.fstat(fd, mut st)? }
+        got = read_some(fd, mut w.out.data[from + head..from + head + READ])?
+        if !(job.options.access_time is .Replace) { let _ = std.os.Libc.fstat(fd, mut st)? }
+    } catch { e => { w.unusable(job, "read", e, s); return } }
+    if std.sys.stat_mode(st) & 0o170000 != 0o100000 { return }
+    if w.unwanted(job, s, st) { return }
+    let size = std.sys.stat_size(st).to_u64()
+    if !w.member(job, s, st, '0', size, []) { return }
+    let changed = false
+    if got == size && std.sys.stat_ctime(st).sec >= job.settled {
+        // It may have been written to while we read it. Now that we know what it was before, once more.
+        try {
+            let _ = btar.sys.Sys.lseek(fd, 0, 0)?
+            got = read_some(fd, mut w.out.data[from + head..from + head + READ])?
+        } catch { e => { w.unusable(job, "read", e, s); return } }
+        changed = altered(fd, st)
+        got = std.num.min<u64>(got, size)
+    }
+    if w.head.len != head { std.slice.copy_within(mut w.out.data, from + w.head.len, from + head, got) }
+    let _ = std.slice.copy_bytes(mut w.out.data[from..from + w.head.len], w.head.view_of())
+    w.out.len = from + w.head.len
+    let several = job.track || std.sys.stat_nlink(st) > 1
+    if got < size && (size > BIG || several) {
+        // The writer does it.
+        w.link(job, s, st, '0', size, [], from)
+        let c = std.sys.stat_ctime(st)
+        handed = true
+        if job.options.remove_files { w.remove(false) }
+        w.flush(b, .Some(btar.board.Contents { fd, size, runs: [btar.board.Run { at: 0, len: size }], shown: w.shown(s).to_vec(), changed: btar.dates.Time { sec: c.sec, nsec: c.nsec } }))
+        return
+    }
+    w.out.len += got
+    if got == size { w.out.pad() }
+    w.link(job, s, st, '0', size, [], from)
+    if got < size { w.rest(job, b, fd, got, size, s); changed = altered(fd, st) }
+    if changed {
+        let text = if job.options.warnings & btar.warnings.FILE_CHANGED != 0 { w.about(s, "file changed as we read it") } else { [] }
+        w.say(.Differs, text)
+    }
+    if job.options.access_time is .Replace {
+        let a = std.sys.stat_atime(st)
+        let _ = btar.sys.Sys.futimens(fd, std.os.FileTimes { access: a, modified: std.os.Timespec { sec: 0, nsec: std.os.UTIME_OMIT } }) ?? 0
+    }
+    if job.options.remove_files { w.remove(false) }
+}
+
+/// Read until `into` is full or the file ends. Files are mostly read in one go, so the end isn't
+/// looked for if the first read comes up short.
+priv fn read_some(fd: i32, mut into: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    loop {
+        let got = try { std.os.Libc.read(fd, mut into)?.to_u64() } catch { e => if e.code == std.os.EINTR { continue } else { fail e } }
+        return got
+    }
+}
+
+/// Whether the file was written to since `st`.
+priv fn altered(fd: i32, st: std.sys.CStat) -> bool needs { std.os.Libc } {
+    let now = std.sys.zero_stat()
+    let _ = std.os.Libc.fstat(fd, mut now) ?? 0
+    let (a, b) = (std.sys.stat_ctime(st), std.sys.stat_ctime(now))
+    a.sec != b.sec || a.nsec != b.nsec || std.sys.stat_size(st) != std.sys.stat_size(now)
+}
+
+/// Read what's left of a file of `size` bytes, of which we have `have`.
+priv fn Walker.rest(mut w: Walker, job: Job, b: btar.board.Board, fd: i32, have: u64, size: u64, s: Spot) needs { Files } {
+    let done = have
+    while done < size {
+        if w.out.room() < 4096 { w.flush(b, .None) }
+        let most = std.num.min<u64>(size - done, w.out.room())
+        let at = w.out.len
+        let got = try { read_some(fd, mut w.out.data[at..at + most])? } catch {
+            e => { w.unusable(job, "read", e, s); 0 }
+        }
+        if got == 0 {
+            let text = if job.options.warnings & btar.warnings.FILE_SHRANK != 0 { w.about(s, "File shrank by ${size - done} bytes; padding with zeros") } else { [] }
+            w.say(.Differs, text)
+            while done < size {
+                if w.out.room() < 4096 { w.flush(b, .None) }
+                let n = std.num.min<u64>(size - done, w.out.room())
+                w.out.push_zeros(n)
+                done += n
+            }
+            break
+        }
+        w.out.len += got
+        done += got
+    }
+    if w.out.room() < 512 { w.flush(b, .None) }
+    w.out.push_zeros((512 - size % 512) % 512)
+}
+
+/// Put the header of the current file in `head`. False if it can't be a member.
+priv fn Walker.member(mut w: Walker, job: Job, s: Spot, st: std.sys.CStat, kind: u8, size: u64, link: [u8]) -> bool needs { Files } {
+    let o = job.options
+    let meta = describe(job, st, kind, size)
+    let u = w.users.find(o, std.sys.stat_uid(st))
+    let g = w.groups.find(o, std.sys.stat_gid(st))
+    meta.uid = w.users.known[u].id
+    meta.gid = w.groups.known[g].id
+    w.head.len = 0
+    let complaint = try {
+        if o.transforms.len() == 0 {
+            job.header.push(mut w.head, meta, btar.header.Names { member: plain(w.path, s), plain: plain(w.path, s), link, user: w.users.known[u].name, group: w.groups.known[g].name }, [])?
+        } else {
+            let member = w.stored(job, s)
+            job.header.push(mut w.head, meta, btar.header.Names { member, plain: plain(w.path, s), link, user: w.users.known[u].name, group: w.groups.known[g].name }, [])?
+        }
+    } catch { btar.header.Refused { why } => { w.say(.Failure, why); return false } }
+    if complaint.len() > 0 { w.say(.Failure, complaint) }
+    true
+}
+
+/// The current name without what could lead elsewhere.
+priv fn plain(path: Vec<u8>, s: Spot) -> [u8] from { path } {
+    if s.base + s.cut < path.len() { return path[s.base + s.cut..path.len()] }
+    if path[path.len() - 1] == '/' { b"./" } else { b"." }
+}
+
+/// The current name as it is in the archive.
+priv fn Walker.stored(w: Walker, job: Job, s: Spot) -> Vec<u8> needs { btar.transform.Regex } {
+    let name = plain(w.path, s)
+    if job.options.transforms.len() == 0 { return name.to_vec() }
+    let directory = name[name.len() - 1] == '/'
+    let out = btar.transform.apply(job.options.transforms, name[0..(if directory { name.len() - 1 } else { name.len() })]) { r => r.members }
+    if directory && (out.len() == 0 || out[out.len() - 1] != '/') { out.push('/') }
+    out
+}
+
+/// What the header says in numbers, except for the owner.
+priv fn describe(job: Job, st: std.sys.CStat, kind: u8, size: u64) -> btar.header.Meta {
+    let o = job.options
+    let (a, c) = (std.sys.stat_atime(st), std.sys.stat_ctime(st))
+    let m = btar.header.Meta {
+        kind, size,
+        mode: std.sys.stat_mode(st).to_u32() & 0o7777,
+        mtime: btar.sys.mtime(st),
+        atime: btar.dates.Time { sec: a.sec, nsec: a.nsec },
+        ctime: btar.dates.Time { sec: c.sec, nsec: c.nsec },
+    }
+    if o.change_mode.len() > 0 { m.mode = btar.modes.apply(o.change_mode, m.mode, kind == '5') & 0o7777 }
+    m.stamp = o.mtime ?? m.mtime
+    if o.mtime is .Some(t) { if !o.clamp_mtime || t.before(m.mtime) { m.mtime = t } }
+    if kind == '3' || kind == '4' {
+        let d = std.sys.stat_rdev(st)
+        m.major = btar.sys.major(d)
+        m.minor = btar.sys.minor(d)
+    }
+    m
+}
+
+/// Log the member whose header and contents start at `from`, and note if it may be a link.
+priv fn Walker.link(mut w: Walker, job: Job, s: Spot, st: std.sys.CStat, kind: u8, size: u64, target: [u8], from: u64) needs { Files } {
+    let o = job.options
+    if o.hard_dereference || (!job.track && std.sys.stat_nlink(st) < 2) {
+        w.announce(job, s, st, kind, size, target, from)
+        return
+    }
+    // What is said about it has to be an event of its own.
+    w.settle()
+    let event = w.events.len()
+    w.announce(job, s, st, kind, size, target, from)
+    w.settle()
+    let after = w.events.len()
+    let meta = describe(job, st, kind, 0)
+    let u = w.users.find(o, std.sys.stat_uid(st))
+    let g = w.groups.find(o, std.sys.stat_gid(st))
+    meta.uid = w.users.known[u].id
+    meta.gid = w.groups.known[g].id
+    meta.kind = '1'
+    let same = plain(w.path, s).to_vec()
+    let member = w.stored(job, s)
+    // What links to it will say, unless it's a link itself.
+    let name = w.shown(s).to_vec()
+    if o.transforms.len() > 0 { name = btar.transform.apply(o.transforms, name) { r => r.hardlinks } }
+    let cut = if o.absolute_names { 0 } else { btar.names.unsafe_prefix(name) }
+    let note: Vec<u8> = if cut > 0 { btar.names.removal(name[0..cut], "hard link targets") } else { [] }
+    let rest = name[cut..name.len()].to_vec()
+    if rest.len() == 0 { note = std.bytes.of_str("Substituting `.' for empty hard link target"); rest = [46] }
+    w.links.push(btar.board.Link {
+        from, to: w.out.len, dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st), count: std.sys.stat_nlink(st), meta, event, after,
+        user: if o.format is .V7 { [] } else { w.users.known[u].name.clone() }, group: if o.format is .V7 { [] } else { w.groups.known[g].name.clone() }, plain: same, member, target: rest, note,
+    })
+}
+
+/// Log the current member.
+priv fn Walker.announce(mut w: Walker, job: Job, s: Spot, st: std.sys.CStat, kind: u8, size: u64, target: [u8], from: u64) needs { Files } {
+    if s.cut > 0 && !w.told {
+        w.told = true
+        w.settle()
+        w.events.push(.Once { text: btar.names.removal(w.path[s.base..s.base + s.cut], "member names") })
+    }
+    if job.options.verbose == 0 { return }
+    let name = if job.options.show_transformed { w.stored(job, s) } else { w.shown(s).to_vec() }
+    if !job.lines {
+        btar.report.Report.push_name(mut w.log, name)
+        w.log.push_byte('\n')
+        return
+    }
+    let o = job.options
+    let u = w.users.find(o, std.sys.stat_uid(st))
+    let g = w.groups.find(o, std.sys.stat_gid(st))
+    let meta = describe(job, st, kind, size)
+    meta.mtime = btar.sys.mtime(st)
+    meta.uid = w.users.known[u].id
+    meta.gid = w.groups.known[g].id
+    w.settle()
+    let nameless = o.format is .V7
+    w.events.push(.Line { line: btar.listing.Line { meta, user: if nameless { [] } else { w.users.known[u].name.clone() }, group: if nameless { [] } else { w.groups.known[g].name.clone() }, name, link: target.to_vec(), block: from / 512 + job.header.before_line(target) } })
+}

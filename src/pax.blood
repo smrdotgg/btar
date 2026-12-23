@@ -1,0 +1,102 @@
+/// What `--pax-option` asks for.
+namespace btar.pax
+
+/// Records that say how the archive is built. Nobody can set or drop them.
+priv const OURS: [str; 14] = [
+    "GNU.dumpdir", "GNU.volume.label", "GNU.volume.size", "GNU.volume.offset", "GNU.volume.filename",
+    "GNU.sparse.name", "GNU.sparse.major", "GNU.sparse.minor", "GNU.sparse.realsize", "GNU.sparse.numblocks",
+    "GNU.sparse.size", "GNU.sparse.offset", "GNU.sparse.numbytes", "GNU.sparse.map",
+]
+
+/// How patterns apply to keywords.
+priv fn keyword_flags() -> btar.glob.Flags { btar.glob.Flags { wildcards: true, anchored: true, slash: true, recursive: false } }
+
+/// Changes to pax headers.
+pub struct Rules {
+    pub delete: Vec<Vec<u8>> = []
+    /// For the header of the whole archive.
+    pub global: Vec<(Vec<u8>, Vec<u8>)> = []
+    /// For the header of each member.
+    pub each: Vec<(Vec<u8>, Vec<u8>)> = []
+    pub name: Vec<u8> = []
+    pub global_name: Vec<u8> = []
+    pub mtime: Option<btar.dates.Time> = .None
+    pub global_mtime: Option<btar.dates.Time> = .None
+}
+
+/// Whether the user would have records with `key` left out, or say something else.
+pub fn Rules.drops(r: Rules, key: [u8]) -> bool {
+    for e in r.each { if std.bytes.eq(e.0, key) { return true } }
+    for d in r.delete { if btar.glob.glob(d, key, keyword_flags()) { return true } }
+    false
+}
+
+/// What is wrong with an option.
+pub struct Bad { pub why: Vec<u8> }
+
+/// Take in a list of keywords, separated by commas.
+pub fn parse(text: [u8], now: btar.dates.Time, mut r: Rules) needs { btar.report.Report, btar.sys.Sys } fails { Bad } {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), ',')
+        if end > at { one(text[at..end], now, mut r)? }
+        at = end + 1
+    }
+}
+
+priv fn one(text: [u8], now: btar.dates.Time, mut r: Rules) needs { btar.report.Report, btar.sys.Sys } fails { Bad } {
+    let eq = std.bytes.find_byte(text, 0, text.len(), '=')
+    if eq == text.len() { fail bad("Keyword ", text, " is unknown or not yet implemented", false) }
+    if eq == 0 { fail bad("Malformed pax option: ", text, "", true) }
+    let each = text[eq - 1] == ':'
+    let key = text[0..(if each { eq - 1 } else { eq })]
+    let from = eq + 1
+    while from < text.len() && (text[from] == ' ' || text[from] == 9) { from += 1 }
+    let value = value_of(text[from..text.len()], now)
+    if std.bytes.eq(key, b"delete") {
+        for k in OURS { if btar.glob.glob(value, k, keyword_flags()) { fail bad("Pattern ", value, " cannot be used", true) } }
+        r.delete.push(value)
+    } else if std.bytes.eq(key, b"exthdr.name") {
+        r.name = value
+    } else if std.bytes.eq(key, b"globexthdr.name") {
+        r.global_name = value
+    } else if std.bytes.eq(key, b"exthdr.mtime") {
+        r.mtime = seconds(value)
+    } else if std.bytes.eq(key, b"globexthdr.mtime") {
+        r.global_mtime = seconds(value)
+    } else {
+        for k in OURS { if std.bytes.eq(k, key) { fail bad("Keyword ", key, " cannot be overridden", false) } }
+        if each { r.each.push((key.to_vec(), value)) } else { r.global.push((key.to_vec(), value)) }
+    }
+}
+
+priv fn bad(before: str, what: [u8], after: str, quoted: bool) -> Bad needs { btar.report.Report } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(before)
+    if quoted { btar.report.Report.push_quoted(mut out, what) } else { out.push_bytes(what) }
+    out.push_str(after)
+    Bad { why: out.view_of().to_vec() }
+}
+
+/// The value itself, or the time that is in braces.
+priv fn value_of(v: [u8], now: btar.dates.Time) -> Vec<u8> needs { btar.report.Report, btar.sys.Sys } {
+    if v.len() < 2 || v[0] != '{' || v[v.len() - 1] != '}' { return v.to_vec() }
+    let date = v[1..v.len() - 1]
+    if btar.dates.parse(date, now) is .Some(t) { return std.bytes.of_str(btar.header.time_text(t)) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Substituting ")
+    btar.dates.push_time(mut out, btar.dates.Time { sec: 0 }, false, false)
+    out.push_str(" for unknown date format ")
+    btar.report.Report.push_quoted(mut out, date)
+    btar.report.note(out.view_of())
+    v.to_vec()
+}
+
+priv fn seconds(v: Vec<u8>) -> Option<btar.dates.Time> needs { btar.report.Report } {
+    let n: i64 = 0
+    let ok = v.len() > 0 && v.len() < 19
+    for c in v { if c >= '0' && c <= '9' { n = n * 10 + (c - '0').to_i64() } else { ok = false; break } }
+    if ok { return .Some(btar.dates.Time { sec: n }) }
+    btar.report.failure(b"Time stamp is out of allowed range")
+    .None
+}

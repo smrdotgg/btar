@@ -221,6 +221,9 @@ priv struct Parser {
     /// Options for what follows them, given since the last name, as they are shown.
     dangling: Vec<Vec<u8>>
     names: u64
+    /// Times that were put in words: the option, the words, and what they mean.
+    times: Vec<(str, Vec<u8>, btar.dates.Time)>
+    pax_given: bool
     /// Whether there was a list of names, even an empty one.
     listed: bool
     /// Lists being read, to notice one that includes itself.
@@ -262,12 +265,10 @@ priv fn misspelt(why: [u8]) -> btar.report.Stop needs { btar.report.Report } {
 pub fn parse(args: Vec<std.bytes.Bytes>, more: Option<Vec<u8>>) -> Parsed needs { btar.report.Report, btar.sys.Sys, std.sys.Clock, std.os.Libc, btar.transform.Regex } fails { btar.report.Stop } {
     let words: Vec<Vec<u8>> = []
     if more is .Some(m) { split(m, mut words)? }
-    let first = true
     for i in 0..args.len() {
         let a = args[i].view_of()
         if i == 0 && a.len() > 0 && a[0] != '-' {
             old_style(args, mut words)?
-            first = false
             // The letters' arguments have been taken from what followed them.
             break
         }
@@ -276,7 +277,7 @@ pub fn parse(args: Vec<std.bytes.Bytes>, more: Option<Vec<u8>>) -> Parsed needs 
     let wall = std.time.wall_ns()
     let p = Parser {
         o: btar.options.Options {}, matching: Matching {}, nul: false, verbatim: false, unquote: true,
-        dangling: [], names: 0, listed: false, lists: [], now: btar.dates.Time { sec: wall / 1_000_000_000, nsec: wall % 1_000_000_000 },
+        dangling: [], names: 0, times: [], pax_given: false, listed: false, lists: [], now: btar.dates.Time { sec: wall / 1_000_000_000, nsec: wall % 1_000_000_000 },
         warnings_on: 0, warnings_off: 0, keep_old: false, skip_old: false, o_given: false, one_top_level: false,
     }
     if p.words(words, .None)? is .Some(t) { return .Text(move t) }
@@ -407,7 +408,7 @@ priv fn Parser.words(mut p: Parser, words: Vec<Vec<u8>>, list: Option<(Vec<u8>, 
 priv fn Parser.name(mut p: Parser, raw: Vec<u8>) {
     p.dangling.clear()
     p.names += 1
-    p.o.items.push(.Name { text: if p.unquote { btar.quote.unquote(raw) } else { raw.clone() }, flags: p.matching.inclusion() })
+    p.o.items.push(.Name { text: if p.unquote { btar.quote.unquote(raw) } else { raw.clone() }, flags: p.matching.inclusion(), patterns: p.o.exclude.len() })
 }
 
 priv fn quoted(before: str, name: [u8], after: str) -> std.bytes.Bytes needs { btar.report.Report } {
@@ -527,17 +528,16 @@ priv fn quoted_none(shown: str) -> std.bytes.Bytes {
 }
 
 /// A time, or that of a file if the text starts like a path.
-priv fn Parser.time(mut p: Parser, v: Vec<u8>, contents: bool) -> btar.dates.Time needs { btar.report.Report, btar.sys.Sys } fails { btar.report.Stop } {
+priv fn Parser.time(mut p: Parser, option: str, v: Vec<u8>) -> btar.dates.Time needs { btar.report.Report, btar.sys.Sys } fails { btar.report.Stop } {
     if v.len() > 0 && (v[0] == '/' || v[0] == '.') {
         let st = std.sys.zero_stat()
         let found = try { let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, btar.sys.cpath(v), mut st, 0)?; true } catch {
             e => { btar.report.cannot("stat", v, e); false }
         }
         if !found { fail usage(b"Date sample file not found") }
-        let _ = contents
         return btar.sys.mtime(st)
     }
-    if btar.dates.parse(v, p.now) is .Some(t) { return t }
+    if btar.dates.parse(v, p.now) is .Some(t) { p.times.push((option.clone(), v.clone(), t)); return t }
     btar.report.note(quoted("Substituting -9223372036854775807 for unknown date format ", v, "").view_of())
     btar.dates.Time { sec: std.i64.MIN + 1 }
 }
@@ -619,21 +619,31 @@ priv fn Parser.files_from(mut p: Parser, path: Vec<u8>) needs { btar.report.Repo
     p.lists.push(path.clone())
     let nul = p.nul
     let before = p.names
-    if !nul && std.bytes.count_byte(data, 0) > 0 {
-        if p.o.warnings & btar.warnings.FILENAME_WITH_NULS != 0 { btar.report.note("${text(path)}: file name read contains nul character") }
-        nul = true
-    }
     let verbatim = p.verbatim || nul
     let unquote = p.unquote
     if nul { p.unquote = false }
     let n: u64 = 0
-    for line in lines(data, if nul { 0 } else { 10 }) {
+    let at: u64 = 0
+    while at < data.len() {
+        let end: u8 = if nul { 0 } else { 10 }
+        let to = std.bytes.find_byte(data, at, data.len(), end)
+        if !nul && std.bytes.find_byte(data, at, to, 0) < to {
+            if p.o.warnings & btar.warnings.FILENAME_WITH_NULS != 0 { btar.report.note("${text(path)}: file name read contains nul character") }
+            nul = true
+            verbatim = true
+            p.unquote = false
+            continue
+        }
+        let line = data[at..to].to_vec()
+        at = to + 1
         n += 1
         if line.len() == 0 { continue }
-        if verbatim || line[0] != '-' { p.name(line); continue }
+        let from: u64 = 0
+        while from < line.len() && (line[from] == ' ' || (line[from] >= 9 && line[from] <= 13)) { from += 1 }
+        if verbatim || from == line.len() || line[from] != '-' { p.name(line); continue }
         // An option, and its argument if there is one.
         let words: Vec<Vec<u8>> = []
-        split(line, mut words)?
+        split(line[from..line.len()].to_vec(), mut words)?
         let row: Option<u64> = .None
         if words[0].len() > 2 && words[0][1] == '-' {
             let eq = std.bytes.find_byte(words[0], 2, words[0].len(), '=')
@@ -651,7 +661,9 @@ priv fn Parser.files_from(mut p: Parser, path: Vec<u8>) needs { btar.report.Repo
                 _ => false,
             }
         } else { false }
-        if !known || words.len() > 2 { btar.report.failure("${text(path)}:$n: unrecognized option"); continue }
+        let alone = if row is .Some(r) { !(ROWS[r].takes is .Value) || words[0].len() > 2 && (words[0][1] != '-' || std.bytes.count_byte(words[0], '=') > 0) } else { true }
+        if !known || (!alone && words.len() < 2) { btar.report.failure("${text(path)}:$n: unrecognized option"); continue }
+        if words.len() > (if alone { 1 } else { 2 }) { fail btar.report.fatal(b"unhandled positional option 0") }
         // The rest of the line is the argument, spaces and all.
         let _ = p.words(words, .Some((path.clone(), n)))?
     }
@@ -681,7 +693,7 @@ priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: s
         "test-label" => p.set_mode(.TestLabel)?,
 
         // Which files.
-        "add-file" => { p.dangling.clear(); p.names += 1; p.o.items.push(.Name { text: v, flags: p.matching.inclusion() }) }
+        "add-file" => { p.dangling.clear(); p.names += 1; p.o.items.push(.Name { text: v, flags: p.matching.inclusion(), patterns: p.o.exclude.len() }) }
         "directory" => { p.dangle(shown, given); p.o.items.push(.Directory(v)) }
         "files-from" => p.files_from(v)?,
         "exclude" => { p.dangle("--exclude", given); p.exclude(v, p.matching.exclusion()) }
@@ -736,7 +748,7 @@ priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: s
         "one-file-system" => p.o.one_file_system = true,
         "newer" | "newer-mtime" => {
             if p.o.newer.is_some() { fail usage(b"More than one threshold date") }
-            p.o.newer = .Some(p.time(v, false)?)
+            p.o.newer = .Some(p.time(if name == "newer" { "--after-date" } else { "--newer-mtime" }, v)?)
             p.o.newer_contents = name == "newer-mtime"
         }
 
@@ -784,7 +796,10 @@ priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: s
         "posix" => p.o.format = .Pax,
         "old-archive" => p.o.format = .V7,
         "o" => p.o_given = true,
-        "pax-option" => p.o.pax.push(v),
+        "pax-option" => {
+            p.pax_given = true
+            try { btar.pax.parse(v, p.now, mut p.o.pax)? } catch { b => fail usage(b.why) }
+        }
         "auto-compress" => p.o.auto_compress = true,
         "no-auto-compress" => p.o.auto_compress = false,
         "use-compress-program" => p.set_coding(.Other, v)?,
@@ -833,7 +848,7 @@ priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: s
             let .Some(changes) = btar.modes.parse(v, mask) else { fail btar.report.fatal(b"Invalid mode given on option") }
             p.o.change_mode = changes
         }
-        "mtime" => p.o.mtime = .Some(p.time(v, true)?),
+        "mtime" => p.o.mtime = .Some(p.time("--mtime", v)?),
         "clamp-mtime" => p.o.clamp_mtime = true,
         "numeric-owner" => p.o.numeric_owner = true,
         "absolute-names" => p.o.absolute_names = true,
@@ -947,7 +962,7 @@ priv fn Parser.tag(mut p: Parser, name: [u8], rule: btar.options.TagRule, cache:
 }
 
 /// What can only be judged with every option known.
-priv fn Parser.finish(mut p: Parser) needs { btar.report.Report } fails { btar.report.Stop } {
+priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys } fails { btar.report.Stop } {
     let m = p.o.mode
     if m is .None {
         fail usage(b"You must specify one of the '-Acdtrux', '--delete' or '--test-label' options")
@@ -977,14 +992,23 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report } fails { btar.r
         if m is .Append | .Update | .Delete { fail usage(b"Cannot update compressed archives") }
         if m is .Concatenate { fail usage(b"Cannot concatenate compressed archives") }
     }
-    if p.o.pax.len() > 0 && !(p.o.format is .Pax | .Default) && writes { fail usage(b"--pax-option can be used only on POSIX archives") }
+    if p.pax_given && !(p.o.format is .Pax | .Default) && writes { fail usage(b"--pax-option can be used only on POSIX archives") }
     if p.o.format is .Default {
-        let more = p.o.pax.len() > 0 || (p.o.acls ?? false) || (p.o.selinux ?? false) || (p.o.xattrs ?? false)
+        let more = p.pax_given || (p.o.acls ?? false) || (p.o.selinux ?? false) || (p.o.xattrs ?? false)
         if more { p.o.format = .Pax }
+    }
+    if m is .Create && p.o.label.is_some() && p.o.format is .V7 | .Ustar {
+        fail usage(b"GNU features wanted on incompatible archive format")
     }
     if p.o.multi_volume && p.o.tape_length > 0 && p.o.tape_length < p.o.blocking * 512 { fail usage(b"Volume length cannot be less than record size") }
     if m is .Create && p.names == 0 && !p.listed && p.o.snapshot.is_none() {
         fail usage(b"Cowardly refusing to create an empty archive")
+    }
+    if !(m is .Create | .Append | .Update) {
+        // There, patterns apply wherever they are given.
+        for item in move std.mem.take(mut p.o.items) {
+            p.o.items.push(match item { .Name { text, flags, .. } => .Name { text, flags, patterns: p.o.exclude.len() }, .Directory { path } => .Directory { path } })
+        }
     }
     if m is .Append | .Update | .Concatenate {
         for a in p.o.archives { if a.len() == 1 && a[0] == '-' { fail usage(b"Options '-Aru' are incompatible with '-f -'") } }
@@ -993,6 +1017,20 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report } fails { btar.r
         btar.report.failure(b"The following options were used after non-option arguments.  These options are positional and affect only arguments that follow them.  Please, rearrange them properly.")
         for d in p.dangling { btar.report.failure(d) }
     }
+    if p.o.verbose > 0 {
+        let i = p.times.len()
+        while i > 0 { i -= 1; note_time(p.times[i].0, p.times[i].1, p.times[i].2, p.o.utc) }
+    }
+}
+
+/// Say how a time was understood.
+priv fn note_time(option: str, words: Vec<u8>, t: btar.dates.Time, utc: bool) needs { btar.report.Report, btar.sys.Sys } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Option $option: Treating date '")
+    out.push_bytes(words)
+    out.push_str("' as ")
+    btar.dates.push_time(mut out, t, true, utc)
+    btar.report.note(out.view_of())
 }
 
 priv fn letter(m: btar.options.Mode) -> str {

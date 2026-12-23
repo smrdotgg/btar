@@ -1,0 +1,75 @@
+/// Names of files as they are in archives.
+namespace btar.names
+
+/// How much of the front of `name` could lead out of the directory it's extracted in: all up to
+/// the last `..`, and slashes.
+pub fn unsafe_prefix(name: [u8]) -> u64 {
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < name.len() {
+        let end = std.bytes.find_byte(name, i, name.len(), '/')
+        if end - i == 2 && name[i] == '.' && name[i + 1] == '.' { cut = end }
+        i = end + 1
+    }
+    while cut < name.len() && name[cut] == '/' { cut += 1 }
+    cut
+}
+
+/// The length of `name` without the slashes at its end. One that is all of it stays.
+pub fn trimmed(name: [u8]) -> u64 {
+    let n = name.len()
+    while n > 1 && name[n - 1] == '/' { n -= 1 }
+    n
+}
+
+/// `Removing leading PREFIX from WHAT`.
+pub fn removal(prefix: [u8], what: str) -> Vec<u8> needs { btar.report.Report } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Removing leading `")
+    btar.report.Report.push_name(mut out, prefix)
+    out.push_str("' from $what")
+    out.view_of().to_vec()
+}
+
+/// Whether some name could lead to a file that another leads to as well, going by the names alone.
+/// If none can, no file is met twice unless it has two links. Names that are cut are something to
+/// speak of when there are several, so those count too.
+pub fn overlap(items: Vec<btar.options.Item>) -> bool {
+    let all: Vec<Vec<u8>> = []
+    for item in items {
+        match item {
+            .Directory { .. } => return true,
+            .Name { text, .. } => {
+                if text.len() > 0 && text[0] == '/' { return items.len() > 1 }
+                let plain: Vec<u8> = []
+                let i: u64 = 0
+                while i < text.len() {
+                    let end = std.bytes.find_byte(text, i, text.len(), '/')
+                    let part = text[i..end]
+                    i = end + 1
+                    if part.len() == 0 || std.bytes.eq(part, b".") { continue }
+                    if std.bytes.eq(part, b"..") { return true }
+                    plain.push_bytes(part)
+                    plain.push('/')
+                }
+                all.push(plain)
+            }
+        }
+    }
+    if all.len() < 2 { return false }
+    all.sort_by { (a: Vec<u8>, b: Vec<u8>) -> std.Ordering => std.bytes.cmp(a, b) }
+    for i in 1..all.len() { if std.bytes.starts_with(all[i], all[i - 1]) { return true } }
+    false
+}
+
+test "unsafe prefixes" {
+    assert unsafe_prefix(b"a/b") == 0
+    assert unsafe_prefix(b"/a/b") == 1
+    assert unsafe_prefix(b"//a") == 2
+    assert unsafe_prefix(b"a/../b") == 5
+    assert unsafe_prefix(b"..") == 2
+    assert unsafe_prefix(b"..a/b..") == 0
+    assert unsafe_prefix(b"a/..//b") == 6
+    assert trimmed(b"a//") == 1
+    assert trimmed(b"//") == 1
+}

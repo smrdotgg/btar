@@ -26,7 +26,8 @@ pub enum Backup { None, Simple, Existing, Numbered }
 
 /// A file, member or directory from the command line or a list, in the order given.
 pub enum Item {
-    Name { text: Vec<u8>, flags: btar.glob.Flags }
+    /// The first `patterns` patterns to exclude apply to it.
+    Name { text: Vec<u8>, flags: btar.glob.Flags, patterns: u64 }
     Directory { path: Vec<u8> }
 }
 
@@ -126,7 +127,7 @@ pub struct Options {
     pub clamp_mtime: bool = false
     pub numeric_owner: bool = false
     pub absolute_names: bool = false
-    pub pax: Vec<Vec<u8>> = []
+    pub pax: btar.pax.Rules = btar.pax.Rules {}
     pub check_links: bool = false
     pub transforms: Vec<btar.transform.Rule> = []
     pub show_transformed: bool = false

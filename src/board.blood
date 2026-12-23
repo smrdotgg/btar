@@ -1,0 +1,373 @@
+/// Work that is done in any order while its results keep their places in the archive.
+///
+/// The board is a list in the order of the archive. A task turns into what it found, which may
+/// be pieces of the archive, more tasks, or some of each. Workers take the first task that nobody
+/// works on, and the writer takes pieces from the front.
+namespace btar.board
+
+/// A directory, by its name and what follows from where it is.
+pub struct Place {
+    /// The name to open it by, with no slash at its end.
+    pub path: Vec<u8>
+    /// How much of `path` is there because of `--directory` only.
+    pub base: u64
+    /// How much of the name after `base` is left out of the archive.
+    pub cut: u64
+    /// The file system its parent is on.
+    pub dev: u64
+    /// Which set of patterns from ignore files applies here. Zero for none.
+    pub ignore: u64
+    /// How many of the patterns to exclude apply here.
+    pub patterns: u64
+}
+
+@derive(Copy)
+pub struct Entry {
+    /// Where the name starts in `Entries.text`. A NUL ends it.
+    pub at: u32
+    pub len: u32
+    pub kind: u8
+    pub ino: u64
+}
+
+/// What is in a directory.
+pub struct Entries {
+    pub text: Vec<u8>
+    pub list: Vec<Entry>
+}
+
+pub enum Task {
+    /// Items `from..to` of the command line.
+    Items { from: u64, to: u64 }
+    Directory { place: Place }
+    /// Some of what is in a directory.
+    Entries { place: Place, entries: Entries }
+}
+
+/// Something to be said, or done, when its turn comes.
+pub enum Event {
+    Say { kind: btar.report.Kind, text: Vec<u8> }
+    /// Names for the listing.
+    Log { text: Vec<u8> }
+    /// Something that is said once however often it comes up.
+    Once { text: Vec<u8> }
+    /// A line for the listing which depends on the lines before it. `block` counts from the start
+    /// of the piece.
+    Line { line: btar.listing.Line }
+    /// Delete this once the archive is complete.
+    Remove { path: Vec<u8>, directory: bool }
+    /// There's no point in going on.
+    Stop
+}
+
+/// A member that is stored as a link if the same file came up before.
+pub struct Link {
+    /// Where it is in the piece's data.
+    pub from: u64
+    pub to: u64
+    pub dev: u64
+    pub ino: u64
+    pub count: u64
+    pub meta: btar.header.Meta
+    pub user: Vec<u8>
+    pub group: Vec<u8>
+    /// Its name in the archive, before and after `--transform`.
+    pub plain: Vec<u8>
+    pub member: Vec<u8>
+    /// What links to it will say.
+    pub target: Vec<u8>
+    /// What to say if it's the first.
+    pub note: Vec<u8>
+    /// Which of the events are about it.
+    pub event: u64
+    pub after: u64
+}
+
+@derive(Copy)
+pub struct Run { pub at: u64, pub len: u64 }
+
+/// Contents that the writer copies itself, after the data of the piece.
+pub struct Contents {
+    pub fd: i32
+    pub size: u64
+    pub runs: Vec<Run>
+    pub shown: Vec<u8>
+    pub changed: btar.dates.Time
+}
+
+/// Part of the archive.
+pub struct Piece {
+    pub data: btar.buffer.Buffer
+    pub links: Vec<Link>
+    pub events: Vec<Event>
+    pub contents: Option<Contents>
+    /// Bytes that would be here, had they been worth reading.
+    pub unread: u64
+}
+
+pub enum Part {
+    Piece { piece: Piece }
+    Task { task: Task }
+}
+
+@derive(Copy, Eq)
+priv enum State { Pending, Running, Done }
+
+const NONE: u32 = 0xffff_ffff
+
+priv struct Node {
+    state: State
+    part: Option<Part>
+    /// What comes after it in the archive.
+    next: u32
+    /// Its neighbours among the nodes that aren't done.
+    before: u32
+    after: u32
+}
+
+priv struct Nodes {
+    nodes: Vec<Node>
+    free: Vec<u32>
+    first: u32
+    /// The first node that isn't done.
+    active: u32
+    pending: u64
+    /// Bytes in finished pieces.
+    held: u64
+    sleepers: u64
+    writer_waits: bool
+    closed: bool
+    spare: Vec<btar.buffer.Buffer>
+}
+
+pub linear struct Board {
+    priv all: std.sync.Mutex<Nodes>
+    priv work: std.sync.Semaphore
+    priv ready: std.sync.Semaphore
+    /// About how many tasks nobody has taken yet.
+    priv waiting: std.sync.Atomic<u64>
+    priv workers: std.sync.Atomic<u64>
+    priv budget: u64
+}
+
+/// What the writer has to do next.
+pub enum Next {
+    Pieces { pieces: Vec<Piece> }
+    Task { task: Task, id: u32 }
+    End
+}
+
+pub fn Board.new(move first: Vec<Part>, budget: u64) -> Board {
+    let s = Nodes { nodes: [], free: [], first: NONE, active: NONE, pending: 0, held: 0, sleepers: 0, writer_waits: false, closed: false, spare: [] }
+    let last = NONE
+    let top = NONE
+    for part in move first {
+        let i = s.add(part)
+        if last == NONE { s.first = i } else { s.nodes[last.to_u64()].next = i }
+        last = i
+        if !(s.nodes[i.to_u64()].state is .Done) {
+            s.nodes[i.to_u64()].before = top
+            if top == NONE { s.active = i } else { s.nodes[top.to_u64()].after = i }
+            top = i
+        }
+    }
+    let waiting = s.pending
+    Board {
+        all: std.sync.Mutex.new(move s),
+        work: std.sync.Semaphore.new(0),
+        ready: std.sync.Semaphore.new(0),
+        waiting: std.sync.Atomic.new(waiting),
+        workers: std.sync.Atomic.new(0u64),
+        budget,
+    }
+}
+
+pub fn Board.release(move b: Board) {
+    let Board { all, work: _, ready: _, waiting: _, workers: _, budget: _ } = move b
+    let _ = all.into_inner()
+}
+
+/// About how many tasks nobody has taken yet.
+@inline
+pub fn Board.waiting(b: Board) -> u64 { b.waiting.load(.Relaxed) }
+
+/// Whether workers may soon have nothing to do.
+@inline
+pub fn Board.hungry(b: Board) -> bool { b.waiting.load(.Relaxed) < b.workers.load(.Relaxed) }
+
+/// Say how many workers there are, now that they start.
+pub fn Board.staff(b: Board, workers: u64) { b.workers.store(workers, .Relaxed) }
+
+/// Put `part` in a node that is in no list yet.
+priv fn Nodes.add(mut s: Nodes, move part: Part) -> u32 {
+    let state: State = match part {
+        .Piece { piece } => { s.held += piece.data.len; .Done }
+        .Task { .. } => { s.pending += 1; .Pending }
+    }
+    let node = Node { state, part: .Some(part), next: NONE, before: NONE, after: NONE }
+    let i = s.free.pop() ?? NONE
+    if i != NONE { s.nodes[i.to_u64()] = node; return i }
+    s.nodes.push(node)
+    (s.nodes.len() - 1).to_u32()
+}
+
+/// The first task to be done, if there is one.
+priv fn Nodes.take(mut s: Nodes) -> Option<(u32, Task)> {
+    let i = s.active
+    while i != NONE {
+        if s.nodes[i.to_u64()].state is .Pending { return s.begin(i) }
+        i = s.nodes[i.to_u64()].after
+    }
+    .None
+}
+
+priv fn Nodes.begin(mut s: Nodes, i: u32) -> Option<(u32, Task)> {
+    s.nodes[i.to_u64()].state = .Running
+    s.pending -= 1
+    let part = s.nodes[i.to_u64()].part.take()
+    if part is .Some(.Task { task }) { .Some((i, task)) } else { .None }
+}
+
+/// The next task for a worker, or nothing when the work is over.
+pub fn Board.take(b: Board) -> Option<(u32, Task)> {
+    loop {
+        let (got, closed) = b.all.with { mut s =>
+            if s.closed { return (Option<(u32, Task)>.None, true) }
+            let got: Option<(u32, Task)> = if s.held < b.budget && s.pending > 0 { s.take() } else { .None }
+            if got is .None { s.sleepers += 1 }
+            b.waiting.store(s.pending, .Relaxed)
+            (got, false)
+        }
+        if closed || got is .Some(_) { return got }
+        b.work.acquire(1)
+    }
+}
+
+/// Put what task `id` found in its place.
+pub fn Board.finish(b: Board, id: u32, move parts: Vec<Part>) {
+    let given: Option<Vec<Part>> = .Some(move parts)
+    let (wake, ready) = b.all.with { mut s =>
+        s.replace(id, given.take() ?? [])
+        b.waiting.store(s.pending, .Relaxed)
+        let wake = if s.held < b.budget { std.num.min<u64>(s.sleepers, s.pending) } else { 0 }
+        s.sleepers -= wake
+        let ready = s.writer_waits && s.first != NONE && !(s.nodes[s.first.to_u64()].state is .Running)
+        if ready { s.writer_waits = false }
+        (wake, ready)
+    }
+    if ready { b.ready.release(1) }
+    if wake > 0 { b.work.release(wake) }
+}
+
+priv fn Nodes.replace(mut s: Nodes, id: u32, move parts: Vec<Part>) {
+    let at = id.to_u64()
+    let next = s.nodes[at].next
+    // The neighbours that tasks among the parts will have.
+    let before = s.nodes[at].before
+    let after = s.nodes[at].after
+    let last = NONE
+    for part in move parts {
+        let i = id
+        if last == NONE {
+            // The first part takes over the node itself.
+            let state: State = match part {
+                .Piece { piece } => { s.held += piece.data.len; .Done }
+                .Task { .. } => { s.pending += 1; .Pending }
+            }
+            s.nodes[at].state = state
+            s.nodes[at].part = .Some(part)
+        } else {
+            i = s.add(part)
+            s.nodes[last.to_u64()].next = i
+        }
+        last = i
+        if s.nodes[i.to_u64()].state is .Pending {
+            s.nodes[i.to_u64()].before = before
+            if before == NONE { s.active = i } else { s.nodes[before.to_u64()].after = i }
+            before = i
+        }
+    }
+    if last == NONE {
+        s.nodes[at].state = .Done
+        last = id
+    }
+    s.nodes[last.to_u64()].next = next
+    if before == NONE { s.active = after } else { s.nodes[before.to_u64()].after = after }
+    if after != NONE { s.nodes[after.to_u64()].before = before }
+}
+
+/// Wait for something at the front, and take as much as is there, up to about `most` bytes.
+pub fn Board.next(b: Board, most: u64) -> Next {
+    loop {
+        let (next, wake) = b.all.with { mut s =>
+            let next = s.front(most)
+            let wake: u64 = 0
+            if next is .None { s.writer_waits = true }
+            if s.held < b.budget && s.sleepers > 0 {
+                wake = std.num.min<u64>(s.sleepers, s.pending)
+                s.sleepers -= wake
+            }
+            (next, wake)
+        }
+        if wake > 0 { b.work.release(wake) }
+        if next is .Some(n) { return n }
+        b.ready.acquire(1)
+    }
+}
+
+priv fn Nodes.front(mut s: Nodes, most: u64) -> Option<Next> {
+    let pieces: Vec<Piece> = []
+    let bytes: u64 = 0
+    let ended = false
+    while bytes < most {
+        let i = s.first
+        if i == NONE { ended = true; break }
+        let at = i.to_u64()
+        match s.nodes[at].state {
+            .Done => {
+                let part = s.nodes[at].part.take()
+                s.first = s.nodes[at].next
+                s.free.push(i)
+                if part is .Some(.Piece { piece }) {
+                    bytes += piece.data.len
+                    s.held -= piece.data.len
+                    let last = piece.contents is .Some(_)
+                    pieces.push(piece)
+                    if last { break }
+                }
+            }
+            .Pending => {
+                if pieces.len() > 0 { break }
+                if s.begin(i) is .Some(got) { return .Some(.Task { task: got.1, id: got.0 }) }
+            }
+            .Running => break,
+        }
+    }
+    if pieces.len() > 0 { return .Some(.Pieces { pieces }) }
+    if ended { return .Some(.End) }
+    .None
+}
+
+/// Send the workers home.
+pub fn Board.close(b: Board) {
+    let sleepers = b.all.with { mut s =>
+        s.closed = true
+        let n = s.sleepers
+        s.sleepers = 0
+        n
+    }
+    b.work.release(sleepers)
+}
+
+/// A buffer to fill, used before if possible.
+pub fn Board.buffer(b: Board, size: u64) -> btar.buffer.Buffer {
+    let old = b.all.with { mut s => s.spare.pop() ?? btar.buffer.Buffer { data: [], len: 0 } }
+    old.len = 0
+    if old.data.len() < size { btar.buffer.Buffer.new(size) } else { old }
+}
+
+/// Take a buffer back, once its bytes are written.
+pub fn Board.give_back(b: Board, move old: btar.buffer.Buffer) {
+    let given: Option<btar.buffer.Buffer> = .Some(move old)
+    b.all.with { mut s => if given.take() is .Some(old) { s.spare.push(old) } }
+}

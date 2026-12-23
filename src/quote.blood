@@ -62,7 +62,7 @@ pub fn Quoting.push(q: Quoting, mut out: std.bytes.Bytes, name: [u8]) needs { bt
 
 /// How many bytes from `at` make up one printable character, or 0.
 priv fn printable(name: [u8], at: u64) -> u64 needs { btar.sys.Sys } {
-    let d = try { std.bytes.decode_utf8_at(name, at)? } catch { _ => return 0 }
+    let d = try { std.bytes.decode_utf8_at(name, at)? } catch { std.Malformed { .. } => return 0 }
     if btar.sys.Sys.iswprint(d.c) != 0 { d.len } else { 0 }
 }
 

@@ -24,10 +24,13 @@ pub shareable extern service Sys {
     fn pwrite(fd: i32, bytes: [u8], offset: i64) -> i64 fails { std.os.Errno } = "pwrite";
     fn ftruncate(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate";
     fn umask(mask: u32) -> u32 = "umask";
+    fn getpid() -> u32 = "getpid";
     fn geteuid() -> u32 = "geteuid";
     fn getegid() -> u32 = "getegid";
     fn isatty(fd: i32) -> i32 = "isatty";
     @target(os: "linux") fn sendfile(to: i32, from: i32, @ptr offset: Option<[i64]>, count: std.ffi.CSize) -> i64 fails { std.os.Errno } = "sendfile";
+    fn writev(fd: i32, @ptr spans: [Span], count: i32) -> i64 fails { std.os.Errno } = "writev";
+    fn memchr(@ptr bytes: [u8], c: i32, count: u64) -> u64 = "memchr";
     fn strncpy(@ptr mut into: [u8], from: u64, most: u64) -> u64 = "strncpy";
     fn getpwuid_r(uid: u32, mut into: Entry, mut text: [u8], mut found: Found) -> i32 = "getpwuid_r";
     fn getgrgid_r(gid: u32, mut into: Entry, mut text: [u8], mut found: Found) -> i32 = "getgrgid_r";
@@ -78,6 +81,14 @@ pub struct Entry {
 @derive(Copy)
 @repr(C)
 pub struct Found { pub at: u64 }
+
+/// C's `struct iovec`. Whoever makes one keeps the bytes alive while it's in use.
+@derive(Copy)
+@repr(C)
+pub struct Span { pub at: u64, pub len: u64 }
+
+/// Where `bytes` start, which is where their first byte is found.
+pub fn address(bytes: [u8]) -> u64 needs { Sys } { Sys.memchr(bytes, bytes[0].to_i32(), 1) }
 
 priv fn text_of(s: Option<std.ffi.CStr>) -> str { if s is .Some(c) { c.to_str() ?? "" } else { "" } }
 
@@ -162,3 +173,10 @@ pub fn read_file(path: [u8]) -> Vec<u8> needs { Sys, std.os.Libc } fails { std.o
         out.push_bytes(part[0..got])
     }
 }
+
+/// Close `fd`. There's nothing to do about a failure when it was only read from.
+pub fn close(fd: i32) needs { Sys } { let _ = Sys.close(fd) ?? 0 }
+
+/// The parts of a device number.
+pub fn major(d: u64) -> u64 { if std.os.linux() { (d >> 8 & 0xfff) | (d >> 32 & 0xffff_f000) } else { d >> 24 & 0xff } }
+pub fn minor(d: u64) -> u64 { if std.os.linux() { (d & 0xff) | (d >> 12 & 0xffff_ff00) } else { d & 0xff_ffff } }

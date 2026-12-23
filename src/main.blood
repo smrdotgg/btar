@@ -13,7 +13,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run(name: Vec<u8>, utf8: bool, status: Shared<Atomic<u8>>) -> u8 needs { std.sys.Env, std.sys.Clock, std.os.Libc, btar.sys.Sys, btar.transform.Regex } fails { btar.report.Stop } {
+priv fn run(name: Vec<u8>, utf8: bool, status: Shared<Atomic<u8>>) -> u8 needs { std.sys.Env, std.sys.Clock, std.os.Libc, std.tasks.Tasks, btar.sys.Sys, btar.transform.Regex } fails { btar.report.Stop } {
     let before = btar.quote.Quoting { utf8, also: [':'] }
     let more = std.sys.Env.var_bytes("TAR_OPTIONS")
     let parsed = provide { btar.report.Report.Terminal(name.clone(), move before, status.share()) } {
@@ -22,8 +22,16 @@ priv fn run(name: Vec<u8>, utf8: bool, status: Shared<Atomic<u8>>) -> u8 needs {
     match parsed {
         .Text { text } => { btar.sys.write_all(1, text.view_of()) ?? (); 0 }
         .Work { options } => {
-            btar.sys.write_all(2, "${options.items.len()} items\n") ?? ()
-            0
+            options.quoting.utf8 = utf8
+            provide { btar.report.Report.Terminal(name.clone(), options.quoting.clone(), status.share()) } {
+                match options.mode {
+                    .Create => btar.create.create(options)?,
+                    _ => fail btar.report.fatal(b"This isn't implemented yet"),
+                }
+            }
+            let code = status.with { s => s.load(.Relaxed) }
+            if code == 2 { btar.sys.write_all(2, "${std.text.from_utf8_lossy(name)}: Exiting with failure status due to previous errors\n") ?? () }
+            code
         }
     }
 }

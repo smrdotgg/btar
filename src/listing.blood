@@ -1,0 +1,82 @@
+/// What `--verbose` says about a member.
+namespace btar.listing
+
+/// A member in a long listing.
+pub struct Line {
+    pub meta: btar.header.Meta
+    pub user: Vec<u8> = []
+    pub group: Vec<u8> = []
+    pub name: Vec<u8> = []
+    pub link: Vec<u8> = []
+    /// The block its header is in.
+    pub block: u64 = 0
+}
+
+/// Writes lines whose columns only ever get wider.
+pub struct Lister {
+    pub long: bool
+    pub blocks: bool
+    pub numeric: bool
+    pub full_time: bool
+    pub utc: bool
+    priv width: u64 = 19
+    priv time_width: u64 = 0
+}
+
+pub fn Lister.of(o: btar.options.Options, long: bool) -> Lister {
+    Lister { long, blocks: o.block_number, numeric: o.numeric_owner, full_time: o.full_time, utc: o.utc }
+}
+
+/// Append the line for `m`.
+pub fn Lister.push(mut s: Lister, mut out: std.bytes.Bytes, m: Line) needs { btar.report.Report, btar.sys.Sys } {
+    if s.blocks { out.push_str("block ${m.block}: ") }
+    if !s.long {
+        btar.report.Report.push_name(mut out, m.name)
+        out.push_byte('\n')
+        return
+    }
+    push_mode(mut out, m.meta.kind, m.meta.mode)
+    out.push_byte(' ')
+    let from = out.len()
+    if m.user.len() > 0 && !s.numeric { out.push_bytes(m.user) } else { out.push_str("${m.meta.uid}") }
+    out.push_byte('/')
+    if m.group.len() > 0 && !s.numeric { out.push_bytes(m.group) } else { out.push_str("${m.meta.gid}") }
+    let size = if m.meta.kind == '3' || m.meta.kind == '4' { "${m.meta.major},${m.meta.minor}" } else { "${m.meta.size}" }
+    let used = out.len() - from + 1 + size.len()
+    s.width = std.num.max<u64>(s.width, used)
+    for _ in 0..s.width - used + 1 { out.push_byte(' ') }
+    out.push_str(size)
+    out.push_byte(' ')
+    let at = out.len()
+    btar.dates.push_time(mut out, m.meta.mtime, s.full_time, s.utc)
+    s.time_width = std.num.max<u64>(s.time_width, out.len() - at)
+    for _ in out.len() - at..s.time_width { out.push_byte(' ') }
+    out.push_byte(' ')
+    btar.report.Report.push_name(mut out, m.name)
+    match m.meta.kind {
+        '1' => { out.push_str(" link to "); btar.report.Report.push_name(mut out, m.link) }
+        '2' => { out.push_str(" -> "); btar.report.Report.push_name(mut out, m.link) }
+        'V' => out.push_str("--Volume Header--"),
+        'M' => out.push_str("--Continued at byte ${m.block}--"),
+        _ => {}
+    }
+    out.push_byte('\n')
+}
+
+/// Append the mode as `ls` shows it.
+priv fn push_mode(mut out: std.bytes.Bytes, kind: u8, mode: u32) {
+    let first: u8 = match kind {
+        '1' => 'h', '2' => 'l', '3' => 'c', '4' => 'b', '5' | 'D' => 'd', '6' => 'p', '7' => 'C', 'V' => 'V', 'M' => 'M', 'L' | 'K' => 'L',
+        '0' | 0 | 'S' => '-', _ => '?',
+    }
+    out.push_byte(first)
+    for part in 0..3u32 {
+        let bits = mode >> (6 - 3 * part)
+        let special = mode & (0o4000 >> part) != 0
+        out.push_byte(if bits & 4 != 0 { 'r' } else { '-' })
+        out.push_byte(if bits & 2 != 0 { 'w' } else { '-' })
+        let x = bits & 1 != 0
+        let mark: u8 = if part == 2 { 't' } else { 's' }
+        out.push_byte(if special { if x { mark } else { mark - 32 } } else if x { 'x' } else { '-' })
+    }
+}

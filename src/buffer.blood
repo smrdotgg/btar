@@ -1,0 +1,42 @@
+/// Memory that is filled from the front, by system calls too. It never shrinks, so that it's
+/// zeroed only once.
+namespace btar.buffer
+
+pub struct Buffer {
+    pub data: Vec<u8>
+    /// How much of `data` is in use.
+    pub len: u64
+}
+
+pub fn Buffer.new(capacity: u64) -> Buffer { Buffer { data: std.Vec.zeroed_u8(capacity), len: 0 } }
+
+pub fn Buffer.view_of(b: Buffer) -> [u8] from { b } { b.data[0..b.len] }
+
+pub fn Buffer.room(b: Buffer) -> u64 { b.data.len() - b.len }
+
+/// See to it that `more` bytes fit.
+@inline
+pub fn Buffer.reserve(mut b: Buffer, more: u64) { if b.room() < more { b.grow(more) } }
+
+@cold
+priv fn Buffer.grow(mut b: Buffer, more: u64) {
+    let bigger = std.Vec.zeroed_u8(std.num.max<u64>(b.data.len() * 2, b.len + more))
+    let _ = std.slice.copy_bytes(mut bigger[0..b.len], b.data[0..b.len])
+    b.data = bigger
+}
+
+pub fn Buffer.push_bytes(mut b: Buffer, bytes: [u8]) {
+    b.reserve(bytes.len())
+    let _ = std.slice.copy_bytes(mut b.data[b.len..b.len + bytes.len()], bytes)
+    b.len += bytes.len()
+}
+
+/// Append `n` zero bytes.
+pub fn Buffer.push_zeros(mut b: Buffer, n: u64) {
+    b.reserve(n)
+    std.slice.fill(mut b.data[b.len..b.len + n], 0)
+    b.len += n
+}
+
+/// Append zeros up to a multiple of 512.
+pub fn Buffer.pad(mut b: Buffer) { b.push_zeros((512 - b.len % 512) % 512) }
