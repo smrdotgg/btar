@@ -172,6 +172,7 @@ STEPS["sharing"] = "$ mkdir e; head -c 30000 /dev/zero > z; tar -cf 1.tar a:b z 
     f"$ exec 2>&1; (head -c {n} 3.tar; sleep 0.1; tail -c +{n + 1} 3.tar || echo broken) | tar {o}; echo $?" for n in (1024, 1536, 2048) for o in (
         "-tf -", "-xvf - -C e", "-xOf -", "-df -", "-tMf -", "-xMf - -C e", "-tf - no:pe", "-tf - --occurrence=1 s:s", "--test-label -f -", "-Af 1.tar /dev/stdin"))
 
+STEPS["fakeroot"] = """$ command -v fakeroot > /dev/null || exit 0; exec 2>&1; fakeroot sh -c 'mkdir a x y; echo 1 > a/f; chown 5:6 a/f; mknod a/n c 1 3; mknod a/b b 8 1; mkfifo a/p; ln a/f a/h; ln -s f a/l; chown -h 7:8 a/l; cd a; tar --sort=name -cf ../w.tar f n b p h l; tar --numeric-owner -tvvf ../w.tar; tar -xf ../w.tar -C ../x; cd ../x; stat -c "%n %A %u:%g %t,%T" *; tar -df ../w.tar; echo $?; tar --numeric-owner -cvvf ../w.tar --sort=name n .; tar -xf ../w.tar -C ../y --owner=3 --strip=1; stat -c "%n %A %u:%g %t,%T" *; tar -g ../g -cf ../w.tar .; tar --numeric-owner -tvvf ../w.tar | sort'"""
 STEPS["tape"] = "$ mkdir -p e v; exec 2>&1; TAPE=all.tar tar -cv a:b h:h; TAPE=all.tar tar -t -f- < /dev/null; ls all.tar\n" + "\n".join(f"$ exec 2>&1; TAPE={tape} tar {o}; echo $?; ls . e v" for tape in ("all.tar", "-", "nope.tar") for o in (
     "-t < /dev/null", "-xC e < all.tar", "-r p:p", "-x --one-top-level -C v", "-cM -L 20 p:p | cksum", "--show-defaults", "-t -f all.tar"))
 

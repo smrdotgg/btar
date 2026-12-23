@@ -799,7 +799,13 @@ priv fn Walker.regular(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, n
         got = read_some(fd, mut w.out.data[from + head..from + head + READ])?
         if !(job.options.access_time is .Replace) { let _ = std.os.Libc.fstat(fd, mut st)? }
     } catch { e => { w.unusable(job, "read", e, s); return } }
-    if std.sys.stat_mode(st) & 0o170000 != 0o100000 { return }
+    if std.sys.stat_mode(st) & 0o170000 != 0o100000 {
+        // It isn't what the directory says. That's always so for devices with `fakeroot`, and else if it was replaced.
+        let now = std.sys.zero_stat()
+        let _ = btar.sys.Sys.fstatat(dir, name, mut now, if job.options.dereference { 0 } else { std.os.AT_SYMLINK_NOFOLLOW }) ?? 0
+        if std.sys.stat_mode(now) & 0o170000 != 0o100000 { w.other(job, b, dir, name, s) }
+        return
+    }
     if w.unwanted(job, s, st) { return }
     let size = std.sys.stat_size(st).to_u64()
     w.look_closer(job, fd, st)
