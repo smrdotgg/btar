@@ -478,8 +478,8 @@ priv fn Walker.excluded(w: Walker, job: Job, s: Spot) -> bool needs { btar.trans
     job.exclude.match_any(name, s.reach.patterns)
 }
 
-/// Look at each of `entries`, or leave some to others.
-priv fn Walker.entries(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, entries: btar.board.Entries, s: Spot) needs { Files } {
+/// Look at each of `entries`, or leave some to others. True if none are left.
+priv fn Walker.entries(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, entries: btar.board.Entries, s: Spot) -> bool needs { Files } {
     let base = w.path.len()
     let slash = base > 0 && w.path[base - 1] != '/'
     let i: u64 = 0
@@ -501,7 +501,7 @@ priv fn Walker.entries(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, e
         w.path.truncate(base)
         i += 1
     }
-    if i == entries.list.len() { return }
+    if i == entries.list.len() { return true }
     w.flush(b, .None)
     while i < entries.list.len() {
         let end = std.num.min<u64>(i + MANY, entries.list.len())
@@ -515,6 +515,7 @@ priv fn Walker.entries(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, e
         }
         w.parts.push(.Task { task: .Entries { place: w.place(s), entries: some } })
     }
+    false
 }
 
 priv fn Walker.place(w: Walker, s: Spot) -> btar.board.Place {
@@ -713,9 +714,21 @@ priv fn Walker.inside(mut w: Walker, job: Job, b: btar.board.Board, fd: i32, st:
     w.depth += 1
     // It should be in the archive before the user is asked about what's in it.
     if job.options.interactive { w.asked = true }
-    if tag is .Some(i) { if job.options.tags[i].rule is .Contents { w.only(job, b, fd, job.options.tags[i].name, s) } } else { w.entries(job, b, fd, all, s) }
+    let done = true
+    if tag is .Some(i) { if job.options.tags[i].rule is .Contents { w.only(job, b, fd, job.options.tags[i].name, s) } } else { done = w.entries(job, b, fd, all, s) }
     w.depth -= 1
+    // There may be new files in it that nobody saw.
+    if job.options.remove_files || done && !altered(fd, st) { return }
+    let text = if job.options.warnings & btar.warnings.FILE_CHANGED != 0 { w.about(s, "file changed as we read it") } else { [] }
+    if done { w.say(differing(job.options), text); return }
+    // Others still have to read some of what's in it.
+    let c = std.sys.stat_ctime(st)
+    w.settle()
+    w.events.push(.Check { path: w.path.clone(), changed: btar.dates.Time { sec: c.sec, nsec: c.nsec }, text })
 }
+
+/// What it says about the exit status that a file isn't what it was when we first looked at it.
+pub fn differing(o: btar.options.Options) -> btar.report.Kind { if o.ignore_failed_read { .Note } else { .Differs } }
 
 /// Which of the first `n` tags says how to treat directory `fd`. It's the last one that's there.
 priv fn tag_in(fd: i32, tags: Vec<btar.options.Tag>, n: u64) -> Option<u64> needs { Files } {
@@ -751,6 +764,13 @@ priv fn Walker.say_tagged(mut w: Walker, job: Job, s: Spot, tag: Vec<u8>, what: 
 priv fn Walker.only(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, tag: Vec<u8>, s: Spot) needs { Files } {
     // A name that leads back here would have no end.
     if btar.plan.has_dots(tag) || std.bytes.eq(tag, b".") || tag.len() == 0 { return }
+    if job.options.interactive {
+        // The user is asked once what came before is in the archive.
+        w.flush(b, .None)
+        let place = w.place(s)
+        w.parts.push(.Task { task: .Entries { place, entries: btar.board.Entries { text: btar.sys.cpath(tag), list: [btar.board.Entry { at: 0, len: tag.len().to_u32(), kind: 0, ino: 0 }] } } })
+        return
+    }
     let len = w.path.len()
     if w.path[len - 1] != '/' { w.path.push('/') }
     w.path.push_bytes(tag)
@@ -822,7 +842,7 @@ priv fn Walker.regular(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, n
     w.out.len += got
     if got == size { w.out.pad() }
     w.link(job, s, st, '0', size, [], from)
-    if got < size { w.rest(job, b, fd, got, size, s); changed = altered(fd, st) }
+    if got < size { changed = w.rest(job, b, fd, got, size, s) && altered(fd, st) }
     w.stored_file(job, fd, st, s, changed)
 }
 
@@ -830,7 +850,7 @@ priv fn Walker.regular(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, n
 priv fn Walker.stored_file(mut w: Walker, job: Job, fd: i32, st: std.sys.CStat, s: Spot, changed: bool) needs { Files } {
     if changed {
         let text = if job.options.warnings & btar.warnings.FILE_CHANGED != 0 { w.about(s, "file changed as we read it") } else { [] }
-        w.say(.Differs, text)
+        w.say(differing(job.options), text)
     }
     if job.options.remove_files { w.remove(false) }
 }
@@ -880,7 +900,7 @@ priv fn Walker.sparse(mut w: Walker, job: Job, b: btar.board.Board, fd: i32, st:
     }
     w.link(job, s, st, '0', size, [], from)
     if short > 0 { w.shrank(job, s, short) }
-    w.stored_file(job, fd, st, s, altered(fd, st))
+    w.stored_file(job, fd, st, s, short == 0 && altered(fd, st))
     false
 }
 
@@ -901,9 +921,10 @@ priv fn altered(fd: i32, st: std.sys.CStat) -> bool needs { std.os.Libc } {
     a.sec != b.sec || a.nsec != b.nsec || std.sys.stat_size(st) != std.sys.stat_size(now)
 }
 
-/// Read what's left of a file of `size` bytes, of which we have `have`.
-priv fn Walker.rest(mut w: Walker, job: Job, b: btar.board.Board, fd: i32, have: u64, size: u64, s: Spot) needs { Files } {
+/// Read what's left of a file of `size` bytes, of which we have `have`. False if it has fewer now.
+priv fn Walker.rest(mut w: Walker, job: Job, b: btar.board.Board, fd: i32, have: u64, size: u64, s: Spot) -> bool needs { Files } {
     let done = have
+    let whole = true
     while done < size {
         if w.out.room() < 4096 { w.flush(b, .None) }
         let most = std.num.min<u64>(size - done, w.out.room())
@@ -913,6 +934,7 @@ priv fn Walker.rest(mut w: Walker, job: Job, b: btar.board.Board, fd: i32, have:
         }
         if got == 0 {
             w.shrank(job, s, size - done)
+            whole = false
             while done < size {
                 if w.out.room() < 4096 { w.flush(b, .None) }
                 let n = std.num.min<u64>(size - done, w.out.room())
@@ -926,11 +948,12 @@ priv fn Walker.rest(mut w: Walker, job: Job, b: btar.board.Board, fd: i32, have:
     }
     if w.out.room() < 512 { w.flush(b, .None) }
     w.out.push_zeros((512 - size % 512) % 512)
+    whole
 }
 
 priv fn Walker.shrank(mut w: Walker, job: Job, s: Spot, by: u64) needs { Files } {
     let text = if job.options.warnings & btar.warnings.FILE_SHRANK != 0 { w.about(s, "File shrank by $by bytes; padding with zeros") } else { [] }
-    w.say(.Differs, text)
+    w.say(differing(job.options), text)
 }
 
 /// Find out what attributes the current file has, if they are to be stored. It's open as `fd`, or not.

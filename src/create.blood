@@ -226,7 +226,7 @@ priv fn Scribe.take(mut s: Scribe, job: btar.walk.Job, b: btar.board.Board, move
     for i in 0..pieces.len() {
         s.block = block
         if pieces[i].links.len() > 0 { s.settle_links(job, mut pieces[i]) }
-        if s.happen(pieces[i].events) { stop = true; break }
+        if s.happen(job, pieces[i].events) { stop = true; break }
         block += pieces[i].data.len / 512
     }
     if stop { s.flush_text(); fail btar.report.Stop { code: 2 } }
@@ -240,7 +240,7 @@ priv fn Scribe.take(mut s: Scribe, job: btar.walk.Job, b: btar.board.Board, move
 }
 
 /// Do what each event says. True if that is to stop.
-priv fn Scribe.happen(mut s: Scribe, events: Vec<btar.board.Event>) -> bool needs { btar.walk.Files } {
+priv fn Scribe.happen(mut s: Scribe, job: btar.walk.Job, events: Vec<btar.board.Event>) -> bool needs { btar.walk.Files } {
     for e in events { match e {
         .Say { kind, text } => { s.flush_text(); btar.report.Report.say(kind, text) }
         .Log { text } => s.text.push_bytes(text),
@@ -248,6 +248,14 @@ priv fn Scribe.happen(mut s: Scribe, events: Vec<btar.board.Event>) -> bool need
         .Line { line } => {
             let l = btar.listing.Line { meta: line.meta, user: line.user.clone(), group: line.group.clone(), name: line.name.clone(), link: line.link.clone(), block: s.block + line.block, mark: line.mark }
             s.lister.push(mut s.text, l)
+        }
+        .Check { path, changed, text } => {
+            let st = std.sys.zero_stat()
+            let there = (btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, btar.sys.cpath(path), mut st, if job.options.dereference { 0 } else { std.os.AT_SYMLINK_NOFOLLOW }) ?? -1) == 0
+            let now = std.sys.stat_ctime(st)
+            if there && now.sec == changed.sec && now.nsec == changed.nsec { continue }
+            s.flush_text()
+            btar.report.Report.say(btar.walk.differing(job.options), text)
         }
         .Remove { path, directory } => if directory { s.directories.push(path.clone()) } else { s.files.push(path.clone()) },
         .Stop => return true,
@@ -368,13 +376,13 @@ priv fn Scribe.copy_contents(mut s: Scribe, job: btar.walk.Job, b: btar.board.Bo
     if rest > 0 { s.zeros(b, rest)? }
     let warnings = job.options.warnings
     if short > 0 {
-        s.differs(c.shown, warnings & btar.warnings.FILE_SHRANK != 0, "File shrank by $short bytes; padding with zeros")
+        s.differs(job, c.shown, warnings & btar.warnings.FILE_SHRANK != 0, "File shrank by $short bytes; padding with zeros")
     }
     let now = std.sys.zero_stat()
     let _ = std.os.Libc.fstat(c.fd, mut now) ?? 0
     let t = std.sys.stat_ctime(now)
-    if t.sec != c.changed.sec || t.nsec != c.changed.nsec {
-        s.differs(c.shown, warnings & btar.warnings.FILE_CHANGED != 0, "file changed as we read it")
+    if short == 0 && (t.sec != c.changed.sec || t.nsec != c.changed.nsec) {
+        s.differs(job, c.shown, warnings & btar.warnings.FILE_CHANGED != 0, "file changed as we read it")
     }
     if c.accessed is .Some(a) { btar.sys.touch_access(c.fd, a) }
 }
@@ -391,10 +399,10 @@ priv fn Scribe.zeros(mut s: Scribe, b: btar.board.Board, n: u64) needs { Making 
 }
 
 /// Let the exit status tell that a file was different, and say so if `aloud`.
-priv fn Scribe.differs(mut s: Scribe, name: [u8], aloud: bool, what: str) needs { btar.walk.Files } {
+priv fn Scribe.differs(mut s: Scribe, job: btar.walk.Job, name: [u8], aloud: bool, what: str) needs { btar.walk.Files } {
     s.flush_text()
     let text = if aloud { btar.report.about(name, ": $what") } else { std.bytes.Bytes.new() }
-    btar.report.Report.say(.Differs, text.view_of())
+    btar.report.Report.say(btar.walk.differing(job.options), text.view_of())
 }
 
 /// Name the files that have links which aren't in the archive.

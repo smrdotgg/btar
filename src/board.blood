@@ -69,6 +69,8 @@ pub enum Event {
     /// A line for the listing which depends on the lines before it. `block` counts from the start
     /// of the piece.
     Line { line: btar.listing.Line }
+    /// Say `text` if directory `path` has changed since `changed`.
+    Check { path: Vec<u8>, changed: btar.dates.Time, text: Vec<u8> }
     /// Delete this once the archive is complete.
     Remove { path: Vec<u8>, directory: bool }
     /// There's no point in going on.

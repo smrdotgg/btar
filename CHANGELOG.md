@@ -29,6 +29,8 @@
 - A listing that can't be written, to a full disk for example, is an error, as is a message. Before, the exit
   status didn't tell.
 - If standard output or error is closed (`2>&-`), messages can't end up in the archive.
+- Directories that changed while they were archived are reported, with exit status 1, as files are. A new file in
+  them may not be in the archive.
 - Many small differences from GNU tar are gone, which random options and archives brought to light:
   - `--exclude-tag`, `--exclude-caches`, `--exclude-ignore`, `--exclude-vcs-ignores` and their variants are for
     the names that come after them. In incremental archives, all that says what to leave out is for all names.
@@ -37,6 +39,7 @@
     `--keep-newer-files`.
   - `--one-top-level=x` doesn't add another `x` to members like `./x/file`.
   - Hard links that lead out of the directory aren't lost if they are in the archive twice.
+  - With `--ignore-failed-read`, files that change or shrink while they are read don't matter to the exit status.
   - `--exclude-backups` doesn't leave out a file that's asked for because of the directory it is in.
   - `--newer` is for directories, too, when an archive is read. `-K` finds what's in the directory it names.
   - `flags=` in `--transform` starts anew, and is for the rules of later options as well.

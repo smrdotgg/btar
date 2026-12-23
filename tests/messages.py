@@ -113,6 +113,11 @@ $ mkdir t; mkdir t/d t/e; echo a > t/a; echo b > t/d/b; echo c > t/e/c; ln t/a t
 -cwf w.tar t/a nope t/d < y yes n
 -cwf w.tar --exclude=a --sort=name t < y n yes Y  x
 -cwvf w.tar --index-file=i0 t/a < y
+-cwvf w.tar --exclude-tag=a t < y y
+-cwvf w.tar --exclude-tag=a t < y n
+-cwvf w.tar --exclude-tag=d --sort=name t < y y y
+-cwvf w.tar --exclude-tag-under=a t < y y
+-cwvf w.tar --exclude-tag-all=a t < y y
 $ cat i0
 -xwvf 0.tar -C o < y n yes Y  x
 -xwf 0.tar -C o < y n yes Y  x
@@ -151,6 +156,11 @@ STEPS["losing"] = "$ mkdir a e; echo x > a/f; tar -cf y.tar a\n" + "\n".join(f"$
     "-cf w.tar /dev/null 2>&-", "-cf w.tar /dev/null 2>/dev/full", "-cvf w.tar gone a 2>&-", "-cf w.tar a --totals 2>&-", "-tf y.tar --checkpoint=1 2>/dev/full", "-tf y.tar --checkpoint=1 --checkpoint-action=totals 2>&-",
     "-xOvf y.tar 2>&-", "-tvf y.tar <&- >&- 2>&-", "-cvf w.tar a <&- >&- 2>&-", "-tf - <&-", "-cf w.tar a <&-", "-xwf y.tar <&-", "-xvf y.tar -C e <&- 2>&-"])
 STEPS["losing"] += "\n$ [ -e /dev/full ] || exit 0; exec 2>&1; mkdir z; cd z; rmdir ../z; tar -cvf ../z.tar .; echo $?; tar -xf ../y.tar; echo $?"
+
+# A question leaves the time to change something that's being read.
+STEPS["changing"] = "$ mkdir -p t/d; echo 1 > t/f; echo 2 > t/d/g\n" + "\n".join(f"$ exec 2>&1; (echo y; echo y; sleep 0.2; {act}; yes | head -n 9) | (tar -cwf w.tar --sort=name t {o}; echo $?); tar -tf w.tar" for act, o in (
+    ("touch t/new", ""), ("touch t/d/new", ""), ("touch t/new t/d/new", "--warning=no-file-changed"), ("touch t/new t/d/new", "--ignore-failed-read"), ("chmod 755 t", "-b1"), ("touch t/d/new", "t/f"), ("rm t/d/new", "--exclude-tag=g"),
+    ("mv t/f t/g", ""), ("touch t/d/h", "--remove-files; ls t")))
 
 
 def header(name, kind=b"0", size=0, link=b"", more=()):
