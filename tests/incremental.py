@@ -19,13 +19,13 @@ btar = os.path.abspath(args[0])
 gnu = os.path.abspath(args[1] if len(args) > 1 else "/usr/bin/tar")
 
 TREE = """mkdir -p t/d/e t/a t/empty; echo 1 > t/z; echo 2 > t/b; echo 3 > t/d/f; echo 4 > t/d/e/g; ln t/z t/hard; ln -s z t/sym; echo 5 > t/a/x"""
-DEEP = """mkdir -p t/b/b/b t/b/a t/a/b/c t/a/a t/c; for d in t t/b t/b/b t/b/b/b t/b/a t/a t/a/b t/a/b/c t/a/a; do echo $d > $d/m; echo $d > $d/B; echo $d > $d/zz; done"""
+DEEP = """mkdir -p t/b/b/b t/b/a t/a/b/c t/a/a t/c; for d in t t/b t/b/b t/b/b/b t/b/a t/a t/a/b t/a/b/c t/a/a; do echo $d > $d/m; echo $d > $d/E; echo $d > $d/zz; done"""
 
 SCENARIOS = {
     "plain": [TREE, "tar -cvf 0.tar -g s t", "echo new > t/n; echo 22 >> t/b; rm t/a/x; mkdir t/fresh; echo q > t/fresh/q", "tar -cvf 1.tar -g s t", "tar -cvvf 2.tar -g s t", "tar -tf 1.tar", "tar -tvf 1.tar", "tar -tvvf 1.tar", "tar -tGf 1.tar", "tar -tvGf 1.tar", "tar -tvvGf 1.tar", "tar -tvvf 1.tar -g /dev/null"],
-    "deep": [DEEP, "tar -cvf 0.tar -g s t", "touch t/b/b/b/m t/a/a/B t/new", "tar -cvf 1.tar -g s t"],
-    "several": [DEEP, "tar -cvf 0.tar -g s t/b t/a t/c", "touch t/b/b/b/m t/a/a/B t/new", "tar -cvf 1.tar -g s t/b t/a t/c", "tar -cvf 2.tar -g s t", "tar -cvf 3.tar -g s t/a"],
-    "files": [DEEP, "tar -cvf 0.tar -g s t/m t/b t/B", "tar -cvf 1.tar -g s t/m t/b t/B", "touch t/m", "tar -cvf 2.tar -g s t/m t/b t/B", "tar -cvf 3.tar -g s2 t/m", "tar -cvf 4.tar -g s2 t/m"],
+    "deep": [DEEP, "tar -cvf 0.tar -g s t", "touch t/b/b/b/m t/a/a/E t/new", "tar -cvf 1.tar -g s t"],
+    "several": [DEEP, "tar -cvf 0.tar -g s t/b t/a t/c", "touch t/b/b/b/m t/a/a/E t/new", "tar -cvf 1.tar -g s t/b t/a t/c", "tar -cvf 2.tar -g s t", "tar -cvf 3.tar -g s t/a"],
+    "files": [DEEP, "tar -cvf 0.tar -g s t/m t/b t/E", "tar -cvf 1.tar -g s t/m t/b t/E", "touch t/m", "tar -cvf 2.tar -g s t/m t/b t/E", "tar -cvf 3.tar -g s2 t/m", "tar -cvf 4.tar -g s2 t/m"],
     "overlap": [DEEP, "new -cvf 0.tar -g s t t/b", "new -cvf 1.tar -g s t/b t", "new -cvf 2.tar -g s2 t/b/m t/b t/b", "new -cvf 3.tar -g s3 t t"],
     "slashes": [DEEP, "tar -cvf 0.tar -g s t/", "touch t/b/m", "tar -cvf 1.tar -g s t//", "touch t/b/m", "new -cvf 2.tar -g s ./t", "tar -cvf 3.tar -g s2 ./t/a ./t/b/", "new -cvf 4.tar -g s2 t/a t/b"],
     "dot": [DEEP, "tar -cvf ../0.tar -g ../s -C t .", "touch t/b/m", "tar -cvf ../1.tar -g ../s -C t .", "new -cvf ../2.tar -g ../s -C t a b", "tar -cvf ../3.tar -g ../s2 -C t/a . -C ../b a b", "mv ../?.tar ../s ../s2 ."],
@@ -67,6 +67,11 @@ OLD = {
 }
 # Of the others, btar says something else.
 SAME = [n for n in OLD if n not in ("dirs", "nfs", "old1", "nfs1", "future", "version", "bad line", "no name")]
+if sys.platform == "darwin":
+    # GNU tar leaves a directory behind there, writes modes in another way, and takes negative devices.
+    SCENARIOS["restore swap"] = [("new" + l[3:] if re.match("tar -xvGf [12]", l) else l) for l in SCENARIOS["restore swap"]]
+    SCENARIOS["formats"] = [l for l in SCENARIOS["formats"] if "oldgnu" not in l]
+    SAME.remove("negative")
 for name, text in OLD.items():
     SCENARIOS["old " + name] = [TREE, "printf '%b' '" + "".join("\\0%03o" % c for c in text) + "' > s", ("tar" if name in SAME else "new") + " -cvf 0.tar -g s t"]
 

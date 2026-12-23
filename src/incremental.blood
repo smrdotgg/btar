@@ -196,7 +196,7 @@ priv fn Reader.signed(mut r: Reader, field: str, most: u64, least: str) -> (bool
     } else if minus && least == "0" {
         wrong = "$field $digits: Invalid argument"
     } else {
-        if large || n > most && !(minus && n == most + 1) { wrong = "(valid range $least..$most)\n\t$field $digits: Numerical result out of range" }
+        if large || n > most && !(minus && n == most + 1) { wrong = "(valid range $least..$most)\n\t$field $digits: ${btar.sys.message(std.os.ERANGE)}" }
     }
     if wrong != "" { fail btar.report.fatal(btar.report.about(r.name, ": byte ${r.at}: $wrong").view_of()) }
     (minus, n)
