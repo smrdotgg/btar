@@ -106,6 +106,7 @@ MADE = {
     "inside": d(b"sub/") + l(b"m", b"sub") + f(b"m/ok") + f(b"m/new/deep") + f(b"sub/ok2") + END,
     "types": hdr(b"p", kind=b"6") + f(b"u", kind=b"Z") + f(b"c7", kind=b"7") + f(b"N", kind=b"N") + hdr(b"lab", kind=b"V", magic=GNU) + f(b"M", kind=b"M") + hdr(b"e") + f(b"c8", kind=b"7") + END,
     "dups": f(b"a", b"1\n") + f(b"a", b"2\n") + d(b"d/") + f(b"d", b"file over dir\n") + f(b"b", b"b") + d(b"b/") + f(b"b/in", b"x") + d(b"b/", 0o700) + l(b"b/in", b"zz") + d(b"b/in/") + END,
+    "stays": l(b"d/b", b"/nowhere") + l(b"d/c", b"../x") + l(b"d/e", b".") + h(b"d/b", b"no/b") + h(b"d/c", b"no/c") + h(b"d/e", b"no/e") + END,
     "hard": f(b"a") + h(b"b", b"a") + h(b"c", b"nowhere") + h(b"a", b"a") + f(b"b", b"new b\n") + h(b"x/y/z", b"a") + h(b"x/n/z", b"nope") + END,
     "modes": d(b"ro/", 0o555) + f(b"ro/f", mode=b"0004755\0") + f(b"ro/g", mode=b"0000000\0") + d(b"ro/s/", 0o000) + f(b"ro/s/h", mode=b"0000666\0") + f(b"t", mode=b"0001777\0") + d(b"st/", 0o1777) + d(b"sg/", 0o2775) + f(b"sg/x") + END,
     "implied": f(b"i/j/k") + d(b"i/", 0o700, mtime=b"01000000000\0") + f(b"i/j/m/n/o") + l(b"p/q/r", b"s") + hdr(b"t/u/v", kind=b"6") + d(b"w/x/y/") + END,
@@ -153,6 +154,7 @@ for a in (["--backup", "--keep-newer-files"], ["--backup", "--recursive-unlink"]
 # GNU tar takes `/i` for what is left of `h//i`.
 for a in ([], ["--strip=1", "--exclude=h//i"], ["--one-top-level=q"], ["--one-top-level=./q//r/"], ["--one-top-level=f"], ["--one-top-level=f/g"], ["--one-top-level=f", "--transform=s,^,./,"], ["--one-top-level=q", "--show-transformed", "--quoting-style=c"]):
     CASES += [(b, "slashes", ["-xv"] + a) for b in ("", "occupied")]
+CASES += [("", "stays", ["-xv", a]) for a in ("-P", "-k", "-U", "--overwrite", "--skip-old-files", "--recursive-unlink")]
 CASES += [("", "tree-small", ["-xv"] + a) for a in (["-K", "tags"], ["-K", "tags/plain"], ["-K", "mixed/links/s*"], ["-N", "@1501000000"])]
 CASES += [("closed", "tree-small", ["-xv"]), ("closed", "implied", ["-xv"]), ("closed", "over", ["-xv"]), ("", "missing", ["-x"]), ("", "abs", ["-xv", "--transform=s,abs,../q,"]), ("alias", "inside", ["-xv"]), ("alias", "aliased", ["-x"])]
 CASES += [(b, n, ["-xv"] + a) for b in ("", "<") for n in ALONE for a in ([], ["-P"], ["-k"])]

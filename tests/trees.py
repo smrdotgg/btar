@@ -81,6 +81,8 @@ def make_tags(t):
     write(f"{t}/cache/CACHEDIR.TAG", b"Signature: 8a477f597d28d172789f06886806bc55\n# comment\n")
     write(f"{t}/plain/CACHEDIR.TAG", b"Signature: nope")
     write(f"{t}/tagged/TAG")
+    for name in ("#a#/d/f", "#a#/#b#", ".#c/f", "d~/f", ".git/w/f"):
+        write(f"{t}/kept/{name}", b"b")
     settle(t)
 
 

@@ -773,7 +773,8 @@ priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: s
         }
         "exclude-backups" => {
             p.dangle(shown, .None)
-            for f in [".#*", "*~", "#*#"] { p.exclude(f, btar.glob.Flags { wildcards: true, anchored: false, slash: true }) }
+            // What's in a directory with such a name isn't a backup, if it's asked for.
+            for f in [".#*", "*~", "#*#"] { p.exclude(f, btar.glob.Flags { wildcards: true, anchored: false, slash: true, recursive: false }) }
         }
         "exclude-vcs-ignores" => {
             p.dangle(shown, .None)

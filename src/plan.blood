@@ -484,10 +484,7 @@ priv fn Planner.deal(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
     // Whether a directory gives way can't be told in advance.
     let over = before is .Some(b) && b.is is .Directory
     if (stream && !clear || over) && !p.idle() { return false }
-    if before is .Some(b) { if b.is is .Held && p.rules.existing is .Keep | .Skip {
-        if p.rules.existing is .Keep { p.refuse(path, base.to_u64(), std.os.EEXIST) } else { btar.place.skipping(p.rules, path, base.to_u64()) }
-        return true
-    } }
+    if kind != '1' && p.stays(path, base, before) { return true }
     let wanted = p.wanted()
     if kind == '1' { return p.hard_link(path, base, k.own, lead, before, wanted) }
     if refusal(lead) is .Some(code) { p.refuse(path, base.to_u64(), code); return true }
@@ -798,6 +795,13 @@ priv fn Planner.look_again(mut p: Planner, d: Doubt) needs { btar.sys.Sys } {
 /// Whether the symbolic link at hand leads somewhere else than to a file below its directory.
 priv fn Planner.leads_out(p: Planner) -> bool { !p.o.absolute_names && (p.link.len() > 0 && p.link[0] == '/' || has_dots(p.link)) }
 
+/// Whether a link that's to be made in the place of the member at hand is kept instead of it.
+priv fn Planner.stays(mut p: Planner, path: Vec<u8>, base: u32, before: Option<Seen>) -> bool needs { Planning } {
+    if !(before is .Some(b) && b.is is .Held && p.rules.existing is .Keep | .Skip) { return false }
+    if p.rules.existing is .Keep { p.refuse(path, base.to_u64(), std.os.EEXIST) } else { btar.place.skipping(p.rules, path, base.to_u64()) }
+    true
+}
+
 /// Deal with a hard link.
 priv fn Planner.hard_link(mut p: Planner, path: Vec<u8>, base: u32, own: u64, lead: Lead, before: Option<Seen>, wanted: btar.place.Wanted) -> bool needs { Planning } {
     let at = p.at
@@ -826,8 +830,16 @@ priv fn Planner.hard_link(mut p: Planner, path: Vec<u8>, base: u32, own: u64, le
         btar.place.cannot_link("hard link", p.name, p.link, e)
         return true
     }
+    // A link that's to be made in this place stays if there's nothing to link to.
+    if before is .Some(b) && b.is is .Held && !held && !(p.rules.existing is .UnlinkFirst) {
+        if !p.idle() { return false }
+        let st = std.sys.zero_stat()
+        try { let _ = btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, target, mut st, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+            e => { btar.place.cannot_link("hard link", p.name, p.link, e); return true }
+        }
+    }
     // It's there already, or will be.
-    if held && own == l.own { return true }
+    if held && own == l.own || p.stays(path, base, before) { return true }
     if held { return p.hold(path, base, own, lead, before, target, start.to_u32(), true, wanted) }
     if to is .After { job } { p.need(job) }
     if known is .Some(s) { p.need(s.job) } else { p.job.alone = true }

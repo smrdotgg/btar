@@ -34,6 +34,7 @@
     `--keep-newer-files`.
   - `--one-top-level=x` doesn't add another `x` to members like `./x/file`.
   - Hard links that lead out of the directory aren't lost if they are in the archive twice.
+  - `--exclude-backups` doesn't leave out a file that's asked for because of the directory it is in.
   - `--newer` is for directories, too, when an archive is read. `-K` finds what's in the directory it names.
   - `flags=` in `--transform` starts anew, and is for the rules of later options as well.
   - A long name isn't given to another member if the header it belongs to is damaged.
