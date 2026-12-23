@@ -290,7 +290,8 @@ pub fn link(r: Rules, path: [u8], base: u64, target: [u8], look: bool) needs { P
     let tries: u32 = 0
     loop {
         let failed = try { let _ = btar.sys.Sys.linkat(btar.sys.AT_FDCWD, target, btar.sys.AT_FDCWD, path, 0)?; return } catch { e => e }
-        if failed.code == std.os.EEXIST && same(path, target) { return }
+        // Of a directory, macOS says first that it can't have links.
+        if (failed.code == std.os.EEXIST || std.os.macos() && failed.code == std.os.EPERM) && same(path, target) { return }
         // This may be about the target, so directories could be missing too.
         if tries == 0 && (failed.code == std.os.ENOTDIR || failed.code == std.os.ELOOP) {
             tries = 1
