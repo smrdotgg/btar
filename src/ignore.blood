@@ -1,0 +1,163 @@
+/// Files that say which names beside and below them to leave out.
+///
+/// GNU tar's manual says that some of them are about their own directory only, but it applies all
+/// of them to everything below, and so do we.
+namespace btar.ignore
+
+/// An ignore file as it was found.
+pub struct Found {
+    pub dev: u64
+    pub ino: u64
+    /// Which of the options it's for.
+    pub which: u64
+    pub text: Vec<u8>
+}
+
+/// Whether they are the same file for the same option.
+pub fn Found.is(a: Found, b: Found) -> bool { a.ino == b.ino && a.dev == b.dev && a.which == b.which }
+
+@derive(Copy, Eq)
+priv enum How { Glob, Exact, Program, Never }
+
+@derive(Copy)
+priv struct Rule {
+    /// The pattern is `from..to` of the text.
+    from: u64
+    to: u64
+    how: How
+    /// Whether it says what to keep.
+    keep: bool
+    /// Whether a match of a directory is one of everything in it.
+    below: bool = false
+    /// Which of the programs it is.
+    program: u64 = 0
+}
+
+/// What an ignore file says.
+pub struct List {
+    pub found: Found
+    priv rules: Vec<Rule>
+    priv programs: Vec<btar.transform.Compiled>
+}
+
+const WAY: btar.glob.Flags = btar.glob.Flags { wildcards: true, anchored: true, slash: false, recursive: false }
+
+pub fn List.new(move found: Found, syntax: btar.options.IgnoreSyntax) -> List needs { btar.transform.Regex } {
+    let l = List { found, rules: [], programs: [] }
+    let at: u64 = 0
+    // Files of Mercurial start with regular expressions.
+    let regular = syntax is .Hg
+    while at < l.found.text.len() {
+        let from = at
+        let end = std.bytes.find_byte(l.found.text, at, l.found.text.len(), 10)
+        at = end + 1
+        end = std.bytes.find_byte(l.found.text, from, end, 0)
+        while from < end && blank(l.found.text[from]) { from += 1 }
+        while from < end && blank(l.found.text[end - 1]) { end -= 1 }
+        if from == end { continue }
+        if syntax is .Cvs {
+            // Any number of patterns, and no comments.
+            while from < end {
+                let to = from
+                while to < end && !blank(l.found.text[to]) { to += 1 }
+                l.rules.push(Rule { from, to, how: .Glob, keep: false })
+                while to < end && blank(l.found.text[to]) { to += 1 }
+                from = to
+            }
+            continue
+        }
+        if l.found.text[from] == '#' { continue }
+        let keep = false
+        let program = regular
+        match syntax {
+            .Hg => if starts(l.found.text, from, end, b"syntax:") {
+                from += 7
+                while from < end && blank(l.found.text[from]) { from += 1 }
+                if std.bytes.eq(l.found.text[from..end], b"glob") { regular = false }
+                if std.bytes.eq(l.found.text[from..end], b"regexp") { regular = true }
+                continue
+            },
+            .Bzr => {
+                if starts(l.found.text, from, end, b"!!") {
+                    from += 2
+                } else if l.found.text[from] == '!' {
+                    keep = true
+                    from += 1
+                }
+                if starts(l.found.text, from, end, b"RE:") { program = true; from += 3 }
+            }
+            _ => {}
+        }
+        let below = syntax is .Hg && l.found.text[end - 1] == '/'
+        if below { end -= 1 }
+        let how = How.Glob
+        if program {
+            how = .Exact
+            for i in from..end { if special(l.found.text[i]) { how = .Program } }
+            if below && how is .Program { while end > from && l.found.text[end - 1] == '/' { end -= 1 } }
+        }
+        let rule = Rule { from, to: end, how, keep, below }
+        if how is .Program {
+            let text = l.found.text[from..end].to_vec()
+            text.push(0)
+            let re = btar.transform.Compiled { space: [0; 16] }
+            if btar.transform.Regex.regcomp(mut re, text, btar.transform.EXTENDED) == 0 {
+                rule.program = l.programs.len()
+                l.programs.push(re)
+            } else {
+                // It makes no sense, but it can still be the first rule.
+                rule.how = .Never
+            }
+        }
+        l.rules.push(rule)
+    }
+    l
+}
+
+priv fn starts(text: [u8], from: u64, end: u64, with: [u8]) -> bool { end - from >= with.len() && std.bytes.eq(text[from..from + with.len()], with) }
+
+/// Whether a regular expression with `c` is more than a name.
+priv fn special(c: u8) -> bool { match c { '*' | '?' | '[' | '(' | ')' | '{' | '}' | '.' => true, _ => false } }
+
+priv fn blank(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// Forget the list.
+pub fn List.free(mut l: List) needs { btar.transform.Regex } {
+    for i in 0..l.programs.len() { btar.transform.Regex.regfree(mut l.programs[i]) }
+    l.programs.clear()
+}
+
+/// Whether the file says to leave `name` out. It may mean the whole name, or the last part.
+pub fn List.leaves_out(l: List, name: [u8]) -> bool needs { btar.transform.Regex } {
+    if l.rules.len() == 0 { return false }
+    let text: Vec<u8> = []
+    if l.programs.len() > 0 { text = name.to_vec(); text.push(0) }
+    let start: u64 = 0
+    while start + 1 < name.len() && name[start] == '.' && name[start + 1] == '/' {
+        start += 2
+        while start < name.len() && name[start] == '/' { start += 1 }
+    }
+    let base = if std.bytes.rfind_byte(name, '/') is .Some(i) { i + 1 } else { 0 }
+    l.decides(name, text, 0) || (start > 0 && l.decides(name, text, start)) || (base > start && l.decides(name, text, base))
+}
+
+/// The last rule about `name[at..]` counts. Without one, it's the opposite of what the first rule does.
+priv fn List.decides(l: List, name: [u8], text: Vec<u8>, at: u64) -> bool needs { btar.transform.Regex } {
+    let i = l.rules.len()
+    while i > 0 {
+        i -= 1
+        let r = l.rules[i]
+        let pattern = l.found.text[r.from..r.to]
+        let hit = match r.how {
+            .Glob => btar.glob.answers(pattern, btar.glob.Flags { recursive: r.below, ..WAY }, name[at..name.len()]),
+            .Exact => btar.glob.answers(pattern, btar.glob.Flags { wildcards: false, recursive: r.below, ..WAY }, name[at..name.len()]),
+            .Never => false,
+            .Program => {
+                let groups = btar.transform.Groups { at: [0; 20] }
+                btar.transform.Regex.regexec(l.programs[r.program], text[at..text.len()], 0, mut groups, 0) == 0
+            }
+        }
+        if hit { return !r.keep }
+    }
+    l.rules[0].keep
+}

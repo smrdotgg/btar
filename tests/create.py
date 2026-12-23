@@ -66,6 +66,13 @@ TAGS = (["--exclude-caches"], ["--exclude-caches-under"], ["--exclude-caches-all
 CASES += [["-cvf", "A"] + t + ["tags"] for t in TAGS] + [["-cf", "A", "--exclude-tag=0", "many", "tags/plain"], ["-cvf", "A", "--exclude-caches-all", "tags/cache", "tags/plain"]]
 
 
+CASES += [["-cvf", "A", "--sort=name", *o, *a] for o in (["--exclude-ignore=I"], ["--exclude-ignore-recursive=I"], ["--exclude-vcs-ignores"], ["--exclude-vcs-ignores", "--exclude-ignore=I", "--exclude=lib2"])
+          for a in (["ignored"], ["./ignored"], ["-C", "ignored", "."], ["-C", "ignored", "a", "d1", "lib2", "sub.3"], [".//ignored/."])]
+CASES += [["-cf", "A", "--exclude-ignore=I", "ignored"], ["-chvf", "A", "--exclude-ignore=I", "unignored/link"], ["-cf", "A", "tags", "--exclude-ignore=I"], ["-cf", "A", "tags", "--exclude-ignore-recursive=I"], ["-cf", "A", "tags", "--exclude-vcs-ignores"], ["-cPf", "A", "--exclude-vcs-ignores", "../w/ignored"]]
+CASES += [["-cvf", "A", "--sort=name", "--exclude-ignore=I", *("unignored/" + n for n in ns)] for ns in (["dangling", "loop", "link", "nul", "plain"], ["locked", "plain"])]
+CASES += [["-cvf", "A", "--exclude-ignore=I", "--no-recursion", "unignored/locked"], ["-cvf", "A", "--exclude-ignore=I", "tags", "unignored/directory"], ["-cvf", "A", "--exclude-ignore=I", "--exclude-tag-all=x", "unignored/directory/I"]]
+
+
 HOLES = ["-C", "../holes", "sparse"]
 for f in ("--format=gnu", "--format=oldgnu", "--format=pax", "--sparse-version=0.1", "--sparse-version=0.0", "--sparse-version=3.7"):
     f = [f] if "format" in f else [f, "--format=pax"]

@@ -230,6 +230,11 @@ pub fn read_file(path: [u8]) -> Vec<u8> needs { Sys, std.os.Libc } fails { std.o
     let stdin = path.len() == 1 && path[0] == '-'
     let fd = if stdin { 0 } else { Sys.openat(AT_FDCWD, cpath(path), std.os.O_RDONLY | std.os.O_CLOEXEC, 0)? }
     defer if !stdin { let _ = try Sys.close(fd) }
+    read_all(fd)?
+}
+
+/// What's left to read from `fd`.
+pub fn read_all(fd: i32) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
     let out: Vec<u8> = []
     let part = std.Vec.zeroed_u8(65_536)
     loop {

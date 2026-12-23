@@ -734,12 +734,15 @@ priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: s
             for f in [".#*", "*~", "#*#"] { p.exclude(f, btar.glob.Flags { wildcards: true, anchored: false, slash: true }) }
         }
         "exclude-vcs-ignores" => {
+            p.dangle(shown, .None)
             for f in [(".cvsignore", btar.options.IgnoreSyntax.Cvs), (".gitignore", .Git), (".bzrignore", .Bzr), (".hgignore", .Hg)] {
-                p.o.ignore_files.push(btar.options.IgnoreFile { name: std.bytes.of_str(f.0), recursive: !(f.1 is .Cvs), syntax: f.1 })
+                p.o.ignore_files.push(btar.options.IgnoreFile { name: std.bytes.of_str(f.0), syntax: f.1 })
             }
         }
-        "exclude-ignore" => p.o.ignore_files.push(btar.options.IgnoreFile { name: v, recursive: false, syntax: .Plain }),
-        "exclude-ignore-recursive" => p.o.ignore_files.push(btar.options.IgnoreFile { name: v, recursive: true, syntax: .Plain }),
+        "exclude-ignore" | "exclude-ignore-recursive" => {
+            p.dangle(shown, given)
+            p.o.ignore_files.push(btar.options.IgnoreFile { name: v, syntax: .Plain })
+        }
         "exclude-caches" => p.tag(b"CACHEDIR.TAG", .Contents, true),
         "exclude-caches-under" => p.tag(b"CACHEDIR.TAG", .Under, true),
         "exclude-caches-all" => p.tag(b"CACHEDIR.TAG", .All, true),

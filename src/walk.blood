@@ -33,7 +33,6 @@ priv struct Spot {
     base: u64
     cut: u64
     dev: u64
-    ignore: u64
     patterns: u64
     /// Whether it's from the command line.
     top: bool = false
@@ -62,6 +61,8 @@ pub struct Walker {
     priv users: btar.owners.Owners
     priv groups: btar.owners.Owners
     priv chunk: std.bytes.Bytes
+    /// The ignore files that apply here, the innermost last.
+    priv ignored: Vec<btar.ignore.List>
 }
 
 /// The size of a piece's buffer. There is always room for `READ` bytes and a header.
@@ -83,7 +84,7 @@ pub fn Walker.new() -> Walker {
         log: std.bytes.Bytes.new(), events: [], links: [], parts: [],
         gathered: 0, files: 0, unread: 0, path: [], depth: 0, told: [],
         users: btar.owners.Owners.new(false), groups: btar.owners.Owners.new(true),
-        chunk: std.bytes.Bytes.new(),
+        chunk: std.bytes.Bytes.new(), ignored: [],
     }
 }
 
@@ -97,12 +98,12 @@ pub fn Walker.run(mut w: Walker, job: Job, b: btar.board.Board, move task: btar.
     match task {
         .Items { from, to } => w.items(job, b, from, to),
         .Directory { place } => {
-            let s = w.move_to(place)
+            let s = w.move_to(job, place)
             let name = btar.sys.cpath(w.path)
             w.directory(job, b, btar.sys.AT_FDCWD, name, s)
         }
         .Entries { place, entries } => {
-            let s = w.move_to(place)
+            let s = w.move_to(job, place)
             let name = btar.sys.cpath(w.path)
             let fd = try { open_directory(btar.sys.AT_FDCWD, name, true, 0)? } catch { e => { w.unusable(job, "open", e, s); return w.finish(b) } }
             w.depth = 1
@@ -113,9 +114,51 @@ pub fn Walker.run(mut w: Walker, job: Job, b: btar.board.Board, move task: btar.
     w.finish(b)
 }
 
-priv fn Walker.move_to(mut w: Walker, p: btar.board.Place) -> Spot {
+priv fn Walker.move_to(mut w: Walker, job: Job, p: btar.board.Place) -> Spot needs { Files } {
     w.path = p.path.clone()
-    Spot { base: p.base, cut: p.cut, dev: p.dev, ignore: p.ignore, patterns: p.patterns }
+    let same: u64 = 0
+    while same < w.ignored.len() && same < p.ignore.len() && w.ignored[same].found.is(p.ignore[same]) { same += 1 }
+    w.ignore_first(same)
+    for i in same..p.ignore.len() { w.ignored.push(btar.ignore.List.new(p.ignore[i].clone(), job.options.ignore_files[p.ignore[i].which].syntax)) }
+    Spot { base: p.base, cut: p.cut, dev: p.dev, patterns: p.patterns }
+}
+
+/// Forget about all but the first `n` ignore files.
+priv fn Walker.ignore_first(mut w: Walker, n: u64) needs { Files } {
+    for i in n..w.ignored.len() { w.ignored[i].free() }
+    w.ignored.truncate(n)
+}
+
+/// Look for ignore files in directory `fd`. False if that's the end of it all.
+priv fn Walker.find_ignored(mut w: Walker, job: Job, fd: i32, st: std.sys.CStat) -> bool needs { Files } {
+    let files = job.options.ignore_files
+    for i in 0..files.len() {
+        let name = btar.sys.cpath(files[i].name)
+        // GNU tar doesn't know better either where it is.
+        let shown = std.bytes.Bytes.new()
+        btar.report.Report.push_name(mut shown, files[i].name)
+        let f = try { btar.sys.Sys.openat(fd, name, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0)? } catch {
+            e => {
+                if (btar.sys.Sys.faccessat(fd, name, 0, 0) ?? -1) == 0 {
+                    shown.push_str(": Cannot open: ${btar.sys.message(e.code)}")
+                    w.say(.Failure, shown.view_of().to_vec())
+                }
+                continue
+            }
+        }
+        defer btar.sys.close(f)
+        let text = try { btar.sys.read_all(f)? } catch {
+            e => {
+                shown.push_str(": ${btar.sys.message(e.code)}")
+                w.say(.Failure, shown.view_of().to_vec())
+                w.say(.Failure, std.bytes.of_str("Error is not recoverable: exiting now"))
+                w.events.push(.Stop)
+                return false
+            }
+        }
+        w.ignored.push(btar.ignore.List.new(btar.ignore.Found { dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st), which: i, text }, files[i].syntax))
+    }
+    true
 }
 
 priv fn Walker.finish(mut w: Walker, b: btar.board.Board) -> Vec<btar.board.Part> {
@@ -217,7 +260,8 @@ priv fn Walker.items(mut w: Walker, job: Job, b: btar.board.Board, from: u64, to
 priv fn Walker.item(mut w: Walker, job: Job, b: btar.board.Board, base: Vec<u8>, text: Vec<u8>, recursive: bool, patterns: u64) needs { Files } {
     let name = text[0..btar.names.trimmed(text)]
     w.path.clear()
-    let s = Spot { base: 0, cut: 0, dev: 0, ignore: 0, patterns, top: true, recursive }
+    w.ignore_first(0)
+    let s = Spot { base: 0, cut: 0, dev: 0, patterns, top: true, recursive }
     if name.len() == 0 { w.say(.Note, std.bytes.of_str("Substituting `.' for empty member name")) }
     if name.len() == 0 || name[0] != '/' { w.path.push_bytes(base); s.base = base.len() }
     if !job.options.absolute_names { s.cut = btar.names.unsafe_prefix(name) }
@@ -233,9 +277,10 @@ priv fn Walker.item(mut w: Walker, job: Job, b: btar.board.Board, base: Vec<u8>,
     w.other(job, b, btar.sys.AT_FDCWD, path, s)
 }
 
-priv fn Walker.excluded(w: Walker, job: Job, s: Spot) -> bool {
-    if s.patterns == 0 { return false }
+priv fn Walker.excluded(w: Walker, job: Job, s: Spot) -> bool needs { btar.transform.Regex } {
+    if s.patterns == 0 && w.ignored.len() == 0 { return false }
     let name = w.shown(s)
+    for l in w.ignored { if l.leaves_out(name) { return true } }
     for i in 0..s.patterns { if job.options.exclude[i].matches(name) { return true } }
     false
 }
@@ -279,7 +324,9 @@ priv fn Walker.entries(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, e
 }
 
 priv fn Walker.place(w: Walker, s: Spot) -> btar.board.Place {
-    btar.board.Place { path: w.path.clone(), base: s.base, cut: s.cut, dev: s.dev, ignore: s.ignore, patterns: s.patterns }
+    let ignore: Vec<btar.ignore.Found> = []
+    for l in w.ignored { ignore.push(l.found.clone()) }
+    btar.board.Place { path: w.path.clone(), base: s.base, cut: s.cut, dev: s.dev, ignore, patterns: s.patterns }
 }
 
 /// Something that isn't known to be a file or a directory.
@@ -433,6 +480,14 @@ priv fn Walker.directory(mut w: Walker, job: Job, b: btar.board.Board, dir: i32,
         w.path.truncate(len)
         return
     }
+    let before = w.ignored.len()
+    if job.options.ignore_files.len() == 0 || w.find_ignored(job, fd, st) { w.inside(job, b, fd, st, all, tag, len, s) }
+    w.ignore_first(before)
+}
+
+/// Directory `fd` itself, whose name is the first `len` bytes of the path, and what's in it.
+priv fn Walker.inside(mut w: Walker, job: Job, b: btar.board.Board, fd: i32, st: std.sys.CStat, all: btar.board.Entries, tag: Option<u64>, len: u64, given: Spot) needs { Files } {
+    let s = given
     let old = w.has(job, s, st)
     let ok = old || w.member(job, s, st, '5', 0, [], [])
     if ok && !old {

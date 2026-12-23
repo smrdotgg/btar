@@ -121,4 +121,45 @@ def make_sparse(t):
     settle(t)
 
 
-TREES = {"mixed": make_mixed, "many": make_many, "tags": make_tags, "times": make_times}
+def make_ignored(t):
+    """Directories with ignore files of all kinds, and names for them to match."""
+    names = ("a", "b", "a.o", "b.o", "ab", "sub", "#h", "!a", "sp ace", "x\\y", ".hid", "A", "lib", "aa")
+    word = lambda: random.choice(names + ("*", "*.o", "?", "[ab]", "a*", "*b", "s*", ".*", "[!a]*", "b.?", "\\#h", "\\!a", "sub/a", "d1/*", "*/a", "/a", "sub/", "**", "[", "a\\"))
+    regular = lambda: random.choice(("a", "^a$", "(a|b)$", "\\.o$", "[ab]", ".*\\.o", "b*", "^s.b", "sub/[ab]$", "(", "*a", "^x\\\\y$", "a{2}", "^[.]", "[A-Z]", "#h", "^ignored/.*/(a)$"))
+    lines = {
+        "I": lambda: random.choice(("", " ", "\t", "")) + word() + random.choice(("", "", " ", "\r")),
+        ".gitignore": lambda: random.choice(("", "", "!", "# ")) + word(),
+        ".cvsignore": lambda: " ".join(word() for _ in range(random.randrange(4))),
+        ".bzrignore": lambda: random.choice(("", "", "!", "!!", "#", " ")) + random.choice((word, lambda: "RE:" + regular()))(),
+        ".hgignore": lambda: random.choice((word, regular, regular, lambda: random.choice(("syntax: glob", "syntax: regexp", "syntax:glob", "syntax: odd", "# no"))))(),
+    }
+    def fill(d, depth):
+        for name in random.sample(names, random.randrange(3, len(names))):
+            write(f"{d}/{name}", b"")
+        for name, line in lines.items():
+            if random.random() < (0.15 if depth else 1):
+                write(f"{d}/{name}", "\n".join(line() for _ in range(random.randrange(1, 4))).encode() + random.choice((b"", b"\n")))
+        for i in range(4) if depth < 4 else ():
+            fill(f"{d}/{random.choice(('d', 'lib', 'sub.'))}{i}", depth + 1)
+    fill(t, 0)
+    for name in lines:
+        # Or little would be left.
+        write(f"{t}/{name}", b"aa\n")
+    settle(t)
+
+
+def make_unignored(t):
+    """Ignore files that aren't files, or can't be read."""
+    for name in ("directory/I/x", "dangling/a", "loop/a", "link/a", "nul/a", "locked/a", "plain/a", "plain/b"):
+        write(f"{t}/{name}", b"")
+    os.symlink("nowhere", f"{t}/dangling/I")
+    os.symlink("I", f"{t}/loop/I")
+    os.symlink("../plain/I", f"{t}/link/I")
+    write(f"{t}/plain/I", b"a\n")
+    write(f"{t}/nul/I", b"a\0b\nb\n")
+    write(f"{t}/locked/I", b"a\n")
+    os.chmod(f"{t}/locked/I", 0)
+    settle(t)
+
+
+TREES = {"mixed": make_mixed, "many": make_many, "tags": make_tags, "times": make_times, "ignored": make_ignored, "unignored": make_unignored}

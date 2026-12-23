@@ -15,8 +15,8 @@ pub struct Place {
     pub cut: u64
     /// The file system its parent is on.
     pub dev: u64
-    /// Which set of patterns from ignore files applies here. Zero for none.
-    pub ignore: u64
+    /// The ignore files that apply here.
+    pub ignore: Vec<btar.ignore.Found>
     /// How many of the patterns to exclude apply here.
     pub patterns: u64
 }

@@ -14,8 +14,12 @@ pub struct Groups { pub at: [u64; 20] }
 pub shareable extern service Regex {
     fn regcomp(mut into: Compiled, @ptr pattern: [u8], flags: i32) -> i32 = "regcomp";
     fn regexec(re: Compiled, @ptr text: [u8], count: u64, mut groups: Groups, flags: i32) -> i32 = "regexec";
+    fn regfree(mut re: Compiled) = "regfree";
     fn regerror(code: i32, re: Compiled, mut into: [u8]) -> u64 = "regerror";
 }
+
+/// For regular expressions as in `egrep`.
+pub const EXTENDED: i32 = 1
 
 @derive(Copy, Eq)
 pub enum Case { None, Upper, Lower, UpperOne, LowerOne }

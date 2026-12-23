@@ -59,7 +59,6 @@ pub struct Tag {
 /// A file in each directory that lists what to exclude there.
 pub struct IgnoreFile {
     pub name: Vec<u8>
-    pub recursive: bool
     pub syntax: IgnoreSyntax
 }
 
