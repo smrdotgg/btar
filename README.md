@@ -25,7 +25,7 @@ The script checks the download against its SHA-256 sum and puts one file in `~/.
 choose another place or version:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/smrdotgg/btar/main/install.sh | BTAR_DIR=/usr/local/bin BTAR_VERSION=v0.2.0 sh
+curl -fsSL https://raw.githubusercontent.com/smrdotgg/btar/main/install.sh | BTAR_DIR=/usr/local/bin BTAR_VERSION=v0.3.0 sh
 ```
 
 You can also take an archive from the [releases page](https://github.com/smrdotgg/btar/releases).
@@ -80,81 +80,105 @@ Some things are better on purpose:
 ## Benchmarks
 
 <!-- benchmarks: written by bench/report.py -->
-Seconds, the median of several runs, on GitHub's runners with 4 CPUs. In brackets: how many times as long as btar it takes.
+Seconds if there's no unit, the median of several runs, on GitHub's runners with 4 CPUs. In brackets: how many times as long as btar it takes.
 
 **Linux 6.12** (86,668 files, 1,477 MB), x86-64
 
 |  | btar | GNU tar | bsdtar | Best of the others |
 |---|---:|---:|---:|---:|
-| `-cf` | **0.52** | 1.18 (2.3×) | 1.65 (3.2×) | 1.14 (2.2×), busybox |
-| `-xf` | **1.02** | 1.99 (2.0×) | 2.65 (2.6×) |  |
-| `-tf` | **0.11** | 0.16 (1.5×) | 0.31 (2.8×) | 0.12 (1.1×), busybox |
-| `-czf` | **6.21** | 11.65 (1.9×) | 32.48 (5.2×) | 36.45 (5.9×), busybox |
-| `-xzf` | **1.48** | 4.66 (3.1×) | 5.88 (4.0×) |  |
-| `--zstd -cf` | 2.43 | 2.77 (1.1×) | **2.26** (0.9×) |  |
-| `--zstd -xf` | **1.56** | 2.73 (1.7×) | 3.80 (2.4×) |  |
+| `-cf` | **0.37** | 1.67 (4.5×) | 2.37 (6.4×) | 1.56 (4.2×), busybox |
+| `-xf` | **1.14** | 3.00 (2.6×) | 4.35 (3.8×) |  |
+| `-tf` | **39 ms** | 174 ms (4.4×) | 275 ms (7.0×) | 159 ms (4.0×), busybox |
+| `-czf` | **4.91** | 9.93 (2.0×) | 29.95 (6.1×) | 31.26 (6.4×), busybox |
+| `-xzf` | **1.56** | 4.10 (2.6×) | 6.62 (4.2×) |  |
+| `--zstd -cf` | **1.68** | 2.41 (1.4×) | 2.35 (1.4×) |  |
+| `--zstd -xf` | **1.67** | 3.62 (2.2×) | 5.29 (3.2×) |  |
 
 **Linux 6.12** (86,668 files, 1,477 MB), ARM64
 
 |  | btar | GNU tar | bsdtar | Best of the others |
 |---|---:|---:|---:|---:|
-| `-cf` | **0.41** | 1.24 (3.1×) | 1.84 (4.5×) | 1.15 (2.8×), busybox |
-| `-xf` | **0.77** | 1.97 (2.6×) | 2.96 (3.8×) |  |
-| `-tf` | **0.11** | 0.16 (1.5×) | 0.29 (2.7×) | 0.13 (1.2×), busybox |
-| `-czf` | **3.34** | 7.11 (2.1×) | 25.92 (7.8×) | 25.73 (7.7×), busybox |
-| `-xzf` | **1.03** | 2.82 (2.7×) | 4.79 (4.6×) |  |
-| `--zstd -cf` | **1.54** | 1.90 (1.2×) | 1.78 (1.2×) |  |
-| `--zstd -xf` | **1.09** | 2.37 (2.2×) | 4.04 (3.7×) |  |
+| `-cf` | **0.35** | 1.18 (3.3×) | 1.76 (5.0×) | 1.09 (3.1×), busybox |
+| `-xf` | **0.76** | 1.95 (2.6×) | 2.85 (3.7×) |  |
+| `-tf` | **35 ms** | 161 ms (4.6×) | 286 ms (8.2×) | 132 ms (3.8×), busybox |
+| `-czf` | **3.16** | 7.06 (2.2×) | 25.76 (8.1×) | 25.67 (8.1×), busybox |
+| `-xzf` | **1.01** | 2.82 (2.8×) | 4.76 (4.7×) |  |
+| `--zstd -cf` | **1.17** | 1.90 (1.6×) | 1.78 (1.5×) |  |
+| `--zstd -xf` | **1.17** | 2.34 (2.0×) | 4.09 (3.5×) |  |
 
 **`node_modules`** (91,643 files, 688 MB), x86-64
 
 |  | btar | GNU tar | bsdtar | Best of the others |
 |---|---:|---:|---:|---:|
-| `-cf` | **0.27** | 1.13 (4.3×) | 1.89 (7.1×) | 1.19 (4.5×), busybox |
-| `-xf` | **1.49** | 2.70 (1.8×) | 4.13 (2.8×) |  |
-| `-tf` | **0.05** | 0.13 (2.7×) | 0.24 (5.0×) | 0.14 (3.0×), uutils tar |
-| `-czf` | **3.09** | 6.91 (2.2×) | 21.04 (6.8×) | 21.79 (7.1×), busybox |
-| `-xzf` | **1.84** | 3.97 (2.2×) | 5.68 (3.1×) |  |
-| `--zstd -cf` | **1.24** | 1.69 (1.4×) | 2.17 (1.7×) |  |
-| `--zstd -xf` | **1.86** | 3.13 (1.7×) | 4.65 (2.5×) |  |
+| `-cf` | **0.26** | 0.60 (2.3×) | 0.99 (3.7×) | 0.67 (2.5×), busybox |
+| `-xf` | **0.81** | 1.21 (1.5×) | 1.76 (2.2×) |  |
+| `-tf` | **39 ms** | 95 ms (2.4×) | 199 ms (5.1×) | 89 ms (2.3×), busybox |
+| `-czf` | **2.75** | 6.11 (2.2×) | 17.97 (6.5×) | 20.11 (7.3×), busybox |
+| `-xzf` | **1.07** | 2.69 (2.5×) | 3.42 (3.2×) |  |
+| `--zstd -cf` | **0.92** | 1.33 (1.4×) | 1.44 (1.6×) |  |
+| `--zstd -xf` | **1.05** | 1.47 (1.4×) | 2.22 (2.1×) |  |
 
 **`node_modules`** (91,643 files, 688 MB), ARM64
 
 |  | btar | GNU tar | bsdtar | Best of the others |
 |---|---:|---:|---:|---:|
-| `-cf` | **0.25** | 0.78 (3.1×) | 1.39 (5.5×) | 0.82 (3.3×), busybox |
-| `-xf` | **0.97** | 1.69 (1.7×) | 2.61 (2.7×) |  |
-| `-tf` | **0.06** | 0.12 (1.9×) | 0.25 (4.0×) | 0.13 (2.1×), busybox |
-| `-czf` | **2.08** | 5.02 (2.4×) | 18.20 (8.7×) | 18.06 (8.7×), busybox |
-| `-xzf` | **1.18** | 2.63 (2.2×) | 3.91 (3.3×) |  |
-| `--zstd -cf` | **1.06** | 1.31 (1.2×) | 1.70 (1.6×) |  |
-| `--zstd -xf` | **1.17** | 1.95 (1.7×) | 3.22 (2.7×) |  |
+| `-cf` | **0.25** | 0.79 (3.1×) | 1.40 (5.6×) | 0.82 (3.3×), busybox |
+| `-xf` | **0.95** | 1.70 (1.8×) | 2.63 (2.8×) |  |
+| `-tf` | **35 ms** | 117 ms (3.3×) | 247 ms (7.0×) | 130 ms (3.7×), busybox |
+| `-czf` | **1.98** | 5.02 (2.5×) | 18.23 (9.2×) | 18.09 (9.1×), busybox |
+| `-xzf` | **1.19** | 2.63 (2.2×) | 3.98 (3.4×) |  |
+| `--zstd -cf` | **0.77** | 1.30 (1.7×) | 1.72 (2.2×) |  |
+| `--zstd -xf` | **1.21** | 1.95 (1.6×) | 3.28 (2.7×) |  |
 
 **Four large files** (4 files, 2,694 MB), x86-64
 
 |  | btar | GNU tar | bsdtar | Best of the others |
 |---|---:|---:|---:|---:|
-| `-cf` | 1.59 | 2.17 (1.4×) | 2.04 (1.3×) | **1.18** (0.7×), busybox |
-| `-xf` | **0.49** | 2.28 (4.6×) | 1.26 (2.6×) |  |
-| `-tf` | 2 ms | 2 ms (0.9×) | 3 ms (1.8×) | **1 ms** (0.5×), busybox |
-| `-czf` | **12.40** | 19.40 (1.6×) | 55.05 (4.4×) | 58.49 (4.7×), busybox |
-| `-xzf` | **1.75** | 5.60 (3.2×) | 4.62 (2.6×) |  |
-| `--zstd -cf` | 3.03 | 4.36 (1.4×) | **2.70** (0.9×) |  |
-| `--zstd -xf` | **1.51** | 3.63 (2.4×) | 2.57 (1.7×) |  |
+| `-cf` | **0.63** | 2.18 (3.5×) | 2.04 (3.2×) | 1.17 (1.9×), busybox |
+| `-xf` | **0.31** | 2.28 (7.4×) | 1.26 (4.1×) |  |
+| `-tf` | 1.2 ms | 1.5 ms (1.3×) | 3.1 ms (2.6×) | **1.0 ms** (0.8×), busybox |
+| `-czf` | **12.14** | 19.56 (1.6×) | 55.01 (4.5×) | 58.66 (4.8×), busybox |
+| `-xzf` | **1.74** | 5.55 (3.2×) | 4.63 (2.7×) |  |
+| `--zstd -cf` | **2.53** | 4.34 (1.7×) | 2.71 (1.1×) |  |
+| `--zstd -xf` | **1.48** | 3.54 (2.4×) | 2.57 (1.7×) |  |
 
 **Four large files** (4 files, 2,694 MB), ARM64
 
 |  | btar | GNU tar | bsdtar | Best of the others |
 |---|---:|---:|---:|---:|
-| `-cf` | **0.66** | 1.38 (2.1×) | 1.25 (1.9×) | 0.77 (1.2×), busybox |
-| `-xf` | **0.36** | 1.43 (4.0×) | 0.89 (2.5×) |  |
-| `-tf` | 1 ms | 1 ms (1.0×) | 3 ms (2.0×) | **1 ms** (0.7×), busybox |
-| `-czf` | **6.24** | 11.71 (1.9×) | 41.64 (6.7×) | 44.43 (7.1×), busybox |
-| `-xzf` | **1.47** | 3.57 (2.4×) | 3.33 (2.3×) |  |
-| `--zstd -cf` | 1.96 | 2.55 (1.3×) | **1.88** (1.0×) |  |
-| `--zstd -xf` | **1.15** | 2.21 (1.9×) | 2.14 (1.9×) |  |
+| `-cf` | **0.43** | 1.41 (3.3×) | 1.30 (3.0×) | 0.79 (1.8×), busybox |
+| `-xf` | **0.26** | 1.45 (5.5×) | 0.92 (3.5×) |  |
+| `-tf` | 1.2 ms | 1.5 ms (1.2×) | 2.7 ms (2.2×) | **1.0 ms** (0.8×), busybox |
+| `-czf` | **6.14** | 11.66 (1.9×) | 41.97 (6.8×) | 44.83 (7.3×), busybox |
+| `-xzf` | **1.51** | 3.62 (2.4×) | 3.39 (2.2×) |  |
+| `--zstd -cf` | **1.59** | 2.63 (1.7×) | 1.95 (1.2×) |  |
+| `--zstd -xf` | **1.21** | 2.28 (1.9×) | 2.25 (1.9×) |  |
 
-GNU tar has the help of `pigz` or `zstd -T0` wherever that's faster. Others count if what they make is right: tools whose archives or trees differ from the original are left out here. The CPUs were AMD EPYC 7763 64-Core Processor (x86-64) and Neoverse-N2 (ARM64).
+**`lodash`** (1,054 files, 1 MB), x86-64
+
+|  | btar | GNU tar | bsdtar | Best of the others |
+|---|---:|---:|---:|---:|
+| `-cf` | **7.3 ms** | 10.8 ms (1.5×) | 22.3 ms (3.1×) | 13.2 ms (1.8×), busybox |
+| `-xf` | **25 ms** | 37 ms (1.5×) | 52 ms (2.1×) |  |
+| `-tf` | **2.1 ms** | 2.8 ms (1.4×) | 5.3 ms (2.6×) | 2.3 ms (1.1×), uutils tar |
+| `-czf` | **19.6 ms** | 25.9 ms (1.3×) | 66.9 ms (3.4×) | 49.4 ms (2.5×), busybox |
+| `-xzf` | **33 ms** | 41 ms (1.3×) | 56 ms (1.7×) |  |
+| `--zstd -cf` | **11.8 ms** | 19.8 ms (1.7×) | 31.4 ms (2.7×) |  |
+| `--zstd -xf` | **34 ms** | 42 ms (1.2×) | 55 ms (1.6×) |  |
+
+**`lodash`** (1,054 files, 1 MB), ARM64
+
+|  | btar | GNU tar | bsdtar | Best of the others |
+|---|---:|---:|---:|---:|
+| `-cf` | **4.7 ms** | 6.6 ms (1.4×) | 14.7 ms (3.1×) | 7.8 ms (1.7×), busybox |
+| `-xf` | **13.8 ms** | 16.7 ms (1.2×) | 25.3 ms (1.8×) |  |
+| `-tf` | **1.9 ms** | 2.4 ms (1.3×) | 4.3 ms (2.3×) | 2.3 ms (1.2×), busybox |
+| `-czf` | **13.7 ms** | 19.1 ms (1.4×) | 49.1 ms (3.6×) | 37.3 ms (2.7×), busybox |
+| `-xzf` | **16.1 ms** | 18.7 ms (1.2×) | 27.6 ms (1.7×) |  |
+| `--zstd -cf` | **8.3 ms** | 14.0 ms (1.7×) | 21.2 ms (2.5×) |  |
+| `--zstd -xf` | **16.5 ms** | 18.4 ms (1.1×) | 27.3 ms (1.7×) |  |
+
+GNU tar has the help of `pigz` or `zstd -T0` wherever that's faster. Others count if what they make is right: tools whose archives or trees differ from the original are left out here. Of those, these took less time than btar: rargz with `--zstd -cf` (Four large files, x86-64: 2.49 s, btar 2.53 s). The CPUs were AMD EPYC 7763 64-Core Processor (x86-64) and Neoverse-N2 (ARM64).
 <!-- end of benchmarks -->
 
 [All results](bench/results.md) has each tool's times, processor time, memory and version. To repeat

@@ -1,11 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - gzip archives from a pipe (`curl … | tar -xz`) are decompressed on all CPUs from the start, and
   archives go to pipes in larger pieces.
-- `--zstd -cf` takes 15 to 30% less time, for archives that are 0.1% larger, and `-czf` 2 to 5% less.
-- Archives of large files are made in 35 to 45% less time. Files from 4 MB on are copied by two threads, one of which
+- `--zstd -cf` takes 15 to 30% less time, for archives that are 0.1% larger, and `-czf` 1 to 4% less.
+- Archives of large files are made in 35 to 60% less time. Files from 4 MB on are copied by two threads, one of which
   reads while the other writes.
 - Replacing an existing archive no longer waits until the new one is on the disk, which ext4 and XFS
   have programs do when they close the file. As with archives that are new, that happens within the
@@ -26,7 +26,7 @@
 - `-P` with `--one-top-level` is refused, as GNU tar does.
 - Any number of names to leave out (`--exclude`, `-X`) takes hardly longer than one. Before, each file was
   compared with each name.
-- Large archives are listed 2 to 3 times as fast, as several threads look for the headers. The same goes for
+- Large archives are listed 1.5 to 3 times as fast, as several threads look for the headers. The same goes for
   extracting a few members, and for finding the end to add more. Small ones take less time than before, too.
 - A listing that can't be written, to a full disk for example, is an error, as is a message. Before, the exit
   status didn't tell.

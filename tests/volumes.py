@@ -31,7 +31,11 @@ SCRIPT = """cat > scr <<'X'
 #!/bin/sh
 echo "vol=$TAR_VOLUME arch=$TAR_ARCHIVE bf=$TAR_BLOCKING_FACTOR sub=$TAR_SUBCOMMAND fmt=$TAR_FORMAT v=$TAR_VERSION args=$*" >&2
 [ "$1" = name ] && echo "w/new-$TAR_VOLUME" >&$TAR_FD
-[ "$1" = two ] && printf 'w/one\\nw/two\\n' >&$TAR_FD
+# Both at once, as some shells' printf writes line by line, and tar may be gone after the first.
+[ "$1" = two ] && cat >&$TAR_FD <<'Y'
+w/one
+w/two
+Y
 [ "$1" = bad ] && exit 3
 exit 0
 X
