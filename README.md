@@ -66,6 +66,9 @@ Some things are better on purpose:
 - Archives on other machines (`-f host:file`, through `rsh` or `ssh`) take a fraction of the time, as btar
   doesn't wait for one record to arrive before it sends the next. Every host that `ssh` knows will do,
   and `--rsh-command` may have options (`"ssh -p 2222"`).
+- Long lists of names cost next to nothing. GNU tar compares each member with each name: with 30,000 names
+  after `-T`, it needs 54 seconds to list an archive of 100,000 files, and btar 0.1. The same goes for
+  extracting and `--delete`.
 - `-u --wildcards` updates the members that a pattern matches, each of them once.
 
 ## Benchmarks
