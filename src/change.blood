@@ -365,6 +365,7 @@ pub fn delete(move o: btar.options.Options) needs { Changing } fails { btar.repo
 
 /// Add the members of other archives to the end of one.
 pub fn concatenate(move o: btar.options.Options) needs { Changing } fails { btar.report.Stop } {
+    btar.report.Report.redirect(btar.archive.voice(o, 1)?)
     let started = std.time.wall_ns()
     let name = name_of(o)
     let all = o.ignore_zeros
@@ -383,6 +384,9 @@ pub fn concatenate(move o: btar.options.Options) needs { Changing } fails { btar
         far = .Some(move p)
     }
     let t = Target { fd: r.source.fd, far, name, record: o.blocking * BLOCK, at: end, from: end, tally: r.source.tally }
+    // What's read of the others doesn't count.
+    let every = o.checkpoint
+    o.checkpoint = 0
     let own = std.sys.zero_stat()
     let _ = std.os.Libc.fstat(t.fd, mut own) ?? 0
     let base: Vec<u8> = []
@@ -410,6 +414,7 @@ pub fn concatenate(move o: btar.options.Options) needs { Changing } fails { btar
     } catch { btar.report.Stop { code } => .Some(btar.report.Stop { code }) }
     if t.at > end || t.waiting.len() > 0 || end == 0 { t.finish()? }
     t.close()?
+    o.checkpoint = every
     if failed is .Some(f) { fail f }
     if o.verify { let _ = btar.verify.verify(o, t.tally, false)? }
     if o.totals { btar.totals.say("written", t.at - end / t.record * t.record, std.time.wall_ns() - started) }

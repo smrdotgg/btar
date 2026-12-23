@@ -722,9 +722,8 @@ priv fn Walker.inside(mut w: Walker, job: Job, b: btar.board.Board, fd: i32, st:
     let text = if job.options.warnings & btar.warnings.FILE_CHANGED != 0 { w.about(s, "file changed as we read it") } else { [] }
     if done { w.say(differing(job.options), text); return }
     // Others still have to read some of what's in it.
-    let c = std.sys.stat_ctime(st)
     w.settle()
-    w.events.push(.Check { path: w.path.clone(), changed: btar.dates.Time { sec: c.sec, nsec: c.nsec }, text })
+    w.events.push(.Check { path: w.path.clone(), before: btar.board.Look.of(st), text })
 }
 
 /// What it says about the exit status that a file isn't what it was when we first looked at it.
@@ -833,10 +832,9 @@ priv fn Walker.regular(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, n
     if got < size && (size > BIG || several) {
         // The writer does it.
         w.link(job, s, st, '0', size, [], from)
-        let c = std.sys.stat_ctime(st)
         handed = true
         if job.options.remove_files { w.remove(false) }
-        w.flush(b, .Some(btar.board.Contents { fd, size, runs: [btar.board.Run { at: 0, len: size }], shown: w.shown(s).to_vec(), changed: btar.dates.Time { sec: c.sec, nsec: c.nsec }, accessed: before }))
+        w.flush(b, .Some(btar.board.Contents { fd, size, runs: [btar.board.Run { at: 0, len: size }], shown: w.shown(s).to_vec(), before: btar.board.Look.of(st), accessed: before }))
         return
     }
     w.out.len += got
@@ -867,9 +865,8 @@ priv fn Walker.sparse(mut w: Walker, job: Job, b: btar.board.Board, fd: i32, st:
         let from = w.out.len
         w.out.push_bytes(w.head.view_of())
         w.link(job, s, st, '0', size, [], from)
-        let c = std.sys.stat_ctime(st)
         if job.options.remove_files { w.remove(false) }
-        w.flush(b, .Some(btar.board.Contents { fd, size, runs, shown: w.shown(s).to_vec(), changed: btar.dates.Time { sec: c.sec, nsec: c.nsec }, accessed: before }))
+        w.flush(b, .Some(btar.board.Contents { fd, size, runs, shown: w.shown(s).to_vec(), before: btar.board.Look.of(st), accessed: before }))
         return true
     }
     if w.out.room() < w.head.len + stored + 512 { w.flush(b, .None) }
@@ -917,8 +914,7 @@ priv fn read_some(fd: i32, mut into: [u8]) -> u64 needs { std.os.Libc } fails { 
 priv fn altered(fd: i32, st: std.sys.CStat) -> bool needs { std.os.Libc } {
     let now = std.sys.zero_stat()
     let _ = std.os.Libc.fstat(fd, mut now) ?? 0
-    let (a, b) = (std.sys.stat_ctime(st), std.sys.stat_ctime(now))
-    a.sec != b.sec || a.nsec != b.nsec || std.sys.stat_size(st) != std.sys.stat_size(now)
+    btar.board.Look.of(st) != btar.board.Look.of(now)
 }
 
 /// Read what's left of a file of `size` bytes, of which we have `have`. False if it has fewer now.

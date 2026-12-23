@@ -154,7 +154,9 @@ def read_cases(names):
     yield ["-tzf", "."]
     yield ["-tzf", "tiny.zst"]
     yield ["--zstd", "-tf", "tiny.gz"]
-    for option, end in ("-z", "Z"), ("--zstd", "xz"), ("--zstd", "lzma"):
+    # Not every zstd knows these.
+    more = [("--zstd", end) for end in ("xz", "lzma") if os.path.exists(f"tiny.{end}") and subprocess.run(["zstd", "-qdc", f"tiny.{end}"], capture_output=True).returncode == 0]
+    for option, end in [("-z", "Z"), *more]:
         yield [option, "-tf", f"tiny.{end}"]
         yield [option, "-xf", f"tiny.{end}", "t/one"]
     yield ["--test-label", "-zf", "tiny.gz"]

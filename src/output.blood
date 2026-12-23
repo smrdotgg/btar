@@ -347,6 +347,8 @@ priv fn gather(fd: i32, pieces: Vec<btar.board.Piece>, from: u64, to: u64) -> i6
         let len = pieces[i].data.len
         if len > 0 { spans.push(btar.sys.Span { at: btar.sys.address(pieces[i].data.data), len }) }
     }
+    // macOS wants at least one.
+    if spans.len() == 0 { return 0 }
     btar.sys.Sys.writev(fd, spans, spans.len().to_i32())?
 }
 

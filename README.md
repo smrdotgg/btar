@@ -72,7 +72,9 @@ Some things are better on purpose:
 - `--one-top-level` is for all members, as GNU tar's manual says. GNU tar 1.35 does without it if some are
   named on the command line.
 - `-d` compares the modes of directories in incremental archives, too.
-- `-u --wildcards` updates the members that a pattern matches, each of them once.
+- `-u` with a directory adds what's new in it, whatever the archive has of it. If that has only some of the
+  files, GNU tar adds nothing at all. With `--wildcards`, the members that a pattern matches are updated, each of
+  them once.
 
 ## Benchmarks
 

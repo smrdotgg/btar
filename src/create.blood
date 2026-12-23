@@ -249,11 +249,10 @@ priv fn Scribe.happen(mut s: Scribe, job: btar.walk.Job, events: Vec<btar.board.
             let l = btar.listing.Line { meta: line.meta, user: line.user.clone(), group: line.group.clone(), name: line.name.clone(), link: line.link.clone(), block: s.block + line.block, mark: line.mark }
             s.lister.push(mut s.text, l)
         }
-        .Check { path, changed, text } => {
+        .Check { path, before, text } => {
             let st = std.sys.zero_stat()
             let there = (btar.sys.Sys.fstatat(btar.sys.AT_FDCWD, btar.sys.cpath(path), mut st, if job.options.dereference { 0 } else { std.os.AT_SYMLINK_NOFOLLOW }) ?? -1) == 0
-            let now = std.sys.stat_ctime(st)
-            if there && now.sec == changed.sec && now.nsec == changed.nsec { continue }
+            if there && btar.board.Look.of(st) == before { continue }
             s.flush_text()
             btar.report.Report.say(btar.walk.differing(job.options), text)
         }
@@ -380,8 +379,7 @@ priv fn Scribe.copy_contents(mut s: Scribe, job: btar.walk.Job, b: btar.board.Bo
     }
     let now = std.sys.zero_stat()
     let _ = std.os.Libc.fstat(c.fd, mut now) ?? 0
-    let t = std.sys.stat_ctime(now)
-    if short == 0 && (t.sec != c.changed.sec || t.nsec != c.changed.nsec) {
+    if short == 0 && btar.board.Look.of(now) != c.before {
         s.differs(job, c.shown, warnings & btar.warnings.FILE_CHANGED != 0, "file changed as we read it")
     }
     if c.accessed is .Some(a) { btar.sys.touch_access(c.fd, a) }

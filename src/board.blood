@@ -59,6 +59,24 @@ pub struct Listed {
     pub top: bool
 }
 
+/// What the archive tells of a file. While that stays the same, others may do with it as they like, such as
+/// making links to it.
+@derive(Copy, Eq)
+pub struct Look {
+    mtime: btar.dates.Time
+    mode: u32
+    uid: u32
+    gid: u32
+    size: u64
+}
+
+pub fn Look.of(st: std.sys.CStat) -> Look {
+    let mode = std.sys.stat_mode(st).to_u32()
+    // That of a directory is its own business.
+    let size = if mode & 0o170000 == 0o040000 { 0 } else { std.sys.stat_size(st).to_u64() }
+    Look { mtime: btar.sys.mtime(st), mode, uid: std.sys.stat_uid(st), gid: std.sys.stat_gid(st), size }
+}
+
 /// Something to be said, or done, when its turn comes.
 pub enum Event {
     Say { kind: btar.report.Kind, text: Vec<u8> }
@@ -69,8 +87,8 @@ pub enum Event {
     /// A line for the listing which depends on the lines before it. `block` counts from the start
     /// of the piece.
     Line { line: btar.listing.Line }
-    /// Say `text` if directory `path` has changed since `changed`.
-    Check { path: Vec<u8>, changed: btar.dates.Time, text: Vec<u8> }
+    /// Say `text` if directory `path` isn't as it was `before`.
+    Check { path: Vec<u8>, before: Look, text: Vec<u8> }
     /// Delete this once the archive is complete.
     Remove { path: Vec<u8>, directory: bool }
     /// There's no point in going on.
@@ -109,7 +127,8 @@ pub struct Contents {
     pub size: u64
     pub runs: Vec<Run>
     pub shown: Vec<u8>
-    pub changed: btar.dates.Time
+    /// What it was when we first looked at it.
+    pub before: Look
     /// The access time to put back afterwards.
     pub accessed: Option<std.os.Timespec>
 }

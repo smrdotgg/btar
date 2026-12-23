@@ -146,6 +146,8 @@ $ cat i8
 $ cat i9; echo more >> t/d/b; touch -d 2020-01-01T00:00:00Z t/d/b
 -df 0.tar --index-file=i10
 $ cat i10
+-Af 0.tar w.tar --index-file=i11
+$ cat i11
 """}
 
 # Standard input, output or error may be closed or full. Nothing that's meant for them gets into the archive.
@@ -159,7 +161,7 @@ STEPS["losing"] += "\n$ [ -e /dev/full ] || exit 0; exec 2>&1; mkdir z; cd z; rm
 
 # A question leaves the time to change something that's being read.
 STEPS["changing"] = "$ mkdir -p t/d; echo 1 > t/f; echo 2 > t/d/g\n" + "\n".join(f"$ exec 2>&1; (echo y; echo y; sleep 0.2; {act}; yes | head -n 9) | (tar -cwf w.tar --sort=name t {o}; echo $?); tar -tf w.tar" for act, o in (
-    ("touch t/new", ""), ("touch t/d/new", ""), ("touch t/new t/d/new", "--warning=no-file-changed"), ("touch t/new t/d/new", "--ignore-failed-read"), ("chmod 755 t", "-b1"), ("touch t/d/new", "t/f"), ("rm t/d/new", "--exclude-tag=g"),
+    ("touch t/new", ""), ("touch t/d/new", ""), ("touch t/new t/d/new", "--warning=no-file-changed"), ("touch t/new t/d/new", "--ignore-failed-read"), ("chmod 700 t", "-b1"), ("chmod 700 t", ""), ("ln t/f f; touch -d 2020-01-01T00:00:00Z t", "") if sys.platform != "darwin" else ("ln t/f f", ""), ("rm f", ""), ("touch t/d/new", "t/f"), ("rm t/d/new", "--exclude-tag=g"),
     ("mv t/f t/g", ""), ("touch t/d/h", "--remove-files; ls t")))
 
 

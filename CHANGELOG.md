@@ -29,6 +29,7 @@
 - A listing that can't be written, to a full disk for example, is an error, as is a message. Before, the exit
   status didn't tell.
 - If standard output or error is closed (`2>&-`), messages can't end up in the archive.
+- A file that others make links to while it is read hasn't changed. What counts is what the archive tells of it.
 - Directories that changed while they were archived are reported, with exit status 1, as files are. A new file in
   them may not be in the archive.
 - `-xzf` takes archives made by `compress` (`.tar.Z`), and `--zstd` those made by `xz`, as GNU tar's helpers do.
