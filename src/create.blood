@@ -18,28 +18,30 @@ priv struct Scribe {
     directories: Vec<Vec<u8>>
     /// The block the current piece starts at.
     block: u64
-    copy: Vec<u8>
+    /// What was next on the board when others began to work on it.
+    first: Option<btar.board.Next>
 }
+
+bundle Making = { btar.walk.Files, btar.child.Spawn }
 
 /// As much as is written in one go.
 const MOST: u64 = 2 << 20
 /// How much may wait to be written.
 const BUDGET: u64 = 64 << 20
 
-pub fn create(move o: btar.options.Options) needs { btar.walk.Files, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { btar.report.Stop } {
+pub fn create(move o: btar.options.Options) needs { Making, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { btar.report.Stop } {
     let name: Vec<u8> = if o.archives.len() > 0 { o.archives[0].clone() } else { std.bytes.of_str("-") }
-    let sink = btar.output.open(name, o.blocking * 512)?
-    let st = std.sys.zero_stat()
-    let _ = std.os.Libc.fstat(sink.fd, mut st) ?? 0
-    let regular = std.sys.stat_mode(st) & 0o170000 == 0o100000
+    let width = std.num.min<u64>(std.tasks.Tasks.width(), 63)
+    let sink = btar.output.open(name, o, width)?
     let lines = o.verbose > 1 || o.block_number
-    let voice = voice_of(o, sink.fd)?
+    let voice = voice_of(o, sink.open)?
     let job = btar.walk.Job {
         header: btar.header.Writer { format: o.format, pax: o.pax.clone(), pid: btar.sys.Sys.getpid() },
         base_of: [], bases: [[]],
         track: o.dereference || o.items.len() > 1 && (o.transforms.len() > 0 || btar.names.overlap(o.items)),
         nowhere: sink.nowhere,
-        archive: if regular { .Some((std.sys.stat_dev(st), std.sys.stat_ino(st))) } else { .None },
+        archive: sink.identity,
+        plan: sink.plan(),
         settled: std.time.wall_ns() / 1_000_000_000 - 1,
         lines,
         options: move o,
@@ -48,7 +50,7 @@ pub fn create(move o: btar.options.Options) needs { btar.walk.Files, std.sys.Env
     let s = Scribe {
         lister: btar.listing.Lister.of(job.options, job.options.verbose > 1),
         sink, voice, text: std.bytes.Bytes.new(),
-        seen: Map.new(), names: [], left: [], said: [], files: [], directories: [], block: 0, copy: [],
+        seen: Map.new(), names: [], left: [], said: [], files: [], directories: [], block: 0, first: .None,
     }
     let parts: Vec<btar.board.Part> = [first_piece(job)]
     let i: u64 = 0
@@ -59,9 +61,8 @@ pub fn create(move o: btar.options.Options) needs { btar.walk.Files, std.sys.Env
     }
     let b = btar.board.Board.new(parts, BUDGET)
     defer b.release()
-    s = fill(job, b, move s)?
+    s = fill(job, b, move s, width)?
     s.flush_text()
-    s.sink.finish()?
     if job.options.check_links { s.report_missing() }
     s.remove_all()
 }
@@ -81,13 +82,13 @@ priv fn first_piece(job: btar.walk.Job) -> btar.board.Part needs { std.sys.Env, 
 }
 
 /// Where the names of members go: to standard output, unless the archive does.
-priv fn voice_of(o: btar.options.Options, archive: i32) -> i32 needs { btar.walk.Files } fails { btar.report.Stop } {
+priv fn voice_of(o: btar.options.Options, open: bool) -> i32 needs { btar.walk.Files } fails { btar.report.Stop } {
     if o.index_file is .Some(name) {
         return try { btar.sys.Sys.openat(btar.sys.AT_FDCWD, btar.sys.cpath(name), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC, 0o666)? } catch {
             e => { btar.report.cannot("open", name, e); fail btar.report.gone() }
         }
     }
-    if archive == 1 { 2 } else { 1 }
+    if open { 2 } else { 1 }
 }
 
 /// Work out which directory each item counts from.
@@ -106,12 +107,13 @@ priv fn find_bases(mut job: btar.walk.Job) {
 }
 
 /// Have walkers fill the board while pieces are written.
-priv fn fill(job: btar.walk.Job, b: btar.board.Board, move s: Scribe) -> Scribe needs { btar.walk.Files, std.tasks.Tasks } fails { btar.report.Stop } {
+priv fn fill(job: btar.walk.Job, b: btar.board.Board, move s: Scribe, width: u64) -> Scribe needs { Making, std.tasks.Tasks } fails { btar.report.Stop } {
     let w = btar.walk.Walker.new()
     // Small archives are done before other threads would have started.
-    let width = std.num.min<u64>(std.tasks.Tasks.width(), 63)
     while width < 2 || !w.worked() || b.waiting() < 2 {
-        if !s.step(job, b, mut w)? { return s }
+        let next = b.next(MOST)
+        if width > 1 && s.sink.heavy(next) { s.first = .Some(next); break }
+        if !s.step(job, b, mut w, next)? { return s }
     }
     b.staff(width)
     let desk = std.sync.Mutex.new(move s)
@@ -124,30 +126,38 @@ priv fn fill(job: btar.walk.Job, b: btar.board.Board, move s: Scribe) -> Scribe 
     s
 }
 
-priv fn at_desk(desk: std.sync.Mutex<Scribe>, job: btar.walk.Job, b: btar.board.Board) -> u8 needs { btar.walk.Files } {
+priv fn at_desk(desk: std.sync.Mutex<Scribe>, job: btar.walk.Job, b: btar.board.Board) -> u8 needs { Making } {
     desk.with { mut s => write_out(job, b, mut s) }
 }
 
 /// Write all that's still to come. Returns the exit status if that can't be done, or 0.
-priv fn write_out(job: btar.walk.Job, b: btar.board.Board, mut s: Scribe) -> u8 needs { btar.walk.Files } {
+priv fn write_out(job: btar.walk.Job, b: btar.board.Board, mut s: Scribe) -> u8 needs { Making } {
     let w = btar.walk.Walker.new()
-    let code: u8 = try { while s.step(job, b, mut w)? {}; 0 } catch { btar.report.Stop { code } => code }
+    let code: u8 = try { while s.step(job, b, mut w, s.first.take() ?? b.next(MOST))? {}; 0 } catch { btar.report.Stop { code } => code }
     b.close()
     code
 }
 
 priv fn labour(job: btar.walk.Job, b: btar.board.Board) needs { btar.walk.Files } {
     let w = btar.walk.Walker.new()
-    while b.take() is .Some(got) {
-        let parts = w.run(job, b, got.1)
-        b.finish(got.0, parts)
-    }
+    let press = btar.pack.Press.new()
+    while b.take() is .Some(work) { match work {
+        .Task { task, id } => {
+            let parts = w.run(job, b, task)
+            b.finish(id, parts)
+        }
+        .Load { load } => {
+            if job.plan is .Some(plan) { press.run(plan, mut load) }
+            b.pressed(load)
+        }
+    } }
 }
 
 /// Write what is ready, or do what comes next in the archive. False at the end.
-priv fn Scribe.step(mut s: Scribe, job: btar.walk.Job, b: btar.board.Board, mut w: btar.walk.Walker) -> bool needs { btar.walk.Files } fails { btar.report.Stop } {
-    match b.next(MOST) {
-        .End => return false,
+priv fn Scribe.step(mut s: Scribe, job: btar.walk.Job, b: btar.board.Board, mut w: btar.walk.Walker, move next: btar.board.Next) -> bool needs { Making } fails { btar.report.Stop } {
+    match next {
+        .End => { s.sink.finish(b)?; return false }
+        .Load => s.sink.catch_up(b)?,
         .Task { task, id } => {
             let parts = w.run(job, b, task)
             b.finish(id, parts)
@@ -158,7 +168,7 @@ priv fn Scribe.step(mut s: Scribe, job: btar.walk.Job, b: btar.board.Board, mut 
 }
 
 /// Write `pieces`, and say what there is to say about them.
-priv fn Scribe.take(mut s: Scribe, job: btar.walk.Job, b: btar.board.Board, move pieces: Vec<btar.board.Piece>) needs { btar.walk.Files } fails { btar.report.Stop } {
+priv fn Scribe.take(mut s: Scribe, job: btar.walk.Job, b: btar.board.Board, move pieces: Vec<btar.board.Piece>) needs { Making } fails { btar.report.Stop } {
     let block = s.sink.total / 512
     let stop = false
     for i in 0..pieces.len() {
@@ -168,10 +178,10 @@ priv fn Scribe.take(mut s: Scribe, job: btar.walk.Job, b: btar.board.Board, move
         block += pieces[i].data.len / 512
     }
     if stop { s.flush_text(); fail btar.report.Stop { code: 2 } }
-    s.sink.write_pieces(pieces)?
+    s.sink.write_pieces(b, pieces)?
     let last = pieces.len() - 1
     for p in pieces { s.sink.total += p.unread }
-    if pieces[last].contents is .Some(c) { s.copy_contents(job, c)? }
+    if pieces[last].contents is .Some(c) { s.copy_contents(job, b, c)? }
     s.flush_text()
     for p in move pieces { if p.data.data.len() >= btar.walk.BUFFER { b.give_back(p.data) } }
 }
@@ -270,9 +280,8 @@ priv fn Scribe.settle_links(mut s: Scribe, job: btar.walk.Job, mut p: btar.board
 }
 
 /// Copy the contents of a file to the archive.
-priv fn Scribe.copy_contents(mut s: Scribe, job: btar.walk.Job, c: btar.board.Contents) needs { btar.walk.Files } fails { btar.report.Stop } {
+priv fn Scribe.copy_contents(mut s: Scribe, job: btar.walk.Job, b: btar.board.Board, c: btar.board.Contents) needs { Making } fails { btar.report.Stop } {
     defer btar.sys.close(c.fd)
-    if s.copy.len() == 0 { s.copy = std.Vec.zeroed_u8(256 << 10) }
     let short: u64 = 0
     let stored: u64 = 0
     for r in c.runs {
@@ -280,21 +289,23 @@ priv fn Scribe.copy_contents(mut s: Scribe, job: btar.walk.Job, c: btar.board.Co
         let end = r.at + r.len
         stored += r.len
         while at < end {
-            let want = std.num.min<u64>(end - at, s.copy.len())
             let got: u64 = 0
             if short == 0 {
-                got = try { std.os.Libc.pread(c.fd, mut s.copy[0..want], at.to_i64())?.to_u64() } catch {
+                got = try { s.sink.read(c.fd, at, end - at)? } catch {
                     e => { if e.code == std.os.EINTR { continue }; s.flush_text(); btar.report.cannot("read", c.shown, e); 0 }
                 }
                 if got == 0 { short = end - at }
             } else { short += if at == r.at { r.len } else { 0 } }
-            if got == 0 { std.slice.fill(mut s.copy[0..want], 0); got = want }
-            s.sink.write(s.copy[0..got])?
+            if got == 0 {
+                s.zeros(b, end - at)?
+                break
+            }
+            s.sink.keep(b, got)?
             at += got
         }
     }
     let rest = (512 - stored % 512) % 512
-    if rest > 0 { std.slice.fill(mut s.copy[0..rest], 0); s.sink.write(s.copy[0..rest])? }
+    if rest > 0 { s.zeros(b, rest)? }
     let warnings = job.options.warnings
     if short > 0 {
         s.differs(c.shown, warnings & btar.warnings.FILE_SHRANK != 0, "File shrank by $short bytes; padding with zeros")
@@ -304,6 +315,17 @@ priv fn Scribe.copy_contents(mut s: Scribe, job: btar.walk.Job, c: btar.board.Co
     let t = std.sys.stat_ctime(now)
     if t.sec != c.changed.sec || t.nsec != c.changed.nsec {
         s.differs(c.shown, warnings & btar.warnings.FILE_CHANGED != 0, "file changed as we read it")
+    }
+}
+
+/// Write `n` zeros.
+priv fn Scribe.zeros(mut s: Scribe, b: btar.board.Board, n: u64) needs { Making } fails { btar.report.Stop } {
+    let zeros = std.Vec.zeroed_u8(std.num.min<u64>(n, 256 << 10))
+    let left = n
+    while left > 0 {
+        let part = std.num.min<u64>(left, zeros.len())
+        s.sink.write(b, zeros[0..part])?
+        left -= part
     }
 }
 

@@ -1,7 +1,7 @@
 /// Listing what's in archives.
 namespace btar.list
 
-pub fn list(o: btar.options.Options) needs { btar.members.Reading, btar.transform.Regex, std.sys.Clock } fails { btar.report.Stop } {
+pub fn list(o: btar.options.Options) needs { btar.members.Reading, btar.child.Spawn, std.sys.Env, btar.transform.Regex, std.sys.Clock } fails { btar.report.Stop } {
     if o.to_stdout { btar.report.Report.redirect(2) }
     let started = std.time.wall_ns()
     let r = btar.members.Reader.new(btar.source.open(archive_of(o), o)?, o)
@@ -13,6 +13,7 @@ pub fn list(o: btar.options.Options) needs { btar.members.Reading, btar.transfor
     let out = std.bytes.Bytes.new()
     let name: Vec<u8> = []
     let entered: u32 = 0
+    let early = false
     let link: Vec<u8> = []
     loop {
         match r.next(mut m)? {
@@ -38,11 +39,12 @@ pub fn list(o: btar.options.Options) needs { btar.members.Reading, btar.transfor
             })
             btar.report.Report.print(out.view_of())
         } else {
-            if picker.done(m.name) { break }
+            if picker.done(m.name) { early = true; break }
             if o.show_omitted && m.meta.kind == '5' { btar.report.note(btar.report.about("", m.name[0..btar.names.trimmed(m.name)], ": Omitting").view_of()) }
         }
         r.pass(m)?
     }
+    r.source.finish(early)?
     picker.report()
     if o.totals { btar.totals.say("read", r.source.records(), std.time.wall_ns() - started) }
 }
@@ -51,10 +53,10 @@ pub fn list(o: btar.options.Options) needs { btar.members.Reading, btar.transfor
 pub fn archive_of(o: btar.options.Options) -> Vec<u8> { if o.archives.len() > 0 { o.archives[0].clone() } else { std.bytes.of_str("-") } }
 
 /// Show the archive's label, or tell whether it's one of those given.
-pub fn test_label(o: btar.options.Options) needs { btar.members.Reading } fails { btar.report.Stop } {
+pub fn test_label(o: btar.options.Options) needs { btar.members.Reading, btar.child.Spawn, std.sys.Env } fails { btar.report.Stop } {
     let r = btar.members.Reader.new(btar.source.open(archive_of(o), o)?, o)
     r.check_label(o)?
-    if !r.source.need(512)? { btar.report.failure(b"This does not look like a tar archive"); return }
+    if !r.source.need(512)? { if !r.source.packed() { btar.report.failure(b"This does not look like a tar archive") }; r.source.finish(false)?; return }
     let label = r.label()?
     let names: u64 = 0
     let hit = false

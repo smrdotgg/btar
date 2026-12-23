@@ -267,7 +267,7 @@ priv fn misspelt(why: [u8]) -> btar.report.Stop needs { btar.report.Report } {
 
 pub fn parse(args: Vec<std.bytes.Bytes>, more: Option<Vec<u8>>) -> Parsed needs { btar.report.Report, btar.sys.Sys, std.sys.Env, std.sys.Clock, std.os.Libc, btar.transform.Regex } fails { btar.report.Stop } {
     let words: Vec<Vec<u8>> = []
-    if more is .Some(m) { split(m, mut words)? }
+    if more is .Some(m) { split(m, "TAR_OPTIONS", mut words)? }
     for i in 0..args.len() {
         let a = args[i].view_of()
         if i == 0 && a.len() > 0 && a[0] != '-' {
@@ -304,8 +304,8 @@ priv fn old_style(args: Vec<std.bytes.Bytes>, mut words: Vec<Vec<u8>>) needs { b
     while next < args.len() { words.push(args[next].view_of().to_vec()); next += 1 }
 }
 
-/// Split the value of `TAR_OPTIONS` the way a shell would.
-priv fn split(line: Vec<u8>, mut words: Vec<Vec<u8>>) needs { btar.report.Report } fails { btar.report.Stop } {
+/// Split `line`, the value of `what`, the way a shell would.
+pub fn split(line: Vec<u8>, what: str, mut words: Vec<Vec<u8>>) needs { btar.report.Report } fails { btar.report.Stop } {
     let word: Vec<u8> = []
     let open = false
     let quote: u8 = 0
@@ -331,7 +331,7 @@ priv fn split(line: Vec<u8>, mut words: Vec<Vec<u8>>) needs { btar.report.Report
             }
         }
     }
-    if quote != 0 { fail btar.report.fatal(b"cannot split TAR_OPTIONS: missing closing quote") }
+    if quote != 0 { fail btar.report.fatal("cannot split $what: missing closing quote") }
     if open { words.push(move word) }
 }
 
@@ -660,7 +660,7 @@ priv fn Parser.files_from(mut p: Parser, path: Vec<u8>) needs { btar.report.Repo
         if verbatim || from == line.len() || line[from] != '-' { p.name(line); continue }
         // An option, and its argument if there is one.
         let words: Vec<Vec<u8>> = []
-        split(line[from..line.len()].to_vec(), mut words)?
+        split(line[from..line.len()].to_vec(), "TAR_OPTIONS", mut words)?
         let row: Option<u64> = .None
         if words[0].len() > 2 && words[0][1] == '-' {
             let eq = std.bytes.find_byte(words[0], 2, words[0].len(), '=')

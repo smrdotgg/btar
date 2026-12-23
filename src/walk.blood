@@ -21,6 +21,8 @@ pub struct Job {
     pub settled: i64
     /// Whether lines of the listing depend on the ones before.
     pub lines: bool
+    /// How the archive is compressed here, if it is.
+    pub plan: Option<btar.pack.Plan>
 }
 
 /// Where the current name stands. See `btar.board.Place`.

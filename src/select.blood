@@ -142,6 +142,6 @@ pub fn Picker.report(p: Picker) needs { btar.report.Report } {
             warned = true
             warn()
         }
-        btar.report.failure(btar.report.about("", n.text, if p.occurrence > 0 { ": Required occurrence not found in archive" } else { ": Not found in archive" }).view_of())
+        btar.report.failure(btar.report.about("", n.text, if p.occurrence > 0 && n.found > 0 { ": Required occurrence not found in archive" } else { ": Not found in archive" }).view_of())
     }
 }

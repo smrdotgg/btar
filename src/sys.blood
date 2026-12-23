@@ -30,6 +30,7 @@ pub shareable extern service Sys {
     fn getegid() -> u32 = "getegid";
     fn isatty(fd: i32) -> i32 = "isatty";
     @target(os: "linux") fn sendfile(to: i32, from: i32, @ptr offset: Option<[i64]>, count: std.ffi.CSize) -> i64 fails { std.os.Errno } = "sendfile";
+    fn poll(@ptr mut all: [Watch], count: u64, wait: i32) -> i32 = "poll";
     fn writev(fd: i32, @ptr spans: [Span], count: i32) -> i64 fails { std.os.Errno } = "writev";
     fn memchr(@ptr bytes: [u8], c: i32, count: u64) -> u64 = "memchr";
     fn strncpy(@ptr mut into: [u8], from: u64, most: u64) -> u64 = "strncpy";
@@ -87,6 +88,17 @@ pub struct Found { pub at: u64 }
 @derive(Copy)
 @repr(C)
 pub struct Span { pub at: u64, pub len: u64 }
+
+/// C's `struct pollfd`.
+@derive(Copy)
+@repr(C)
+pub struct Watch { pub fd: i32, pub events: i16, pub revents: i16 }
+
+/// Whether reading from `fd` would give something, or tell that it's at its end, without a wait.
+pub fn readable(fd: i32) -> bool needs { Sys } {
+    let all: [Watch; 1] = [Watch { fd, events: 1, revents: 0 }]
+    Sys.poll(mut all, 1, 0) != 0
+}
 
 /// Where `bytes` start, which is where their first byte is found.
 pub fn address(bytes: [u8]) -> u64 needs { Sys } { Sys.memchr(bytes, bytes[0].to_i32(), 1) }

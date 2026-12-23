@@ -173,7 +173,7 @@ priv fn digit64(c: u8) -> u8 {
 
 /// Whether the checksum in header `h` is right. Some programs summed signed bytes.
 @overflow(wrap)
-priv fn sums_up(h: [u8]) -> bool {
+pub fn sums_up(h: [u8]) -> bool {
     let i: u64 = 148
     while i < 156 && h[i] == ' ' { i += 1 }
     let want: u32 = 0
@@ -203,7 +203,7 @@ pub fn Reader.next(mut r: Reader, mut m: Member) -> Step needs { Reading } fails
     loop {
         if !r.source.need(BLOCK)? {
             if !r.found {
-                btar.report.failure(b"This does not look like a tar archive")
+                if !r.source.packed() { btar.report.failure(b"This does not look like a tar archive") }
                 r.found = true
             }
             return .Cut
@@ -525,7 +525,7 @@ pub fn Reader.labelled_at(mut r: Reader) -> btar.dates.Time needs { btar.report.
 pub fn Reader.check_label(mut r: Reader, o: btar.options.Options) needs { Reading } fails { btar.report.Stop } {
     let .Some(want) = o.label else { return }
     let out = std.bytes.Bytes.new()
-    if !r.source.need(1)? { btar.report.failure(b"This does not look like a tar archive") }
+    if !r.source.need(1)? && !r.source.packed() { btar.report.failure(b"This does not look like a tar archive") }
     if r.label()? is .Some(l) {
         if btar.glob.glob(want, l, btar.glob.Flags { wildcards: true, anchored: true, slash: true, recursive: false }) { return }
         out.push_str("Volume ")

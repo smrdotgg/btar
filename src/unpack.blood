@@ -1,0 +1,288 @@
+/// Reading archives that are compressed.
+///
+/// gzip and Zstandard are decoded here. Other formats are left to their own programs, which write
+/// to a pipe.
+namespace btar.unpack
+
+pub bundle Unpacking = { btar.sys.Sys, std.os.Libc, btar.report.Report }
+
+@derive(Copy, Eq)
+priv enum Phase {
+    /// Nothing was decoded yet.
+    Start
+    /// At the end of a gzip member or a Zstandard frame.
+    Between
+    Inside
+    /// At a gzip member's checksum.
+    Trailer
+    Over
+}
+
+pub struct Unpacker {
+    priv coding: btar.options.Coding
+    /// What the archive is called.
+    priv name: Vec<u8>
+    /// Where to read from, and from where on if it's a file that can be read from anywhere.
+    priv fd: i32
+    priv place: Option<u64>
+    /// The program that decodes, or 0.
+    priv child: i32 = 0
+    /// Bytes `at..end` of `input` are still to be decoded.
+    priv input: Vec<u8> = []
+    priv at: u64 = 0
+    priv end: u64 = 0
+    priv ended: bool = false
+    /// Whether there's too little input to go on.
+    priv hungry: bool = false
+    priv phase: Phase = .Start
+    /// A decoder for gzip or for Zstandard: one of the two lists holds it.
+    priv inflater: Vec<bgzip.inflate.Decoder> = []
+    priv decoder: Vec<bgzip.zstd.Decoder> = []
+    /// Checksum and size of what the gzip member had so far.
+    priv crc: u32 = 0
+    priv made: u64 = 0
+    /// Where the Zstandard decoder writes, up to where it got, and where it started over.
+    priv ring: Vec<u8> = []
+    priv pos: u64 = 0
+    priv wrapped: u64 = 0
+    /// Up to where decoded bytes were handed out.
+    priv given: u64 = 0
+    /// Bytes to pass over before the next frame.
+    priv unused: u64 = 0
+    priv failed: bool = false
+}
+
+/// How much Zstandard data is decoded at a time, so that it's still in the cache when it's copied.
+const CHUNK: u64 = 256 << 10
+const INPUT: u64 = 256 << 10
+
+/// Decode what comes from `fd`. The first of it may be in `input[at..end]` already.
+pub fn Unpacker.new(coding: btar.options.Coding, name: Vec<u8>, fd: i32, place: Option<u64>, move input: Vec<u8>, at: u64, end: u64) -> Unpacker {
+    let u = Unpacker { coding, name: name.clone(), fd, place, input, at, end }
+    if u.input.len() == 0 { u.input = std.Vec.zeroed_u8(INPUT) }
+    if at == end { u.hungry = true }
+    if coding is .Gzip { u.inflater.push(bgzip.inflate.Decoder.new()) } else { u.decoder.push(bgzip.zstd.Decoder.new()) }
+    u
+}
+
+/// Have the first of `commands` that's there decode what comes from `fd`.
+pub fn Unpacker.run(coding: btar.options.Coding, name: Vec<u8>, fd: i32, commands: Vec<Vec<Vec<u8>>>) -> Unpacker needs { Unpacking, btar.child.Spawn, std.sys.Env } fails { btar.report.Stop } {
+    let (from, to) = try { btar.child.pipe()? } catch { e => { btar.report.cannot("create", b"pipe", e); fail btar.report.gone() } }
+    let pid = btar.child.start_any(commands, fd, to)?
+    btar.sys.close(to)
+    Unpacker { coding, name: name.clone(), fd: from, place: .None, child: pid }
+}
+
+/// Put the next bytes of the archive into `into`, as many as fit, or fewer if more would have to
+/// be waited for. Returns 0 at the end.
+pub fn Unpacker.read(mut u: Unpacker, mut into: [u8]) -> u64 needs { Unpacking } fails { btar.report.Stop } {
+    if u.child != 0 { return u.take_in(mut into)? }
+    let n: u64 = 0
+    let size = into.len()
+    loop {
+        n += u.hand_out(mut into[n..size])
+        if n == size || u.phase is .Over { return n }
+        if u.hungry {
+            if n > 0 && u.place is .None && !btar.sys.readable(u.fd) { return n }
+            u.refill()?
+        }
+        match u.phase {
+            .Start | .Between => if u.coding is .Gzip { u.begin_member() } else { u.begin_frame() },
+            .Inside => if u.coding is .Gzip { u.inflate() } else { u.decode() },
+            .Trailer => u.check(),
+            .Over => {}
+        }
+    }
+}
+
+/// Read from the archive or the program.
+priv fn Unpacker.take_in(mut u: Unpacker, mut into: [u8]) -> u64 needs { Unpacking } fails { btar.report.Stop } {
+    loop {
+        let e = try {
+            return if u.place is .Some(p) {
+                let got = std.os.Libc.pread(u.fd, mut into, p.to_i64())?.to_u64()
+                u.place = .Some(p + got)
+                got
+            } else { std.os.Libc.read(u.fd, mut into)?.to_u64() }
+        } catch { e => e }
+        if e.code != std.os.EINTR { btar.report.cannot("read", u.name, e); fail btar.report.gone() }
+    }
+}
+
+priv fn Unpacker.refill(mut u: Unpacker) needs { Unpacking } fails { btar.report.Stop } {
+    u.hungry = false
+    if u.ended { return }
+    let have = u.end - u.at
+    if u.at > 0 {
+        std.slice.copy_within(mut u.input, 0, u.at, have)
+        u.at = 0
+        u.end = have
+    }
+    let size = u.input.len()
+    let room = std.mem.take(mut u.input)
+    if have > size / 2 {
+        // A gzip header with a very long name.
+        size *= 2
+        let bigger = std.Vec.zeroed_u8(size)
+        let _ = std.slice.copy_bytes(mut bigger[0..have], room[0..have])
+        room = bigger
+    }
+    let got = u.take_in(mut room[have..size])?
+    u.input = room
+    u.end += got
+    if got == 0 { u.ended = true }
+}
+
+/// Bytes that were decoded but not handed out yet.
+priv fn Unpacker.fresh(u: Unpacker) -> [u8] from { u } {
+    if u.coding is .Gzip {
+        let all = u.inflater[0].fresh()
+        all[u.given..all.len()]
+    } else { u.ring[u.given..u.pos] }
+}
+
+priv fn Unpacker.hand_out(mut u: Unpacker, mut into: [u8]) -> u64 {
+    let n = std.num.min<u64>(u.fresh().len(), into.len())
+    if n > 0 { let _ = std.slice.copy_bytes(mut into[0..n], u.fresh()[0..n]) }
+    u.given += n
+    n
+}
+
+/// Say what is wrong with the data. That's where it ends.
+priv fn Unpacker.complain(mut u: Unpacker, what: str) needs { btar.report.Report } {
+    btar.report.failure(btar.report.about("", u.name, ": $what").view_of())
+    u.failed = true
+    u.phase = .Over
+}
+
+priv fn Unpacker.short(mut u: Unpacker) needs { btar.report.Report } { u.complain("Unexpected end of compressed data") }
+priv fn Unpacker.damaged(mut u: Unpacker) needs { btar.report.Report } { u.complain("Compressed data is damaged") }
+
+/// Get more input, or complain if there's none.
+priv fn Unpacker.want(mut u: Unpacker) needs { btar.report.Report } { if u.ended { u.short() } else { u.hungry = true } }
+
+/// See to it that there's something to look at. False if there isn't.
+priv fn Unpacker.more(mut u: Unpacker) -> bool needs { btar.report.Report } {
+    if u.at < u.end { return true }
+    if u.ended && u.phase is .Between && u.unused == 0 { u.phase = .Over } else { u.want() }
+    false
+}
+
+priv fn Unpacker.stranger(mut u: Unpacker, format: str) needs { btar.report.Report } {
+    if u.phase is .Start { u.complain("Not in $format format") } else { u.complain("Garbage after the compressed data") }
+}
+
+priv fn Unpacker.begin_member(mut u: Unpacker) needs { btar.report.Report } {
+    if u.phase is .Between {
+        // Tapes and disks may have zeros after the data.
+        while u.at < u.end && u.input[u.at] == 0 { u.at += 1 }
+    }
+    if !u.more() { return }
+    let strange = false
+    let head: Option<bgzip.gzip.Header> = try { bgzip.gzip.parse_header(u.input.view_of()[u.at..u.end])? } catch { e => { strange = e is .NotGzip; if !strange { u.damaged() }; .None } }
+    if strange { u.stranger("gzip"); return }
+    if u.phase is .Over { return }
+    let Option.Some(h) = head else { u.want(); return }
+    u.at += h.len
+    u.inflater[0].reset()
+    u.given = 0
+    u.crc = 0
+    u.made = 0
+    u.phase = .Inside
+}
+
+priv fn Unpacker.inflate(mut u: Unpacker) needs { btar.report.Report } {
+    let status: Option<bgzip.inflate.Status> = .None
+    let short = false
+    try { status = .Some(u.inflater[0].run(u.input.view_of()[0..u.end], mut u.at, u.ended)?) } catch { e => short = e is .Truncated }
+    u.given = 0
+    u.crc = std.hash.crc32_from(u.crc, u.inflater[0].fresh())
+    u.made += u.inflater[0].fresh().len()
+    match status {
+        .None => if short { u.short() } else { u.damaged() },
+        .Some(.Done) => u.phase = .Trailer,
+        .Some(.NeedInput) => u.want(),
+        .Some(.NeedOutput) => {}
+    }
+}
+
+priv fn Unpacker.check(mut u: Unpacker) needs { btar.report.Report } {
+    if u.end - u.at < 8 { u.want(); return }
+    let crc = std.bytes.load_u32_le(u.input, u.at)
+    let size = std.bytes.load_u32_le(u.input, u.at + 4)
+    u.at += 8
+    u.phase = .Between
+    if crc != u.crc || size.to_u64() != u.made & 0xffff_ffff { u.damaged() }
+}
+
+priv fn Unpacker.begin_frame(mut u: Unpacker) needs { btar.report.Report } {
+    if !u.more() { return }
+    if u.phase is .Start && u.end - u.at >= 2 && u.input[u.at] == bgzip.gzip.MAGIC_0 && u.input[u.at + 1] == bgzip.gzip.MAGIC_1 {
+        // The `zstd` program takes this too.
+        u.coding = .Gzip
+        u.inflater.push(bgzip.inflate.Decoder.new())
+        return
+    }
+    if u.unused > 0 {
+        let n = std.num.min<u64>(u.unused, u.end - u.at)
+        u.at += n
+        u.unused -= n
+        return
+    }
+    let strange = false
+    let start: bgzip.zstd.FrameStart = try { bgzip.zstd.parse_frame(u.input.view_of()[u.at..u.end])? } catch { e => { strange = e is .NotZstd; if !strange { u.damaged() }; .Short } }
+    if strange { u.stranger("Zstandard"); return }
+    if u.phase is .Over { return }
+    match start {
+        .Short => u.want(),
+        .Skippable { len, size } => { u.at += len; u.unused = size; u.phase = .Between }
+        .Frame(h) => {
+            if h.dictionary != 0 { u.complain("Compressed with a dictionary"); return }
+            if h.window > 1 << bgzip.zstd.DEFAULT_WINDOW_LOG && (h.content_size ?? std.u64.MAX) > bgzip.zstd.MAX_BLOCK {
+                u.complain("Needs ${h.window >> 20} MiB of memory to decompress; try -I 'zstd --long=31'")
+                return
+            }
+            u.at += h.len
+            u.decoder[0].start(h, true)
+            let size = std.num.max<u64>(bgzip.zstd.ring_size(h.window), 2 * CHUNK)
+            if u.ring.len() < size { u.ring = std.Vec.zeroed_u8(size) }
+            u.pos = 0
+            u.wrapped = 0
+            u.given = 0
+            u.phase = .Inside
+        }
+    }
+}
+
+priv fn Unpacker.decode(mut u: Unpacker) needs { btar.report.Report } {
+    if u.ring.len() - u.pos < bgzip.zstd.OUT_ROOM {
+        u.wrapped = u.pos
+        u.pos = 0
+    }
+    u.given = u.pos
+    let status: Option<bgzip.zstd.Status> = .None
+    try { status = .Some(u.decoder[0].run(u.input.view_of()[0..u.end], mut u.at, mut u.ring, mut u.pos, u.wrapped, u.pos + CHUNK)?) } catch { _ => {} }
+    match status {
+        .None => u.damaged(),
+        .Some(.Done) => u.phase = .Between,
+        .Some(.NeedInput) => u.want(),
+        .Some(.NeedOutput) => {}
+    }
+}
+
+/// Go on to the end, to see whether all was well. If reading stopped `early`, the rest doesn't matter.
+pub fn Unpacker.finish(mut u: Unpacker, early: bool) needs { Unpacking, btar.child.Spawn } fails { btar.report.Stop } {
+    if !early {
+        let rest = std.Vec.zeroed_u8(CHUNK)
+        while u.read(mut rest)? > 0 {}
+    }
+    if u.child != 0 {
+        btar.sys.close(u.fd)
+        let end = btar.child.wait(u.child)
+        if !early || !(end is .Signal { number: btar.child.SIGPIPE }) {
+            btar.child.report(end)
+            u.failed = !(end is .Status { code: 0 })
+        }
+    }
+    if u.failed { fail btar.report.gone() }
+}

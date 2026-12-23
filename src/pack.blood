@@ -1,0 +1,237 @@
+/// Compressing archives on every core.
+///
+/// The archive is cut into loads that are compressed at the same time. Each may refer to the end
+/// of the one before, and together they make one gzip member or one Zstandard frame.
+namespace btar.pack
+
+/// A stretch of the archive on its way through compression.
+pub struct Load {
+    pub index: u64 = 0
+    /// Bytes `start..end` are to be compressed. Those before are the end of the load before.
+    pub data: Vec<u8>
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub last: bool = false
+    /// What it was compressed to.
+    pub out: Vec<u8> = []
+    pub size: u64 = 0
+    pub crc: u32 = 0
+}
+
+@derive(Copy)
+pub struct Plan {
+    pub coding: btar.options.Coding
+    priv level: u64
+    /// The most bytes in a load, and how many it can refer to before.
+    priv load: u64
+    priv history: u64
+    priv params: bgzip.zstd.Params
+}
+
+/// The size of the first loads.
+pub const LOAD: u64 = 1 << 20
+
+/// How to compress. Levels come from the variables that `gzip` and `zstd` heed.
+pub fn Plan.of(coding: btar.options.Coding) -> Plan needs { std.sys.Env } {
+    let level: u64 = 0
+    let load = LOAD
+    let params = bgzip.zstd.Params.for_level(3)
+    let history = bgzip.deflate.WINDOW
+    if coding is .Gzip { level = gzip_level() }
+    if coding is .Zstd {
+        level = zstd_level()
+        params = bgzip.zstd.Params.for_level(level)
+        let window = 1u64 << params.window_log
+        load = std.num.min<u64>(std.num.max<u64>(window * 2, LOAD), 4 << 20)
+        history = window >> params.overlap_shift()
+    }
+    Plan { coding, level, load, history, params }
+}
+
+priv fn gzip_level() -> u64 needs { std.sys.Env } {
+    let level: u64 = 6
+    let .Some(v) = std.sys.Env.var_bytes("GZIP") else { return level }
+    let words = v.view_of()
+    let from: u64 = 0
+    while from < words.len() {
+        let to = std.bytes.find_byte(words, from, words.len(), ' ')
+        let w = words[from..to]
+        if std.bytes.eq(w, b"--fast") { level = 1 } else if std.bytes.eq(w, b"--best") { level = 9 } else if w.len() > 1 && w[0] == '-' && w[1] != '-' {
+            for c in w[1..w.len()] { if c >= '1' && c <= '9' { level = (c - '0').to_u64() } }
+        }
+        from = to + 1
+    }
+    level
+}
+
+/// The level that `ZSTD_CLEVEL` asks for, which may be one that only `zstd` itself has.
+pub fn zstd_level() -> u64 needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var_bytes("ZSTD_CLEVEL") else { return 3 }
+    let text = v.view_of()
+    let level: u64 = 0
+    for i in 0..text.len() {
+        let c = text[i]
+        // Negative levels are even faster than 1.
+        if i == 0 && c == '-' && text.len() > 1 { return 1 }
+        if i == 0 && c == '+' { continue }
+        if c < '0' || c > '9' || level > 1000 { return 3 }
+        level = level * 10 + (c - '0').to_u64()
+    }
+    if level == 0 { 3 } else { level }
+}
+
+/// What a worker needs to compress.
+pub struct Press {
+    /// One of the two lists holds an encoder, once there was something to do.
+    priv gzip: Vec<bgzip.deflate.Encoder> = []
+    priv zstd: Vec<bgzip.zstd.Encoder> = []
+}
+
+pub fn Press.new() -> Press { Press {} }
+
+pub fn Press.run(mut p: Press, plan: Plan, mut l: Load) {
+    let n = l.end - l.start
+    if plan.coding is .Gzip {
+        if p.gzip.len() == 0 { p.gzip.push(bgzip.deflate.Encoder.new(plan.level)) }
+        let need = bgzip.deflate.bound(n)
+        if l.out.len() < need { l.out = std.Vec.zeroed_u8(need) }
+        l.crc = std.hash.crc32(l.data[l.start..l.end])
+        l.size = p.gzip[0].compress(l.data, l.start, l.end, l.last, mut l.out)
+        return
+    }
+    let need = bgzip.zstd.bound(n)
+    if l.out.len() < need { l.out = std.Vec.zeroed_u8(need) }
+    if l.index == 0 && l.last {
+        // A small archive takes small tables.
+        let e = bgzip.zstd.Encoder.new(plan.params.fit(n))
+        l.size = e.compress(l.data, l.start, l.end, true, mut l.out, .None, [])
+        return
+    }
+    if p.zstd.len() == 0 { p.zstd.push(bgzip.zstd.Encoder.new(plan.params)) }
+    l.size = p.zstd[0].compress(l.data, l.start, l.end, l.last, mut l.out, .None, [])
+}
+
+/// Cuts the archive into loads, and puts together what they are compressed to.
+pub struct Packer {
+    pub plan: Plan
+    /// The load at hand, and where it's full.
+    pub load: Load
+    priv full: u64
+    priv next: u64 = 0
+    /// Loads that aren't back yet, and how many may be.
+    priv away: u64 = 0
+    priv most: u64
+    priv crc: u32 = 0
+    priv hash: std.hash.Xxh64
+    priv total: u64 = 0
+    priv press: Press
+    priv spare: Vec<Load> = []
+}
+
+pub fn Packer.new(plan: Plan, width: u64) -> Packer {
+    Packer { plan, load: plan.new_load(), full: LOAD, most: 2 * width + 1, hash: std.hash.Xxh64.new(0), press: Press.new() }
+}
+
+priv fn Plan.new_load(p: Plan) -> Load { Load { data: std.Vec.zeroed_u8(p.history + p.load) } }
+
+/// How many bytes fit into the load at hand. There's always room for some.
+@inline
+pub fn Packer.room(p: Packer) -> u64 { p.full - p.load.end }
+
+/// Say that `n` more bytes are in the load. True if it's to be sent off.
+@inline
+pub fn Packer.add(mut p: Packer, n: u64) -> bool {
+    p.load.end += n
+    p.load.end == p.full
+}
+
+/// Take the load at hand, and start another one.
+pub fn Packer.cut(mut p: Packer, last: bool) -> Load {
+    let l = p.spare.pop() ?? p.plan.new_load()
+    let done = std.mem.replace(mut p.load, move l)
+    done.index = p.next
+    done.last = last
+    let fresh = done.data[done.start..done.end]
+    p.total += fresh.len()
+    if p.plan.coding is .Zstd { p.hash.update(fresh) }
+    p.next += 1
+    p.away += 1
+    let kept = std.num.min<u64>(done.end, p.plan.history)
+    let _ = std.slice.copy_bytes(mut p.load.data[0..kept], done.data[done.end - kept..done.end])
+    p.load.start = kept
+    p.load.end = kept
+    // The first loads are small, to have something for everyone soon.
+    p.full = kept + std.num.min<u64>(p.plan.load, LOAD << std.num.min<u64>(p.next / p.most, 8))
+    done
+}
+
+/// Whether to wait for a load before the next is sent off.
+pub fn Packer.crowded(p: Packer) -> bool { p.away >= p.most }
+pub fn Packer.idle(p: Packer) -> bool { p.away == 0 }
+
+/// Compress a load right here.
+pub fn Packer.help(mut p: Packer, mut l: Load) { p.press.run(p.plan, mut l) }
+
+/// What comes before the compressed load `l`.
+pub fn Packer.head(p: Packer, l: Load) -> Vec<u8> {
+    if l.index > 0 { return [] }
+    if p.plan.coding is .Gzip { return bgzip.gzip.header(.None, 0, p.plan.level) }
+    let head = std.Vec.zeroed_u8(18)
+    let n = l.end - l.start
+    let params = if l.last { p.plan.params.fit(n) } else { p.plan.params }
+    let size = bgzip.zstd.write_frame_header(mut head, params.window_log, if l.last { .Some(n) } else { .None }, true)
+    head.truncate(size)
+    head
+}
+
+/// What comes after it.
+pub fn Packer.tail(mut p: Packer, l: Load) -> Vec<u8> {
+    if p.plan.coding is .Gzip { p.crc = joined(p.crc, l.crc, l.end - l.start) }
+    if !l.last { return [] }
+    let out: Vec<u8> = []
+    let sum = if p.plan.coding is .Gzip { p.crc.to_u64() } else { p.hash.finish() & 0xffff_ffff }
+    push_word(mut out, sum)
+    if p.plan.coding is .Gzip { push_word(mut out, p.total & 0xffff_ffff) }
+    out
+}
+
+priv fn push_word(mut out: Vec<u8>, n: u64) { for i in 0..4u64 { out.push((n >> (8 * i) & 0xff).to_u8()) } }
+
+/// Take a load back, now that it's written.
+pub fn Packer.reuse(mut p: Packer, move l: Load) {
+    p.away -= 1
+    p.spare.push(l)
+}
+
+/// The CRC-32 of bytes with the CRC `a` and then `n` bytes with the CRC `b`.
+fn joined(a: u32, b: u32, n: u64) -> u32 {
+    // Bytes that follow multiply what's before them by x^8 each.
+    let power: u32 = 0x8000_0000
+    let square: u32 = 0x0080_0000
+    let left = n
+    while left > 0 {
+        if left & 1 == 1 { power = times(square, power) }
+        square = times(square, square)
+        left >>= 1
+    }
+    times(power, a) ^ b
+}
+
+/// The product of two polynomials modulo that of CRC-32. The highest bit is the one for x^0.
+priv fn times(a: u32, b: u32) -> u32 {
+    let out: u32 = 0
+    let shifted = b
+    for i in 0..32u32 {
+        if a >> (31 - i) & 1 == 1 { out ^= shifted }
+        shifted = if shifted & 1 == 1 { shifted >> 1 ^ 0xedb8_8320 } else { shifted >> 1 }
+    }
+    out
+}
+
+test "joined checksums" {
+    let all = std.Vec.zeroed_u8(5000)
+    for i in 0..all.len() { all[i] = (i * i % 251).to_u8() }
+    for cut in [0u64, 1, 7, 512, 4999, 5000] {
+        assert joined(std.hash.crc32(all[0..cut]), std.hash.crc32(all[cut..5000]), 5000 - cut) == std.hash.crc32(all)
+    }
+}

@@ -1,0 +1,13 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "bgzip"
+      url: "https://github.com/smrdotgg/bgzip.git"
+      version: "0.3.0"
+      ref: "refs/tags/v0.3.0"
+      commit: "985c3ff4aab638db80454e7135f15ea5687417da"
+      hash: "blake3:a6ab70860e61d10d038f127639f2d643b52785017c4975d14d1285f9af86ee50"
+      allow_ffi: true
+    }
+  ]
+}

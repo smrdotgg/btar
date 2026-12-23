@@ -16,7 +16,7 @@ pub shareable extern service Spawn {
     fn fcntl(fd: i32, what: i32, ...value: i32) -> i32 = "fcntl";
 }
 
-const SIGPIPE: i32 = 13
+pub const SIGPIPE: i32 = 13
 
 /// From here on, writing where nobody reads fails, and doesn't end this program. Programs that it
 /// starts still end that way.
@@ -50,6 +50,22 @@ pub fn start(words: Vec<Vec<u8>>, variables: Vec<Vec<u8>>, from: i32, to: i32) -
     let _ = Spawn.attributes_destroy(mut attributes)
     if code != 0 { fail std.os.Errno { code } }
     pid[0]
+}
+
+/// Start the first of `commands` that's there. Returns its number.
+pub fn start_any(commands: Vec<Vec<Vec<u8>>>, from: i32, to: i32) -> i32 needs { Spawn, btar.sys.Sys, std.sys.Env, btar.report.Report } fails { btar.report.Stop } {
+    let variables = environment()
+    // Work on all cores, unless there are orders on how to work.
+    if std.sys.Env.var_bytes("XZ_DEFAULTS") is .None && std.sys.Env.var_bytes("XZ_OPT") is .None { variables.push(variable(b"XZ_DEFAULTS", b"-T0")) }
+    let why = std.os.Errno { code: std.os.ENOENT }
+    for words in commands {
+        let ended: Vec<Vec<u8>> = []
+        for w in words { ended.push(btar.sys.cpath(w)) }
+        why = try { return start(ended, variables, from, to)? } catch { e => e }
+        if why.code != std.os.ENOENT { btar.report.cannot("run", words[0], why); fail btar.report.gone() }
+    }
+    btar.report.cannot("run", commands[commands.len() - 1][0], why)
+    fail btar.report.gone()
 }
 
 /// Where each of `all` starts, and a zero.
@@ -87,6 +103,14 @@ pub fn wait(pid: i32) -> End needs { Spawn } {
         if failed.code != std.os.EINTR { return .Status { code: 127 } }
     }
     if status[0] & 0x7f == 0 { .Status { code: status[0] >> 8 & 0xff } } else { .Signal { number: status[0] & 0x7f } }
+}
+
+/// Complain about how a program that works for the archive ended, if there's reason to.
+pub fn report(end: End) needs { btar.report.Report } {
+    match end {
+        .Status { code } => if code != 0 { btar.report.failure(std.bytes.of_str("Child returned status $code")) },
+        .Signal { number } => btar.report.failure(std.bytes.of_str("Child died with signal $number")),
+    }
 }
 
 /// Complain about how a program ended, if there's reason to.

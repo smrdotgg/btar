@@ -22,12 +22,14 @@ pub struct Source {
     pub old: Vec<Vec<u8>> = []
     /// Windows that are free to be used.
     pub spare: Vec<Vec<u8>> = []
+    /// What decompresses the archive, if that's needed.
+    priv unpacker: Vec<btar.unpack.Unpacker> = []
 }
 
 pub const WINDOW: u64 = 1 << 20
 
 /// Open the archive called `name` for reading.
-pub fn open(name: Vec<u8>, o: btar.options.Options) -> Source needs { btar.sys.Sys, std.os.Libc, btar.report.Report } fails { btar.report.Stop } {
+pub fn open(name: Vec<u8>, o: btar.options.Options) -> Source needs { btar.unpack.Unpacking, btar.child.Spawn, std.sys.Env } fails { btar.report.Stop } {
     let fd: i32 = 0
     if !std.bytes.eq(name, b"-") {
         fd = try { btar.sys.Sys.openat(btar.sys.AT_FDCWD, btar.sys.cpath(name), std.os.O_RDONLY | std.os.O_CLOEXEC, 0)? } catch {
@@ -43,8 +45,44 @@ pub fn open(name: Vec<u8>, o: btar.options.Options) -> Source needs { btar.sys.S
     let base: u64 = if fd == 0 && regular { (btar.sys.Sys.lseek(0, 0, 1) ?? 0).to_u64() } else { 0 }
     let s = Source { fd, name: name.clone(), record: o.blocking * 512, seekable: o.seek ?? regular, ahead: base, data: [] }
     s.origin(base)
+    if !(o.coding is .None) { s.unpack(o.coding, o.program, regular)?; return s }
+    let whole = s.need(512)?
+    let head = s.data[s.at..s.end]
+    if whole && btar.members.sums_up(head[0..512]) { return s }
+    let coding = btar.coding.guess(head)
+    if coding is .None {
+        coding = btar.coding.by_name(name, .Gzip)
+        if !whole && !(coding is .None) { btar.report.failure(b"This does not look like a tar archive") }
+    }
+    if coding is .None { return s }
+    if !regular && !btar.coding.known(coding) { fail btar.report.fatal("Archive is compressed. Use ${btar.coding.option(coding)} option") }
+    s.unpack(coding, [], regular)?
     s
 }
+
+/// Decompress the archive from here on.
+priv fn Source.unpack(mut s: Source, coding: btar.options.Coding, program: Vec<u8>, regular: bool) needs { btar.unpack.Unpacking, btar.child.Spawn, std.sys.Env } fails { btar.report.Stop } {
+    let u = if btar.coding.known(coding) {
+        btar.unpack.Unpacker.new(coding, s.name, s.fd, if regular { .Some(s.ahead) } else { .None }, std.mem.take(mut s.data), s.at, s.end)
+    } else { btar.unpack.Unpacker.run(coding, s.name, s.fd, btar.coding.decoders(coding, program)?)? }
+    s.unpacker.push(u)
+    s.data = []
+    s.at = 0
+    s.end = 0
+    s.base = 0
+    s.ahead = 0
+    s.ended = false
+    s.seekable = false
+}
+
+/// See a compressed archive through to its end, to know whether the data was whole. If reading
+/// stopped `early`, it doesn't matter.
+pub fn Source.finish(mut s: Source, early: bool) needs { btar.unpack.Unpacking, btar.child.Spawn } fails { btar.report.Stop } {
+    if s.unpacker.len() > 0 { s.unpacker[0].finish(early)? }
+}
+
+/// Whether the archive is compressed.
+pub fn Source.packed(s: Source) -> bool { s.unpacker.len() > 0 }
 
 /// Count from where the file is now.
 priv fn Source.origin(mut s: Source, at: u64) { s.base = at }
@@ -68,13 +106,16 @@ priv fn Source.fill(mut s: Source, n: u64) -> bool needs { btar.sys.Sys, std.os.
     let have = s.held()
     if s.ended { return false }
     let size = std.num.max<u64>(WINDOW, n + n / 2)
-    if s.keep || s.data.len() < size { s.move_on(size) } else {
+    let room = s.data.len() - s.end
+    if room >= WINDOW / 8 && room >= n - have {
+        // What came last was short, so go on with this window.
+    } else if s.keep || s.data.len() < size { s.move_on(size) } else {
         if s.at > 0 { std.slice.copy_within(mut s.data, 0, s.at, have) }
         s.base += s.at
         s.at = 0
         s.end = have
     }
-    while s.end < n {
+    while s.held() < n {
         let got = s.read_at(s.end)?
         if got == 0 { s.ended = true; return false }
         s.end += got
@@ -98,6 +139,10 @@ pub fn Source.move_on(mut s: Source, size: u64) {
 
 /// Read more of the archive into the window, from `at` on.
 priv fn Source.read_at(mut s: Source, at: u64) -> u64 needs { std.os.Libc, btar.sys.Sys, btar.report.Report } fails { btar.report.Stop } {
+    if s.unpacker.len() > 0 {
+        let size = s.data.len()
+        return s.unpacker[0].read(mut s.data[at..size])?
+    }
     loop {
         let size = s.data.len()
         let failed: Option<std.os.Errno> = .None

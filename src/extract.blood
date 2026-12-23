@@ -27,6 +27,7 @@ pub fn extract(o: btar.options.Options) needs { btar.pour.Pouring, std.tasks.Tas
         p.settle()
         if done.1 != 0 { fail btar.report.Stop { code: done.1 } }
     }
+    p.reader.source.finish(p.early)?
     p.picker.report()
     if o.totals { btar.totals.say("read", p.reader.source.records(), std.time.wall_ns() - started) }
 }

@@ -80,6 +80,8 @@ pub struct Planner {
     priv entered: Vec<bool>
     priv job: btar.crew.Job
     pub ready: Vec<btar.crew.Job> = []
+    /// Whether all is done before the archive ends.
+    pub early: bool = false
     /// Whether all jobs are done that were handed out, and up to which one they are.
     pub clear: bool = true
     pub done: u64 = 0
@@ -136,7 +138,7 @@ pub fn Planner.step(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.E
                 return .End
             }
             if !p.choose()? {
-                if p.picker.done(p.m.name) { return .End }
+                if p.picker.done(p.m.name) { p.early = true; return .End }
                 p.reader.pass(p.m)?
                 p.turn()
                 continue
@@ -224,7 +226,7 @@ pub fn Planner.advance(mut p: Planner) -> bool needs { Planning } fails { btar.r
         }
         p.told = false
         if p.choose()? { return true }
-        if p.picker.done(p.m.name) { return false }
+        if p.picker.done(p.m.name) { p.early = true; return false }
         p.reader.pass(p.m)?
     }
 }

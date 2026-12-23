@@ -1,0 +1,78 @@
+/// Kinds of compression: how to tell them apart, and which programs do them.
+namespace btar.coding
+
+/// Whether btar does this kind itself.
+pub fn known(c: btar.options.Coding) -> bool { c is .Gzip | .Zstd }
+
+/// The kind that data which starts with `head` has.
+pub fn guess(head: [u8]) -> btar.options.Coding {
+    let starts: [([u8; 6], u64, btar.options.Coding); 9] = [
+        (b"\x1f\x8b\0\0\0\0", 2, .Gzip), (b"\x28\xb5\x2f\xfd\0\0", 4, .Zstd), (b"\xfd7zXZ\0", 6, .Xz), (b"BZh\0\0\0", 3, .Bzip2), (b"\x1f\x9d\0\0\0\0", 2, .Compress),
+        (b"\x5d\0\0\0\0\0", 3, .Lzma), (b"\x5d\0\0\x80\0\0", 4, .Lzma), (b"LZIP\0\0", 4, .Lzip), (b"\x89LZO\0\0", 4, .Lzop),
+    ]
+    for s in starts { if head.len() >= s.1 && std.bytes.eq(head[0..s.1], s.0[0..s.1]) { return s.2 } }
+    // A Zstandard frame for some other program may come first.
+    if head.len() >= 4 && head[0] & 0xf0 == 0x50 && head[1] == 0x2a && head[2] == 0x4d && head[3] == 0x18 { return .Zstd }
+    .None
+}
+
+/// The kind that an archive called `name` should have. The suffix `.taz` can mean two of them.
+pub fn by_name(name: [u8], taz: btar.options.Coding) -> btar.options.Coding {
+    let dot = std.bytes.rfind_byte(name, '.') ?? return .None
+    if std.bytes.find_byte(name, dot, name.len(), '/') < name.len() { return .None }
+    let end = name[dot + 1..name.len()]
+    let ends: [(str, btar.options.Coding); 16] = [
+        ("gz", .Gzip), ("tgz", .Gzip), ("taz", taz), ("Z", .Compress), ("taZ", .Compress), ("bz2", .Bzip2), ("tz2", .Bzip2), ("tbz2", .Bzip2), ("tbz", .Bzip2),
+        ("lz", .Lzip), ("lzma", .Lzma), ("tlz", .Lzma), ("lzo", .Lzop), ("xz", .Xz), ("txz", .Xz), ("zst", .Zstd),
+    ]
+    for e in ends { if std.bytes.eq(end, std.bytes.of_str(e.0)) { return e.1 } }
+    if std.bytes.eq(end, b"tzst") { .Zstd } else { .None }
+}
+
+/// The option that asks for it.
+pub fn option(c: btar.options.Coding) -> str {
+    match c { .Bzip2 => "-j", .Xz => "-J", .Lzma => "--lzma", .Lzip => "--lzip", .Lzop => "--lzop", .Compress => "-Z", .Zstd => "--zstd", _ => "-z" }
+}
+
+/// Commands that compress, the best first.
+pub fn encoders(c: btar.options.Coding, program: Vec<u8>) -> Vec<Vec<Vec<u8>>> {
+    let all: [str; 2] = match c {
+        .Bzip2 => ["lbzip2", "bzip2"],
+        .Xz => ["xz", "xz"],
+        .Lzma => ["xz --format=lzma", "lzma"],
+        .Lzip => ["plzip", "lzip"],
+        .Lzop => ["lzop", "lzop"],
+        .Compress => ["compress", "compress"],
+        .Zstd => ["zstd -T0", "zstd"],
+        _ => return [[b"/bin/sh".to_vec(), b"-c".to_vec(), program.clone()]],
+    }
+    let out: Vec<Vec<Vec<u8>>> = []
+    for line in all {
+        let words: Vec<Vec<u8>> = []
+        for w in line.split(" ") { words.push(std.bytes.of_str(w)) }
+        out.push(words)
+    }
+    out
+}
+
+/// Commands that decompress, the best first.
+pub fn decoders(c: btar.options.Coding, program: Vec<u8>) -> Vec<Vec<Vec<u8>>> needs { btar.report.Report } fails { btar.report.Stop } {
+    let words: Vec<Vec<u8>> = []
+    let names: [str; 2] = match c {
+        .Bzip2 => ["lbzip2", "bzip2"],
+        .Xz => ["xz", "unxz"],
+        .Lzma => ["xz", "lzma"],
+        .Lzip => ["plzip", "lzip"],
+        .Lzop => ["lzop", "lzop"],
+        .Compress => ["gzip", "compress"],
+        _ => {
+            btar.args.split(program, "--use-compress-program", mut words)?
+            if words.len() == 0 { fail btar.report.fatal(b"--use-compress-program needs a program") }
+            words.push(b"-d".to_vec())
+            return [words]
+        }
+    }
+    let out: Vec<Vec<Vec<u8>>> = []
+    for n in names { out.push([std.bytes.of_str(n), b"-d".to_vec()]) }
+    out
+}
