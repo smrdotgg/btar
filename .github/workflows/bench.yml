@@ -1,0 +1,92 @@
+name: Bench
+on:
+  workflow_dispatch:
+    inputs:
+      trees:
+        default: kernel node big
+      tasks:
+        default: create,extract,list,create-gz,extract-gz,create-zst,extract-zst
+      rounds:
+        default: "5"
+      base:
+        description: Other branches or commits to build and time too
+        default: ""
+      only:
+        description: Only these tools, with commas
+        default: ""
+      systems:
+        default: '["ubuntu-24.04", "ubuntu-24.04-arm"]'
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      trees: ${{ steps.split.outputs.trees }}
+    steps:
+      - id: split
+        env:
+          TREES: ${{ inputs.trees }}
+        run: echo "trees=$(jq -cn '$ENV.TREES | split(" ")')" >> "$GITHUB_OUTPUT"
+  bench:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.systems) }}
+        tree: ${{ fromJSON(needs.plan.outputs.trees) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      TREE: ${{ matrix.tree }}
+      TASKS: ${{ inputs.tasks }}
+      ROUNDS: ${{ inputs.rounds }}
+      BASE: ${{ inputs.base }}
+      ONLY: ${{ inputs.only }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/blood
+      - run: blood build -o build/btar
+      - name: Build others
+        run: |
+          for ref in $BASE; do
+            git worktree add -q "../other-$ref" "$ref"
+            (cd "../other-$ref" && blood build -o "$GITHUB_WORKSPACE/build/btar-$ref")
+          done
+      - uses: actions/cache@v4
+        id: rivals
+        with:
+          path: ~/rivals
+          key: rivals-${{ matrix.os }}-${{ hashFiles('bench/rivals.sh') }}
+      - run: |
+          if [ -d ~/rivals ]; then sudo apt-get install -yq --no-install-recommends libarchive-tools busybox pigz zstd >/dev/null; else bench/rivals.sh ~/rivals; fi
+          echo ~/rivals >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: ~/tree-${{ matrix.tree }}.tar
+          key: tree-${{ matrix.tree }}-${{ hashFiles('bench/fetch.sh') }}
+      - name: Get the tree
+        run: |
+          mkdir ~/work
+          if [ -f ~/tree-$TREE.tar ]; then /usr/bin/tar -xf ~/tree-$TREE.tar -C ~/work; else bench/fetch.sh "$TREE" ~/work && /usr/bin/tar -cf ~/tree-$TREE.tar -C ~/work "$TREE"; fi
+          # Time the programs, not the disk: what they write stays in memory meanwhile.
+          sync
+          sudo sysctl -q vm.dirty_ratio=80 vm.dirty_background_ratio=70 vm.dirty_expire_centisecs=360000 vm.dirty_writeback_centisecs=360000
+          df -hT ~/work; free -m
+      - name: Time
+        run: |
+          also=()
+          for ref in $BASE; do also+=(--also "$ref=build/btar-$ref"); done
+          { echo "### $TREE on $(uname -m), $(lscpu | sed -n 's/^Model name: *//p' | head -1)"; echo
+            python3 bench/bench.py --rounds "$ROUNDS" --tasks "$TASKS" --only "$ONLY" "${also[@]}" ~/work/"$TREE"; } | tee result.md
+          cat result.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ matrix.os }}-${{ matrix.tree }}
+          path: |
+            result.md
+            bench.json
+          if-no-files-found: ignore

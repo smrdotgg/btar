@@ -1,0 +1,36 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/blood
+      - run: blood check src
+      - run: blood test
+      - run: blood build -o build/btar
+      - if: runner.os == 'macOS'
+        run: brew install --quiet gnu-tar
+      - name: Compare with GNU tar
+        run: |
+          gnu=$(command -v gtar || echo /usr/bin/tar)
+          failed=0
+          for t in usage create read extract packed; do
+            python3 tests/$t.py build/btar "$gnu" > $t.out 2>&1 || failed=1
+            echo "$t: $(tail -1 $t.out)"
+          done
+          if [ $failed = 1 ]; then for t in *.out; do echo "::group::$t"; head -c 60000 $t; echo "::endgroup::"; done; fi
+          exit $failed
