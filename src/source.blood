@@ -354,9 +354,9 @@ pub fn Source.move_on(mut s: Source, size: u64) {
     s.end = have
 }
 
-/// Whether so little is left that it isn't worth starting threads for.
+/// Whether so little is left that it isn't worth starting threads for. If nobody knows, some of it has to come first.
 pub fn Source.nearly_done(mut s: Source) -> bool needs { std.os.Libc } {
-    if s.regular && s.seekable { !s.reaches(s.ahead + ALONE) } else { s.ahead < WINDOW }
+    if s.regular && s.seekable { !s.reaches(s.ahead + ALONE) } else { s.ahead < WINDOW / 2 }
 }
 
 /// The size for a new window.

@@ -113,6 +113,8 @@ pub fn pump(u: std.sync.Mutex<Option<btar.unpack.Unpacker>>, pipe: Shared<std.sy
     let unpacker = from
     let log = Shared.new_mutex<Vec<btar.report.Event>>([])
     let first = true
+    // Small ones come first, so that there's something to do soon.
+    let size = btar.source.EARLY
     loop {
         room.with { c => c.acquire(1) }
         let (old, closed) = pipe.with_mutex { mut p => (p.spare.pop() ?? [], p.closed) }
@@ -121,10 +123,11 @@ pub fn pump(u: std.sync.Mutex<Option<btar.unpack.Unpacker>>, pipe: Shared<std.sy
         if load.data.len() != HEADROOM + btar.source.WINDOW { load.data = std.Vec.zeroed_u8(HEADROOM + btar.source.WINDOW) }
         load.to = load.from
         first = false
-        let size = load.data.len()
+        let end = load.from + size
+        size = std.num.min<u64>(size * 2, btar.source.WINDOW)
         provide { btar.report.Report.Recorder(log.share()) } {
             try {
-                load.to += unpacker.read(mut load.data[load.from..size])?
+                load.to += unpacker.read(mut load.data[load.from..end])?
                 load.failed = unpacker.failed
             } catch { btar.report.Stop { code } => load.stop = .Some(code) }
         }
