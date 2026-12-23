@@ -10,6 +10,8 @@ pub struct Line {
     pub link: Vec<u8> = []
     /// The block its header is in.
     pub block: u64 = 0
+    /// Where in the file a continued member goes on.
+    pub offset: u64 = 0
 }
 
 /// Writes lines whose columns only ever get wider.
@@ -57,8 +59,9 @@ pub fn Lister.push(mut s: Lister, mut out: std.bytes.Bytes, m: Line) needs { bta
         '1' => { out.push_str(" link to "); btar.report.Report.push_name(mut out, m.link) }
         '2' => { out.push_str(" -> "); btar.report.Report.push_name(mut out, m.link) }
         'V' => out.push_str("--Volume Header--"),
-        'M' => out.push_str("--Continued at byte ${m.block}--"),
-        _ => {}
+        'M' => out.push_str("--Continued at byte ${m.offset}--"),
+        '0' | '3' | '4' | '5' | '6' | '7' | 'D' | 'S' | 'L' | 'K' => {}
+        k => { out.push_str(" unknown file type "); btar.report.Report.push_quoted(mut out, [k]) }
     }
     out.push_byte('\n')
 }

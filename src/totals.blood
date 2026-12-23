@@ -1,0 +1,39 @@
+/// How much was read or written, and how fast.
+namespace btar.totals
+
+/// `Total bytes WHAT: N (SIZE, SPEED)`, for `n` bytes in `ns` nanoseconds.
+pub fn say(what: str, n: u64, ns: i64) needs { btar.report.Report } {
+    let speed = if ns > 0 { size((n.to_f64() / ns.to_f64() * 1e9).to_u64()) } else { "?" }
+    btar.report.Report.tell("Total bytes $what: $n (${size(n)}, $speed/s)\n")
+}
+
+/// `n` bytes in the largest fitting unit, rounded up.
+pub fn size(n: u64) -> str {
+    let units = ["", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei"]
+    let unit: u64 = 0
+    let whole = n
+    let tenths: u64 = 0
+    // Whether there's something that the tenths leave out.
+    let more = false
+    while whole >= 1024 {
+        let rest = (whole % 1024) * 10 + tenths
+        more = more || rest % 1024 != 0
+        tenths = rest / 1024
+        whole /= 1024
+        unit += 1
+    }
+    if unit > 0 && whole < 10 {
+        if more { tenths += 1 }
+        if tenths == 10 { tenths = 0; whole += 1 }
+        if whole < 10 && tenths > 0 { return "$whole.$tenths${units[unit]}B" }
+        return "$whole${units[unit]}B"
+    }
+    if more || tenths > 0 { whole += 1 }
+    if whole == 1024 { whole = 1; unit += 1 }
+    "$whole${units[unit]}B"
+}
+
+test "sizes" {
+    assert size(0) == "0B" && size(1023) == "1023B" && size(1024) == "1KiB" && size(1025) == "1.1KiB"
+    assert size(10240) == "10KiB" && size(10241) == "11KiB" && size(1536) == "1.5KiB" && size(1 << 20) == "1MiB"
+}

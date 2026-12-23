@@ -1,0 +1,526 @@
+/// Taking archives apart, whichever `tar` made them.
+namespace btar.members
+
+pub bundle Reading = { btar.sys.Sys, std.os.Libc, btar.report.Report }
+
+/// A member of an archive.
+pub struct Member {
+    pub meta: btar.header.Meta
+    pub name: Vec<u8> = []
+    pub link: Vec<u8> = []
+    pub user: Vec<u8> = []
+    pub group: Vec<u8> = []
+    /// Where its headers and its data start in the archive.
+    pub header_at: u64 = 0
+    pub data_at: u64 = 0
+    /// Bytes of data in the archive, which may be fewer than the file has.
+    pub stored: u64 = 0
+    /// For a sparse file, where its data goes.
+    pub sparse: bool = false
+    pub runs: Vec<btar.board.Run> = []
+    /// Records of its extended header that say more than all this.
+    pub records: Vec<(Vec<u8>, Vec<u8>)> = []
+    /// Whether the header had the times of the last access and change.
+    pub has_atime: bool = false
+    pub has_ctime: bool = false
+    pub format: btar.options.Format = .Default
+    /// Where in the file a continued member goes on.
+    pub offset: u64 = 0
+}
+
+pub fn Member.new() -> Member { Member { meta: btar.header.Meta { kind: '0' } } }
+
+/// What comes next in an archive.
+@derive(Copy, Eq)
+pub enum Step {
+    Member
+    /// The end is marked.
+    End
+    /// The file ends without a mark.
+    Cut
+}
+
+pub struct Reader {
+    pub source: btar.source.Source
+    priv ignore_zeros: bool
+    /// Whether block numbers are listed.
+    priv blocks: bool
+    priv warnings: u64
+    /// Records for every member from here on.
+    priv global: Vec<(Vec<u8>, Vec<u8>)>
+    pub rules: btar.pax.Rules
+    /// Whether anything was a member so far.
+    priv found: bool
+    priv base64: bool
+    /// Where the last end mark was.
+    pub zeros_at: u64
+    /// The formats of the members so far, as in the archive's last member.
+    pub last: btar.options.Format
+}
+
+pub fn Reader.new(move source: btar.source.Source, o: btar.options.Options) -> Reader {
+    Reader {
+        source, ignore_zeros: o.ignore_zeros, blocks: o.block_number, warnings: o.warnings, global: [], rules: o.pax.clone(),
+        found: false, base64: false, zeros_at: 0, last: .Default,
+    }
+}
+
+const BLOCK: u64 = 512
+
+/// Whether a block has nothing but zeros.
+@overflow(wrap)
+priv fn is_blank(b: [u8]) -> bool {
+    if b[0] != 0 { return false }
+    let any: u8 = 0
+    for c in b { any |= c }
+    any == 0
+}
+
+/// A text field, up to its first NUL.
+priv fn text(h: [u8], at: u64, width: u64) -> [u8] from { h } { h[at..std.bytes.find_byte(h, at, at + width, 0)] }
+
+/// Why a number is no use.
+priv struct Useless {}
+
+/// The number in a field.
+priv fn Reader.number(mut r: Reader, f: [u8], what: str, most: u64, negative: bool) -> i64 needs { btar.report.Report } fails { Useless } {
+    let v: i64 = 0
+    if f[0] >= 0x80 {
+        // Base 256, with a sign in the second bit.
+        let big = (f[0] & 0x40) != 0
+        v = if big { -1 } else { 0 }
+        for i in 0..f.len() {
+            let c = (if i == 0 { if big { f[0] } else { f[0] & 0x3f } } else { f[i] }).to_i64()
+            if v > 0x7f_ffff_ffff_ffff || v < -0x80_0000_0000_0000 { btar.report.failure("Archive base-256 value is out of $what range"); fail Useless {} }
+            v = v * 256 + c
+            if i == 0 && big { v = -1 * 256 + c; v = c - 256 }
+        }
+    } else {
+        let i: u64 = 0
+        while i < f.len() && (f[i] == ' ' || (f[i] >= 9 && f[i] <= 13)) { i += 1 }
+        if i == f.len() || f[i] == 0 {
+            if i < f.len() || true { return 0 }
+        }
+        let from = i
+        if f[i] >= '0' && f[i] <= '7' {
+            let u: u64 = 0
+            while i < f.len() && f[i] >= '0' && f[i] <= '7' {
+                if u >> 60 != 0 { btar.report.failure("Archive octal value ${std.text.from_utf8_lossy(f[from..f.len()])} is out of $what range"); fail Useless {} }
+                u = u * 8 + (f[i] - '0').to_u64()
+                i += 1
+            }
+            v = u.to_i64()
+        } else if f[i] == '-' || f[i] == '+' {
+            // Very old versions of GNU tar wrote base 64.
+            if !r.base64 { r.base64 = true; btar.report.note(b"Archive contains obsolescent base-64 headers") }
+            let minus = f[i] == '-'
+            i += 1
+            while i < f.len() && digit64(f[i]) < 64 { v = v * 64 + digit64(f[i]).to_i64(); i += 1 }
+            if minus { v = -v }
+        }
+        if i == from {
+            let end = std.bytes.find_byte(f, 0, f.len(), 0)
+            let out = std.bytes.Bytes.new()
+            out.push_str("Archive contains ")
+            btar.report.Report.push_quoted(mut out, f[from..std.num.max<u64>(end, from)])
+            out.push_str(" where numeric $what value expected")
+            btar.report.failure(out.view_of())
+            fail Useless {}
+        }
+    }
+    if (v < 0 && !negative) || (v > 0 && v.to_u64() > most) {
+        btar.report.failure("Archive value $v is out of $what range ${if negative { "-9223372036854775808" } else { "0" }}..$most")
+        fail Useless {}
+    }
+    v
+}
+
+/// A number that's just there, or -1.
+priv fn Reader.field(mut r: Reader, f: [u8], what: str, most: u64, negative: bool) -> i64 needs { btar.report.Report } {
+    // Most are digits and nothing else.
+    let v: i64 = 0
+    let i: u64 = 0
+    while i < f.len() && i < 20 && f[i] >= '0' && f[i] <= '7' { v = v * 8 + (f[i] - '0').to_i64(); i += 1 }
+    if i > 0 && v.to_u64() <= most && i < 20 { return v }
+    r.number(f, what, most, negative) ?? -1
+}
+
+priv fn digit64(c: u8) -> u8 {
+    match c {
+        c if c >= 'A' && c <= 'Z' => c - 'A',
+        c if c >= 'a' && c <= 'z' => c - 'a' + 26,
+        c if c >= '0' && c <= '9' => c - '0' + 52,
+        '+' => 62, '/' => 63, _ => 64,
+    }
+}
+
+/// Whether the checksum in header `h` is right. Some programs summed signed bytes.
+@overflow(wrap)
+priv fn sums_up(h: [u8]) -> bool {
+    let i: u64 = 148
+    while i < 156 && h[i] == ' ' { i += 1 }
+    let want: u32 = 0
+    if i == 156 || h[i] < '0' || h[i] > '7' { return false }
+    while i < 156 && h[i] >= '0' && h[i] <= '7' { want = want * 8 + (h[i] - '0').to_u32(); i += 1 }
+    let sum = btar.header.checksum(h)
+    if sum == want { return true }
+    let high: u32 = 0
+    for j in 0..BLOCK { if h[j] >= 0x80 && !(j >= 148 && j < 156) { high += 1 } }
+    sum - 256 * high == want
+}
+
+/// Read up to the next member, and past its headers.
+pub fn Reader.next(mut r: Reader, mut m: Member) -> Step needs { Reading } fails { btar.report.Stop } {
+    m.name.clear()
+    m.link.clear()
+    m.user.clear()
+    m.group.clear()
+    m.records.clear()
+    m.runs.clear()
+    m.sparse = false
+    let long_name = false
+    let long_link = false
+    let extended: Vec<(Vec<u8>, Vec<u8>)> = []
+    let lost = false
+    let first: Option<u64> = .None
+    loop {
+        if !r.source.need(BLOCK)? {
+            if !r.found {
+                btar.report.failure(b"This does not look like a tar archive")
+                r.found = true
+            }
+            return .Cut
+        }
+        let at = r.source.at
+        if is_blank(r.source.data[at..at + BLOCK]) {
+            if r.ignore_zeros { r.found = true; r.source.at += BLOCK; continue }
+            r.zeros_at = r.source.place()
+            r.source.at += BLOCK
+            let second = r.source.need(BLOCK)?
+            if second && is_blank(r.source.data[r.source.at..r.source.at + BLOCK]) { r.source.at += BLOCK; return .End }
+            if r.warnings & btar.warnings.ALONE_ZERO_BLOCK != 0 { btar.report.note("A lone zero block at ${r.zeros_at / BLOCK + 1}") }
+            r.found = true
+            return .End
+        }
+        let h: [u8; 512] = [0; 512]
+        let _ = std.slice.copy_bytes(mut h, r.source.data[at..at + BLOCK])
+        let kind = h[156]
+        let size: i64 = 0
+        let good = sums_up(h)
+        if good {
+            let ok = kind != '1'
+            if ok { good = try { size = r.number(h[124..136], "off_t", 0x7fff_ffff_ffff_ffff, false)?; true } catch { Useless { .. } => false } }
+        }
+        if !good {
+            if !lost {
+                if !r.found { btar.report.failure(b"This does not look like a tar archive") }
+                if r.blocks { btar.report.Report.print(std.bytes.of_str("block ${r.source.place() / BLOCK + 1}: ")) }
+                btar.report.failure(b"Skipping to next header")
+                lost = true
+            }
+            r.found = true
+            r.source.at += BLOCK
+            continue
+        }
+        r.found = true
+        m.header_at = first ?? r.source.place()
+        r.source.at += BLOCK
+        match kind {
+            'L' | 'K' => {
+                let data = r.contents(size.to_u64())?
+                data.truncate(std.bytes.find_byte(data, 0, data.len(), 0))
+                first = .Some(m.header_at)
+                if kind == 'L' { m.name = data; long_name = true } else { m.link = data; long_link = true }
+                continue
+            }
+            'x' | 'X' => { extended = []; let data = r.contents(size.to_u64())?; r.parse_records(data, mut extended); continue }
+            'g' => {
+                let some: Vec<(Vec<u8>, Vec<u8>)> = []
+                let data = r.contents(size.to_u64())?
+                r.parse_records(data, mut some)
+                let label: Option<Vec<u8>> = .None
+                for s in move some { if std.bytes.eq(s.0, b"GNU.volume.label") { label = .Some(s.1) } else { r.set_global(s.0, s.1) } }
+                if label is .Some(l) {
+                    // This is what other formats have a member for.
+                    m.name = l
+                    m.meta = btar.header.Meta { kind: 'V', mtime: btar.dates.Time { sec: r.field(h[136..148], "time_t", 0x7fff_ffff_ffff_ffff, true) } }
+                    m.stored = 0
+                    m.data_at = r.source.place()
+                    return .Member
+                }
+                continue
+            }
+            _ => {}
+        }
+        r.decode(h, size, mut m, long_name, long_link)
+        r.apply(mut m, extended)
+        if m.meta.kind is '0' | '7' && m.name.len() > 0 && m.name[m.name.len() - 1] == '/' { m.meta.kind = '5' }
+        r.sparse_map(h, mut m)?
+        m.data_at = r.source.place()
+        r.last = m.format
+        return .Member
+    }
+}
+
+priv fn Reader.set_global(mut r: Reader, move key: Vec<u8>, move value: Vec<u8>) {
+    for i in 0..r.global.len() { if std.bytes.eq(r.global[i].0, key) { r.global[i] = (key, value); return } }
+    r.global.push((key, value))
+}
+
+/// The contents of an entry that's about another, and past their padding.
+priv fn Reader.contents(mut r: Reader, size: u64) -> Vec<u8> needs { Reading } fails { btar.report.Stop } {
+    let whole = (size + BLOCK - 1) / BLOCK * BLOCK
+    if whole > 1 << 32 || !r.source.need(whole)? { fail cut_off() }
+    let out = r.source.data[r.source.at..r.source.at + size].to_vec()
+    r.source.at += whole
+    out
+}
+
+/// Say that the archive ends too early.
+pub fn cut_off() -> btar.report.Stop needs { btar.report.Report } { btar.report.fatal(b"Unexpected EOF in archive") }
+
+/// Take in what the header itself says.
+priv fn Reader.decode(mut r: Reader, h: [u8], size: i64, mut m: Member, long_name: bool, long_link: bool) needs { Reading } {
+    let posix = std.bytes.eq(h[257..263], b"ustar\0")
+    let gnu = std.bytes.eq(h[257..265], b"ustar  \0")
+    let star = std.bytes.eq(h[508..512], b"tar\0")
+    m.format = if gnu { .Gnu } else if posix { .Ustar } else { .V7 }
+    let kind = if h[156] == 0 { '0' } else { h[156] }
+    if !long_name {
+        if (posix || star) && !gnu && h[345] != 0 { m.name.push_bytes(text(h, 345, if star { 131 } else { 155 })); m.name.push('/') }
+        m.name.push_bytes(text(h, 0, 100))
+    }
+    if !long_link { m.link.push_bytes(text(h, 157, 100)) }
+    if posix || gnu {
+        m.user.push_bytes(text(h, 265, 32))
+        m.group.push_bytes(text(h, 297, 32))
+    }
+    let meta = btar.header.Meta { kind, size: size.to_u64() }
+    meta.mode = (r.field(h[100..108], "mode_t", 0xffff_ffff, true) & 0o7777).to_u32()
+    meta.uid = (r.field(h[108..116], "uid_t", 0xffff_ffff, false) & 0xffff_ffff).to_u64()
+    meta.gid = (r.field(h[116..124], "gid_t", 0xffff_ffff, false) & 0xffff_ffff).to_u64()
+    meta.mtime = btar.dates.Time { sec: r.field(h[136..148], "time_t", 0x7fff_ffff_ffff_ffff, true) }
+    m.has_atime = false
+    m.has_ctime = false
+    if gnu {
+        // Incremental archives have these where others have the prefix.
+        if octal(h[345..357]) is .Some(t) { m.has_atime = true; meta.atime = btar.dates.Time { sec: t } }
+        if octal(h[357..369]) is .Some(t) { m.has_ctime = true; meta.ctime = btar.dates.Time { sec: t } }
+        if kind == 'M' { m.offset = (octal(h[369..381]) ?? 0).to_u64() }
+    }
+    if kind == '3' || kind == '4' {
+        meta.major = (r.field(h[329..337], "major_t", 0xffff_ffff, false) & 0xffff_ffff).to_u64()
+        meta.minor = (r.field(h[337..345], "minor_t", 0xffff_ffff, false) & 0xffff_ffff).to_u64()
+    }
+    m.stored = meta.size
+    m.meta = meta
+}
+
+/// A number that may not be one at all.
+priv fn octal(f: [u8]) -> Option<i64> {
+    let v: i64 = 0
+    let i: u64 = 0
+    while i < f.len() && f[i] >= '0' && f[i] <= '7' { v = v * 8 + (f[i] - '0').to_i64(); i += 1 }
+    if i == 0 || i < f.len() && f[i] != 0 && f[i] != ' ' { .None } else { .Some(v) }
+}
+
+/// Cut an extended header into its records.
+priv fn Reader.parse_records(mut r: Reader, d: Vec<u8>, mut into: Vec<(Vec<u8>, Vec<u8>)>) needs { btar.report.Report } {
+    let _ = r.found
+    let at: u64 = 0
+    while at < d.len() {
+        let i = at
+        while i < d.len() && (d[i] == ' ' || d[i] == 9) { i += 1 }
+        let from = i
+        let len: u64 = 0
+        while i < d.len() && d[i] >= '0' && d[i] <= '9' { len = std.num.min<u64>(len * 10 + (d[i] - '0').to_u64(), 1 << 60); i += 1 }
+        if i == from { btar.report.failure(b"Malformed extended header: missing length"); return }
+        if len > d.len() - at { btar.report.failure("Extended header length ${std.text.from_utf8_lossy(d[from..i])} is out of range"); return }
+        let digits = i
+        while i < d.len() && (d[i] == ' ' || d[i] == 9) { i += 1 }
+        if i == digits { btar.report.failure(b"Malformed extended header: missing blank after length"); return }
+        let end = at + len
+        let eq = if end > i { std.bytes.find_byte(d, i, end, '=') } else { end }
+        if eq >= end { btar.report.failure(b"Malformed extended header: missing equal sign"); return }
+        if d[end - 1] != 10 { btar.report.failure(b"Malformed extended header: missing newline"); return }
+        into.push((d[i..eq].to_vec(), d[eq + 1..end - 1].to_vec()))
+        at = end
+    }
+}
+
+/// Let records override what the header says.
+priv fn Reader.apply(mut r: Reader, mut m: Member, extended: Vec<(Vec<u8>, Vec<u8>)>) needs { Reading } {
+    if r.global.len() == 0 && extended.len() == 0 && r.rules.each.len() == 0 && r.rules.global.len() == 0 { return }
+    if extended.len() > 0 { m.format = .Pax }
+    let maps: Vec<u64> = []
+    for g in r.rules.global { set(mut m, g.0, g.1, r.warnings, mut maps) }
+    for g in r.global { if !r.rules.drops(g.0) { set(mut m, g.0, g.1, r.warnings, mut maps) } }
+    for e in extended { if !r.rules.drops(e.0) { set(mut m, e.0, e.1, r.warnings, mut maps) } }
+    for e in r.rules.each { set(mut m, e.0, e.1, r.warnings, mut maps) }
+    if maps.len() > 1 {
+        m.runs.clear()
+        for i in 0..maps.len() / 2 { m.runs.push(btar.board.Run { at: maps[2 * i], len: maps[2 * i + 1] }) }
+    }
+}
+
+priv fn set(mut m: Member, key: Vec<u8>, value: Vec<u8>, warnings: u64, mut maps: Vec<u64>) needs { btar.report.Report } {
+    let k = std.text.from_utf8_lossy(key)
+    match k {
+        "path" | "GNU.sparse.name" => m.name = until_nul(value),
+        "linkpath" => m.link = until_nul(value),
+        "uname" => m.user = until_nul(value),
+        "gname" => m.group = until_nul(value),
+        "size" => if decimal(k, value, 0x7fff_ffff_ffff_ffff) is .Some(v) { m.stored = v; if !m.sparse { m.meta.size = v } },
+        "uid" => if decimal(k, value, 0xffff_ffff) is .Some(v) { m.meta.uid = v },
+        "gid" => if decimal(k, value, 0xffff_ffff) is .Some(v) { m.meta.gid = v },
+        "mtime" => if moment(k, value) is .Some(t) { m.meta.mtime = t },
+        "atime" => if moment(k, value) is .Some(t) { m.meta.atime = t; m.has_atime = true },
+        "ctime" => if moment(k, value) is .Some(t) { m.meta.ctime = t; m.has_ctime = true },
+        "comment" | "charset" | "hdrcharset" => {}
+        "GNU.sparse.realsize" | "GNU.sparse.size" => if decimal(k, value, 0x7fff_ffff_ffff_ffff) is .Some(v) { m.sparse = true; m.meta.size = v },
+        "GNU.sparse.major" | "GNU.sparse.minor" => { m.sparse = true; m.records.push((key.clone(), value.clone())) }
+        "GNU.sparse.numblocks" => m.sparse = true,
+        "GNU.sparse.offset" | "GNU.sparse.numbytes" => if decimal(k, value, 0x7fff_ffff_ffff_ffff) is .Some(v) { maps.push(v) },
+        "GNU.sparse.map" => {
+            m.sparse = true
+            let i: u64 = 0
+            while i <= value.len() {
+                let end = std.bytes.find_byte(value, i, value.len(), ',')
+                if decimal(k, value[i..end].to_vec(), 0x7fff_ffff_ffff_ffff) is .Some(v) { maps.push(v) } else { return }
+                i = end + 1
+            }
+        }
+        "GNU.dumpdir" | "GNU.volume.label" | "GNU.volume.size" | "GNU.volume.offset" | "GNU.volume.filename" => m.records.push((key.clone(), value.clone())),
+        _ => {
+            if std.bytes.starts_with(key, b"SCHILY.xattr.") || std.bytes.starts_with(key, b"SCHILY.acl.") || std.bytes.eq(key, b"RHT.security.selinux") {
+                m.records.push((key.clone(), value.clone()))
+            } else if warnings & btar.warnings.UNKNOWN_KEYWORD != 0 {
+                btar.report.note("Ignoring unknown extended header keyword '$k'")
+            }
+        }
+    }
+}
+
+priv fn until_nul(v: Vec<u8>) -> Vec<u8> { v[0..std.bytes.find_byte(v, 0, v.len(), 0)].to_vec() }
+
+priv fn malformed(k: str, v: Vec<u8>) needs { btar.report.Report } {
+    btar.report.failure("Malformed extended header: invalid $k=${std.text.from_utf8_lossy(v)}")
+}
+
+priv fn decimal(k: str, v: Vec<u8>, most: u64) -> Option<u64> needs { btar.report.Report } {
+    let n: u64 = 0
+    let i: u64 = if v.len() > 0 && v[0] == '-' { 1 } else { 0 }
+    let from = i
+    let over = i == 1
+    while i < v.len() && v[i] >= '0' && v[i] <= '9' {
+        if n > most / 10 { over = true } else { n = n * 10 + (v[i] - '0').to_u64() }
+        i += 1
+    }
+    if i == from || i < v.len() { malformed(k, v); return .None }
+    if over || n > most { btar.report.failure("Extended header $k=${std.text.from_utf8_lossy(v)} is out of range 0..$most"); return .None }
+    .Some(n)
+}
+
+priv fn moment(k: str, v: Vec<u8>) -> Option<btar.dates.Time> needs { btar.report.Report } {
+    let t = btar.dates.since_epoch(v)
+    if t is .None { malformed(k, v) }
+    t
+}
+
+/// Find out where the data of a sparse file goes, if that isn't known yet.
+priv fn Reader.sparse_map(mut r: Reader, h: [u8], mut m: Member) needs { Reading } fails { btar.report.Stop } {
+    if h[156] == 'S' {
+        m.sparse = true
+        m.meta.kind = '0'
+        m.runs.clear()
+        for i in 0..4u64 { r.add_run(h[386 + 24 * i..410 + 24 * i], mut m) }
+        m.meta.size = (r.number(h[483..495], "off_t", 0x7fff_ffff_ffff_ffff, false) ?? 0).to_u64()
+        let more = h[482] != 0
+        while more {
+            if !r.source.need(BLOCK)? { fail cut_off() }
+            let b = r.source.data[r.source.at..r.source.at + BLOCK].to_vec()
+            for i in 0..21u64 { r.add_run(b[24 * i..24 * i + 24], mut m) }
+            more = b[504] != 0
+            r.source.at += BLOCK
+        }
+        return
+    }
+    if !m.sparse { return }
+    let one = false
+    for x in m.records { if std.bytes.eq(x.0, b"GNU.sparse.major") && std.bytes.eq(x.1, b"1") { one = true } }
+    if !one { return }
+    // The map is at the start of the data.
+    m.runs.clear()
+    let count: Option<u64> = .None
+    let numbers: Vec<u64> = []
+    let v: u64 = 0
+    let used: u64 = 0
+    loop {
+        if used >= m.stored || !r.source.need(BLOCK)? { fail btar.report.fatal(btar.report.about("", m.name, ": numeric overflow in sparse archive member").view_of()) }
+        let done = false
+        for i in 0..BLOCK {
+            let c = r.source.data[r.source.at + i]
+            if c >= '0' && c <= '9' { v = v * 10 + (c - '0').to_u64(); continue }
+            if c != 10 { fail btar.report.fatal(btar.report.about("", m.name, ": malformed sparse archive member").view_of()) }
+            if count is .None { count = .Some(v) } else { numbers.push(v) }
+            v = 0
+            if count is .Some(n) { if numbers.len() == 2 * n { done = true; break } }
+        }
+        r.source.at += BLOCK
+        used += BLOCK
+        if done { break }
+    }
+    m.stored -= used
+    for i in 0..numbers.len() / 2 { m.runs.push(btar.board.Run { at: numbers[2 * i], len: numbers[2 * i + 1] }) }
+}
+
+priv fn Reader.add_run(mut r: Reader, f: [u8], mut m: Member) needs { btar.report.Report } {
+    if f[12] == 0 { return }
+    let at = r.number(f[0..12], "off_t", 0x7fff_ffff_ffff_ffff, false) ?? 0
+    let len = r.number(f[12..24], "off_t", 0x7fff_ffff_ffff_ffff, false) ?? 0
+    m.runs.push(btar.board.Run { at: at.to_u64(), len: len.to_u64() })
+}
+
+/// The label at the start of the archive, if it has one. Nothing is used up.
+pub fn Reader.label(mut r: Reader) -> Option<Vec<u8>> needs { Reading } fails { btar.report.Stop } {
+    if !r.source.need(BLOCK)? { return .None }
+    let at = r.source.at
+    let h = r.source.data[at..at + BLOCK].to_vec()
+    if !sums_up(h) { return .None }
+    if h[156] == 'V' { return .Some(text(h, 0, 100).to_vec()) }
+    if h[156] != 'g' { return .None }
+    let size = (r.number(h[124..136], "off_t", 0x7fff_ffff_ffff_ffff, false) ?? 0).to_u64()
+    if size > 1 << 20 || !r.source.need(BLOCK + size)? { return .None }
+    let some: Vec<(Vec<u8>, Vec<u8>)> = []
+    let data = r.source.data[r.source.at + BLOCK..r.source.at + BLOCK + size].to_vec()
+    r.parse_records(data, mut some)
+    for s in move some { if std.bytes.eq(s.0, b"GNU.volume.label") { return .Some(s.1) } }
+    .None
+}
+
+/// When the archive got its label. GNU tar has no eye for that if the label is a member of its own.
+pub fn Reader.labelled_at(mut r: Reader) -> btar.dates.Time needs { btar.report.Report } {
+    let h = r.source.data[r.source.at..r.source.at + BLOCK].to_vec()
+    btar.dates.Time { sec: if h[156] == 'g' { r.field(h[136..148], "time_t", 0x7fff_ffff_ffff_ffff, true) } else { 0 } }
+}
+
+/// End here unless the archive has a label that matches `--label`.
+pub fn Reader.check_label(mut r: Reader, o: btar.options.Options) needs { Reading } fails { btar.report.Stop } {
+    let .Some(want) = o.label else { return }
+    let out = std.bytes.Bytes.new()
+    if !r.source.need(1)? { btar.report.failure(b"This does not look like a tar archive") }
+    if r.label()? is .Some(l) {
+        if btar.glob.glob(want, l, btar.glob.Flags { wildcards: true, anchored: true, slash: true, recursive: false }) { return }
+        out.push_str("Volume ")
+        btar.report.Report.push_quoted(mut out, l)
+        out.push_str(" does not match ")
+    } else { out.push_str("Archive not labeled to match ") }
+    btar.report.Report.push_quoted(mut out, want)
+    fail btar.report.fatal(out.view_of())
+}
+
+/// Go past the data of `m`, wherever in it we are.
+pub fn Reader.pass(mut r: Reader, m: Member) needs { Reading } fails { btar.report.Stop } {
+    let end = m.data_at + (m.stored + BLOCK - 1) / BLOCK * BLOCK
+    if !r.source.skip(end - r.source.place())? { fail cut_off() }
+}

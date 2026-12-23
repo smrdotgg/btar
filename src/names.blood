@@ -31,6 +31,57 @@ pub fn removal(prefix: [u8], what: str) -> Vec<u8> needs { btar.report.Report } 
     out.view_of().to_vec()
 }
 
+/// Turns names in archives into names of files.
+pub struct Namer {
+    priv rules: Vec<btar.transform.Rule>
+    priv strip: u64
+    priv absolute: bool
+    /// What was said about names already.
+    priv said: Vec<Vec<u8>>
+}
+
+pub fn Namer.new(o: btar.options.Options) -> Namer { Namer { rules: o.transforms.clone(), strip: o.strip, absolute: o.absolute_names, said: [] } }
+
+/// Write the name of the file for a member called `name` to `out`. It's empty if there is to be no file.
+pub fn Namer.member(mut n: Namer, name: [u8], mut out: Vec<u8>) needs { btar.report.Report, btar.transform.Regex } {
+    let end = trimmed(name)
+    let slash = end < name.len()
+    if n.rules.len() > 0 && end > 0 { n.safe(btar.transform.apply(n.rules, name[0..end], { r => r.members }), "member", mut out) } else { n.safe(name[0..end], "member", mut out) }
+    if slash && (out.len() == 0 || out[out.len() - 1] != '/') { out.push('/') }
+}
+
+/// The same for the target of a link.
+pub fn Namer.link(mut n: Namer, target: [u8], symbolic: bool, mut out: Vec<u8>) needs { btar.report.Report, btar.transform.Regex } {
+    if symbolic {
+        out.clear()
+        if n.rules.len() > 0 { out.push_bytes(btar.transform.apply(n.rules, target, { r => r.symlinks })) } else { out.push_bytes(target) }
+        return
+    }
+    if n.rules.len() > 0 && target.len() > 0 { n.safe(btar.transform.apply(n.rules, target, { r => r.hardlinks }), "hard link", mut out) } else { n.safe(target, "hard link", mut out) }
+}
+
+/// Take the parts off that `name` may not have.
+priv fn Namer.safe(mut n: Namer, name: [u8], what: str, mut out: Vec<u8>) needs { btar.report.Report } {
+    out.clear()
+    let at = if n.absolute { 0 } else { unsafe_prefix(name) }
+    if at > 0 {
+        let note = removal(name[0..at], if what == "member" { "member names" } else { "hard link targets" })
+        let known = false
+        for s in n.said { if std.bytes.eq(s, note) { known = true; break } }
+        if !known { btar.report.note(note); n.said.push(note) }
+    }
+    if at == name.len() {
+        if at == 0 { btar.report.note(std.bytes.of_str("Substituting `.' for empty $what ${if what == "member" { "name" } else { "target" }}")) }
+        if n.strip == 0 { out.push('.') }
+        return
+    }
+    for _ in 0..n.strip {
+        while at < name.len() && name[at] == '/' { at += 1 }
+        at = std.num.min<u64>(std.bytes.find_byte(name, at, name.len(), '/') + 1, name.len())
+    }
+    out.push_bytes(name[at..name.len()])
+}
+
 /// Whether some name could lead to a file that another leads to as well, going by the names alone.
 /// If none can, no file is met twice unless it has two links. Names that are cut are something to
 /// speak of when there are several, so those count too.

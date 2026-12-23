@@ -199,15 +199,15 @@ priv struct Matching {
 priv fn Matching.exclusion(m: Matching) -> btar.glob.Flags {
     btar.glob.Flags {
         wildcards: m.wildcards ?? true, anchored: m.anchored ?? false, slash: m.slash ?? true,
-        ignore_case: m.ignore_case, recursive: m.recursive,
+        ignore_case: m.ignore_case, recursive: m.recursive, given: m.wildcards.is_some(),
     }
 }
 
 /// For names of members to pick.
 priv fn Matching.inclusion(m: Matching) -> btar.glob.Flags {
     btar.glob.Flags {
-        wildcards: m.wildcards ?? false, anchored: m.anchored ?? true, slash: m.slash ?? false,
-        ignore_case: m.ignore_case, recursive: m.recursive,
+        wildcards: m.wildcards ?? false, anchored: m.anchored ?? true, slash: m.slash ?? true,
+        ignore_case: m.ignore_case, recursive: m.recursive, given: m.wildcards.is_some(),
     }
 }
 
@@ -1017,7 +1017,7 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys } 
         btar.report.failure(b"The following options were used after non-option arguments.  These options are positional and affect only arguments that follow them.  Please, rearrange them properly.")
         for d in p.dangling { btar.report.failure(d) }
     }
-    if p.o.verbose > 0 {
+    if p.o.verbose > 0 || p.o.mode is .List {
         let i = p.times.len()
         while i > 0 { i -= 1; note_time(p.times[i].0, p.times[i].1, p.times[i].2, p.o.utc) }
     }

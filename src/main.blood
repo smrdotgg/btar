@@ -5,29 +5,34 @@ pub fn main() -> u8 {
     provide { btar.sys.System } {
         let name = if std.os.argv0_bytes() is .Some(n) { n.view_of().to_vec() } else { std.bytes.of_str("tar") }
         let status = Shared.new_atomic<u8>(0)
+        let voice = Shared.new_mutex<btar.report.Voice>(btar.report.Voice {})
         let utf8 = btar.quote.locale_is_utf8()
-        let code = try { run(name, utf8, status)? } catch { btar.report.Stop { code } => code }
+        let code = try { run(name, utf8, status, voice)? } catch { btar.report.Stop { code } => code }
         if code == 0 { code = status.with { s => s.load(.Relaxed) } }
         status.release_atomic()
+        voice.release_mutex()
         code
     }
 }
 
-priv fn run(name: Vec<u8>, utf8: bool, status: Shared<Atomic<u8>>) -> u8 needs { std.sys.Env, std.sys.Clock, std.os.Libc, std.tasks.Tasks, btar.sys.Sys, btar.transform.Regex } fails { btar.report.Stop } {
+priv fn run(name: Vec<u8>, utf8: bool, status: Shared<Atomic<u8>>, voice: Shared<std.sync.Mutex<btar.report.Voice>>) -> u8 needs { std.sys.Env, std.sys.Clock, std.os.Libc, std.tasks.Tasks, btar.sys.Sys, btar.transform.Regex } fails { btar.report.Stop } {
     let before = btar.quote.Quoting { utf8, also: [':'] }
     let more = std.sys.Env.var_bytes("TAR_OPTIONS")
-    let parsed = provide { btar.report.Report.Terminal(name.clone(), move before, status.share()) } {
+    let parsed = provide { btar.report.Report.Terminal(name.clone(), move before, status.share(), voice.share()) } {
         btar.args.parse(std.os.args_bytes(), if more is .Some(m) { .Some(m.view_of().to_vec()) } else { .None })?
     }
     match parsed {
         .Text { text } => { btar.sys.write_all(1, text.view_of()) ?? (); 0 }
         .Work { options } => {
             options.quoting.utf8 = utf8
-            provide { btar.report.Report.Terminal(name.clone(), options.quoting.clone(), status.share()) } {
+            provide { btar.report.Report.Terminal(name.clone(), options.quoting.clone(), status.share(), voice.share()) } {
                 match options.mode {
                     .Create => btar.create.create(options)?,
+                    .List => btar.list.list(options)?,
+                    .TestLabel => btar.list.test_label(options)?,
                     _ => fail btar.report.fatal(b"This isn't implemented yet"),
                 }
+                btar.report.Report.flush()
             }
             let code = status.with { s => s.load(.Relaxed) }
             if code == 2 { btar.sys.write_all(2, "${std.text.from_utf8_lossy(name)}: Exiting with failure status due to previous errors\n") ?? () }

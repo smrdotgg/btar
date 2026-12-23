@@ -1,0 +1,147 @@
+/// Which members of an archive are asked for.
+namespace btar.select
+
+priv struct Name {
+    text: Vec<u8>
+    flags: btar.glob.Flags
+    /// The directory it's extracted in.
+    base: u32
+    found: u64 = 0
+}
+
+pub struct Picker {
+    priv names: Vec<Name>
+    /// Names that stand for all that's in them, and names that don't.
+    priv whole: Map<Vec<u8>, u64>
+    priv exact: Map<Vec<u8>, u64>
+    /// Names that have to be tried one by one.
+    priv slow: Vec<u64>
+    priv occurrence: u64
+    /// Skip members until this one.
+    priv start: Option<Vec<u8>>
+    priv exclude: Vec<btar.glob.Pattern>
+    priv newer: Option<btar.dates.Time>
+    /// The directories that `-C` leads to. The first is where we are.
+    pub bases: Vec<Vec<u8>>
+    /// The one for members nobody named.
+    priv base: u32
+}
+
+pub fn Picker.new(o: btar.options.Options) -> Picker {
+    let p = Picker {
+        names: [], whole: Map.new(), exact: Map.new(), slow: [], occurrence: o.occurrence ?? 0, start: .None,
+        exclude: o.exclude.clone(), newer: o.newer, bases: [[]], base: 0,
+    }
+    for item in o.items {
+        match item {
+            .Directory { path } => {
+                let to: Vec<u8> = if path.len() > 0 && path[0] == '/' { [] } else { p.bases[p.base.to_u64()].clone() }
+                to.push_bytes(path)
+                if path.len() > 0 && path[path.len() - 1] != '/' { to.push('/') }
+                p.base = p.bases.len().to_u32()
+                p.bases.push(to)
+            }
+            .Name { text, flags, .. } => if text.len() > 0 { p.add(text[0..btar.names.trimmed(text)], flags) },
+        }
+    }
+    if o.starting_file is .Some(s) {
+        p.start = .Some(s.clone())
+        p.add(s, btar.glob.Flags { wildcards: false, anchored: true, slash: false, given: true })
+    }
+    p
+}
+
+priv fn Picker.add(mut p: Picker, text: [u8], flags: btar.glob.Flags) {
+    let i = p.names.len()
+    if flags.wildcards && btar.glob.has_wildcards(text) || !flags.anchored || flags.ignore_case { p.slow.push(i) }
+    else if flags.recursive { if !p.whole.contains(text.to_vec()) { p.whole.insert(text.to_vec(), i) } }
+    else if !p.exact.contains(text.to_vec()) { p.exact.insert(text.to_vec(), i) }
+    p.names.push(Name { text: text.to_vec(), flags, base: p.base })
+}
+
+/// Whether all members are asked for.
+pub fn Picker.all(p: Picker) -> bool { p.names.len() == 0 }
+
+/// See to it that each `-C` leads somewhere.
+pub fn Picker.check(p: Picker) needs { btar.sys.Sys, btar.report.Report } fails { btar.report.Stop } {
+    for i in 1..p.bases.len() {
+        try { btar.sys.close(btar.sys.Sys.openat(btar.sys.AT_FDCWD, btar.sys.cpath(p.bases[i]), std.os.O_RDONLY | std.os.o_directory() | std.os.O_CLOEXEC, 0)?) } catch {
+            e => { btar.report.cannot("open", p.bases[i][0..btar.names.trimmed(p.bases[i])], e); fail btar.report.gone() }
+        }
+    }
+}
+
+/// The first of the names that `name` answers to.
+priv fn Picker.find(p: Picker, name: [u8]) -> Option<u64> {
+    let best = p.names.len()
+    if p.exact.len() > 0 {
+        let at = p.exact.index_of_slice(name) ?? std.u64.MAX
+        if at != std.u64.MAX { best = p.exact.values_view()[at] }
+    }
+    if p.whole.len() > 0 {
+        let end: u64 = 0
+        while end < name.len() {
+            end = std.bytes.find_byte(name, end + 1, name.len(), '/')
+            let at = p.whole.index_of_slice(name[0..end]) ?? std.u64.MAX
+            if at != std.u64.MAX { best = std.num.min<u64>(best, p.whole.values_view()[at]) }
+        }
+    }
+    for i in p.slow {
+        if i >= best { break }
+        let n: view Name = p.names[i]
+        if btar.glob.answers(n.text, n.flags, name) { best = i; break }
+    }
+    if best == p.names.len() { .None } else { .Some(best) }
+}
+
+/// Whether member `m` is asked for, and which of `bases` it belongs in.
+pub fn Picker.pick(mut p: Picker, m: btar.members.Member) -> Option<u32> {
+    let name = m.name[0..btar.names.trimmed(m.name)]
+    if p.start is .Some(s) {
+        if !std.bytes.eq(s, name) { return .None }
+        p.start = .None
+    }
+    let base = p.base
+    if p.names.len() > 0 {
+        let .Some(i) = p.find(name) else { return .None }
+        let n: view Name = p.names[i]
+        // What's in a directory counts with it.
+        let inside = n.flags.recursive && !n.flags.wildcards && name.len() > n.text.len()
+        if !inside || n.found == 0 { p.names[i].found += 1 }
+        if p.occurrence > 0 && p.names[i].found != p.occurrence { return .None }
+        base = p.names[i].base
+    }
+    if p.newer is .Some(t) { if m.meta.kind != '5' && m.meta.mtime.before(t) { return .None } }
+    for e in p.exclude { if e.matches(name) { return .None } }
+    .Some(base)
+}
+
+/// Whether nothing that's asked for can come after a member called `name`.
+pub fn Picker.done(p: Picker, name: [u8]) -> bool {
+    if p.occurrence == 0 || p.names.len() == 0 { return false }
+    for n in p.names {
+        if n.found < p.occurrence || n.flags.wildcards { return false }
+        if name.len() > n.text.len() && name[n.text.len()] == '/' && std.bytes.starts_with(name, n.text) { return false }
+        if name.len() == n.text.len() + 1 && name[n.text.len()] == '/' { return false }
+    }
+    true
+}
+
+/// Explain why a name with wildcards wasn't found.
+pub fn warn() needs { btar.report.Report } {
+    btar.report.note(b"Pattern matching characters used in file names")
+    btar.report.note(b"Use --wildcards to enable pattern matching, or --no-wildcards to suppress this warning")
+}
+
+/// Name what wasn't in the archive.
+pub fn Picker.report(p: Picker) needs { btar.report.Report } {
+    let warned = false
+    for n in p.names {
+        if n.found > 0 && n.found >= p.occurrence { continue }
+        if !warned && !n.flags.given && btar.glob.has_wildcards(n.text) {
+            warned = true
+            warn()
+        }
+        btar.report.failure(btar.report.about("", n.text, if p.occurrence > 0 { ": Required occurrence not found in archive" } else { ": Not found in archive" }).view_of())
+    }
+}

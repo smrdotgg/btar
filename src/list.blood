@@ -1,0 +1,81 @@
+/// Listing what's in archives.
+namespace btar.list
+
+pub fn list(o: btar.options.Options) needs { btar.members.Reading, btar.transform.Regex, std.sys.Clock } fails { btar.report.Stop } {
+    if o.to_stdout { btar.report.Report.redirect(2) }
+    let started = std.time.wall_ns()
+    let r = btar.members.Reader.new(btar.source.open(archive_of(o), o)?, o)
+    let picker = btar.select.Picker.new(o)
+    r.check_label(o)?
+    picker.check()?
+    let lister = btar.listing.Lister.of(o, o.verbose > 0)
+    let namer = btar.names.Namer.new(o)
+    let m = btar.members.Member.new()
+    let out = std.bytes.Bytes.new()
+    let name: Vec<u8> = []
+    let link: Vec<u8> = []
+    loop {
+        match r.next(mut m)? {
+            .Member => {}
+            .End => { if o.block_number { btar.report.Report.print(std.bytes.of_str("block ${r.zeros_at / 512}: ** Block of NULs **\n")) }; break }
+            .Cut => { if o.block_number { btar.report.Report.print(std.bytes.of_str("block ${r.source.place() / 512}: ** End of File **\n")) }; break }
+        }
+        if m.meta.kind == 'V' || m.meta.kind == 'M' || picker.pick(m) is .Some(_) {
+            if m.meta.kind != 'V' {
+                namer.member(m.name, mut name)
+                if m.meta.kind == '1' || m.meta.kind == '2' { namer.link(m.link, m.meta.kind == '2', mut link) }
+            } else {
+                name.clear()
+                name.push_bytes(m.name)
+                if o.label.is_some() && m.data_at > m.header_at + 512 { m.meta.mtime = btar.dates.Time { sec: 0 } }
+            }
+            out.clear()
+            lister.push(mut out, btar.listing.Line {
+                meta: m.meta, user: m.user.clone(), group: m.group.clone(), name: if o.show_transformed { name.clone() } else { m.name.clone() },
+                link: link.clone(), block: m.header_at / 512, offset: m.offset,
+            })
+            btar.report.Report.print(out.view_of())
+        } else {
+            if picker.done(m.name) { break }
+            if o.show_omitted && m.meta.kind == '5' { btar.report.note(btar.report.about("", m.name[0..btar.names.trimmed(m.name)], ": Omitting").view_of()) }
+        }
+        r.pass(m)?
+    }
+    picker.report()
+    if o.totals { btar.totals.say("read", r.source.records(), std.time.wall_ns() - started) }
+}
+
+/// The archive to read.
+pub fn archive_of(o: btar.options.Options) -> Vec<u8> { if o.archives.len() > 0 { o.archives[0].clone() } else { std.bytes.of_str("-") } }
+
+/// Show the archive's label, or tell whether it's one of those given.
+pub fn test_label(o: btar.options.Options) needs { btar.members.Reading } fails { btar.report.Stop } {
+    let r = btar.members.Reader.new(btar.source.open(archive_of(o), o)?, o)
+    r.check_label(o)?
+    if !r.source.need(512)? { btar.report.failure(b"This does not look like a tar archive"); return }
+    let label = r.label()?
+    let names: u64 = 0
+    let hit = false
+    for item in o.items { if item is .Name { text, flags, .. } {
+        names += 1
+        if label is .Some(l) { if btar.glob.answers(text, btar.glob.Flags { recursive: false, ..flags }, l) { hit = true } }
+    } }
+    if label is .Some(l) {
+        if names == 0 && o.verbose > 0 {
+            let out = std.bytes.Bytes.new()
+            let lister = btar.listing.Lister.of(o, true)
+            lister.push(mut out, btar.listing.Line { meta: btar.header.Meta { kind: 'V', mtime: r.labelled_at() }, name: l.clone() })
+            btar.report.Report.print(out.view_of())
+        } else if names == 0 || o.verbose > 0 {
+            let out = std.bytes.Bytes.new()
+            btar.report.Report.push_name(mut out, l)
+            out.push_byte('\n')
+            btar.report.Report.print(out.view_of())
+        }
+    }
+    if names == 0 || hit { return }
+    btar.report.Report.say(.Differs, std.bytes.of_str(if o.verbose > 0 { "Archive label mismatch" } else { "" }))
+    for item in o.items { if item is .Name { text, flags, .. } {
+        if !flags.given && btar.glob.has_wildcards(text) { btar.select.warn(); return }
+    } }
+}

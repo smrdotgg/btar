@@ -227,7 +227,7 @@ try:
         write(f"{work}/lines{i}", text.encode())
     jobs = [(n, c) for n, c in enumerate(CASES) if only in " ".join(c)]
     failed = 0
-    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
         for case, wrong in pool.map(check, jobs):
             if wrong:
                 failed += 1

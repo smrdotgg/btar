@@ -12,6 +12,8 @@ pub struct Flags {
     pub slash: bool
     /// Whether a match of a directory is one of everything in it.
     pub recursive: bool = true
+    /// Whether the user said how to take wildcards.
+    pub given: bool = false
 }
 
 pub struct Pattern {
@@ -20,22 +22,26 @@ pub struct Pattern {
 }
 
 /// Whether `p` matches `name`.
-pub fn Pattern.matches(p: Pattern, name: [u8]) -> bool {
-    if p.at(name, 0) { return true }
-    if p.flags.anchored { return false }
+pub fn Pattern.matches(p: Pattern, name: [u8]) -> bool { answers(p.text, p.flags, name) }
+
+/// Whether `pattern` matches `name`, going by `f`.
+pub fn answers(pattern: [u8], f: Flags, name: [u8]) -> bool {
+    if answers_at(pattern, f, name, 0) { return true }
+    if f.anchored { return false }
     // A part can start after any slash.
     for i in 1..name.len() {
-        if name[i - 1] == '/' && name[i] != '/' && p.at(name, i) { return true }
+        if name[i - 1] == '/' && name[i] != '/' && answers_at(pattern, f, name, i) { return true }
     }
     false
 }
 
-priv fn Pattern.at(p: Pattern, name: [u8], from: u64) -> bool {
+priv fn answers_at(pattern: [u8], f: Flags, name: [u8], from: u64) -> bool {
     let rest = name[from..name.len()]
-    if p.flags.wildcards { return glob(p.text, rest, p.flags) }
-    if rest.len() < p.text.len() { return false }
-    for i in 0..p.text.len() { if fold(p.text[i], p.flags) != fold(rest[i], p.flags) { return false } }
-    rest.len() == p.text.len() || (p.flags.recursive && (rest[p.text.len()] == '/' || (p.text.len() > 0 && p.text[p.text.len() - 1] == '/')))
+    if f.wildcards { return glob(pattern, rest, f) }
+    let n = pattern.len()
+    if rest.len() < n { return false }
+    for i in 0..n { if fold(pattern[i], f) != fold(rest[i], f) { return false } }
+    rest.len() == n || (f.recursive && (rest[n] == '/' || (n > 0 && pattern[n - 1] == '/')))
 }
 
 @inline

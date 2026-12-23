@@ -1,0 +1,143 @@
+/// Where archives are read from: a window on the archive's bytes that moves forward.
+namespace btar.source
+
+pub struct Source {
+    pub fd: i32
+    pub name: Vec<u8>
+    /// Bytes in a record.
+    priv record: u64
+    /// Whether to jump over what isn't needed.
+    pub seekable: bool
+    /// Where the next bytes from `fd` belong in the archive.
+    priv ahead: u64
+    /// The window. Bytes `at..end` of `data` are still to be used.
+    pub data: Vec<u8>
+    pub at: u64 = 0
+    pub end: u64 = 0
+    /// Where in the archive `data` starts.
+    pub base: u64 = 0
+    priv ended: bool = false
+    /// Whether windows are kept in `old` when they're through, for someone still using them.
+    pub keep: bool = false
+    pub old: Vec<Vec<u8>> = []
+    /// Windows that are free to be used.
+    pub spare: Vec<Vec<u8>> = []
+}
+
+pub const WINDOW: u64 = 1 << 20
+
+/// Open the archive called `name` for reading.
+pub fn open(name: Vec<u8>, o: btar.options.Options) -> Source needs { btar.sys.Sys, std.os.Libc, btar.report.Report } fails { btar.report.Stop } {
+    let fd: i32 = 0
+    if !std.bytes.eq(name, b"-") {
+        fd = try { btar.sys.Sys.openat(btar.sys.AT_FDCWD, btar.sys.cpath(name), std.os.O_RDONLY | std.os.O_CLOEXEC, 0)? } catch {
+            e => { btar.report.cannot("open", name, e); fail btar.report.gone() }
+        }
+    } else if btar.sys.Sys.isatty(0) == 1 {
+        fail btar.report.fatal(b"Refusing to read archive contents from terminal (missing -f option?)")
+    }
+    let st = std.sys.zero_stat()
+    let _ = std.os.Libc.fstat(fd, mut st) ?? 0
+    let regular = std.sys.stat_mode(st) & 0o170000 == 0o100000
+    // Standard input may not be at its start.
+    let base: u64 = if fd == 0 && regular { (btar.sys.Sys.lseek(0, 0, 1) ?? 0).to_u64() } else { 0 }
+    let s = Source { fd, name: name.clone(), record: o.blocking * 512, seekable: o.seek ?? regular, ahead: base, data: [] }
+    s.origin(base)
+    s
+}
+
+/// Count from where the file is now.
+priv fn Source.origin(mut s: Source, at: u64) { s.base = at }
+
+/// Bytes from here on that are in the window.
+@inline
+pub fn Source.held(s: Source) -> u64 { s.end - s.at }
+
+/// Where we are in the archive.
+@inline
+pub fn Source.place(s: Source) -> u64 { s.base + s.at }
+
+/// See to it that the next `n` bytes are in the window. False if the archive ends before that.
+@inline
+pub fn Source.need(mut s: Source, n: u64) -> bool needs { btar.sys.Sys, std.os.Libc, btar.report.Report } fails { btar.report.Stop } {
+    if s.end - s.at >= n { return true }
+    s.fill(n)?
+}
+
+priv fn Source.fill(mut s: Source, n: u64) -> bool needs { btar.sys.Sys, std.os.Libc, btar.report.Report } fails { btar.report.Stop } {
+    let have = s.held()
+    if s.ended { return false }
+    let size = std.num.max<u64>(WINDOW, n + n / 2)
+    if s.keep || s.data.len() < size {
+        let next: Vec<u8> = s.spare.pop() ?? []
+        if next.len() < size { next = std.Vec.zeroed_u8(size) }
+        let _ = std.slice.copy_bytes(mut next[0..have], s.data[s.at..s.end])
+        let old = std.mem.replace(mut s.data, move next)
+        if s.keep { s.old.push(old) }
+    } else if s.at > 0 {
+        std.slice.copy_within(mut s.data, 0, s.at, have)
+    }
+    s.base += s.at
+    s.at = 0
+    s.end = have
+    while s.end < n {
+        let got = s.read_at(s.end)?
+        if got == 0 { s.ended = true; return false }
+        s.end += got
+        s.ahead += got
+    }
+    true
+}
+
+/// Read more of the archive into the window, from `at` on.
+priv fn Source.read_at(mut s: Source, at: u64) -> u64 needs { std.os.Libc, btar.sys.Sys, btar.report.Report } fails { btar.report.Stop } {
+    loop {
+        let size = s.data.len()
+        let failed: Option<std.os.Errno> = .None
+        let got: u64 = try {
+            if s.seekable { std.os.Libc.pread(s.fd, mut s.data[at..size], s.ahead.to_i64())?.to_u64() } else { std.os.Libc.read(s.fd, mut s.data[at..size])?.to_u64() }
+        } catch { e => { failed = .Some(e); 0 } }
+        if failed is .Some(e) {
+            if e.code == std.os.EINTR { continue }
+            btar.report.cannot("read", s.name, e)
+            if s.ahead == 0 { btar.report.failure(b"At beginning of tape, quitting now") }
+            fail btar.report.gone()
+        }
+        return got
+    }
+}
+
+/// Move `n` bytes on. False if the archive ends before that.
+pub fn Source.skip(mut s: Source, n: u64) -> bool needs { btar.sys.Sys, std.os.Libc, btar.report.Report } fails { btar.report.Stop } {
+    let left = n
+    let start = s.place()
+    loop {
+        let have = s.held()
+        if have >= left { s.at += left; return true }
+        s.at = s.end
+        left -= have
+        if s.ended { return s.lacks(start, n)? }
+        if s.seekable && left > WINDOW / 4 {
+            // Is that much there?
+            let st = std.sys.zero_stat()
+            let _ = std.os.Libc.fstat(s.fd, mut st) ?? 0
+            if std.sys.stat_mode(st) & 0o170000 != 0o100000 || s.ahead + left <= std.sys.stat_size(st).to_u64() {
+                s.ahead += left
+                s.base += left
+                return true
+            }
+        }
+        if !s.fill(1)? { return s.lacks(start, n)? }
+    }
+}
+
+/// The archive ends before `n` bytes after `start`. GNU tar has its own words for that if it would
+/// have jumped from a short last record.
+priv fn Source.lacks(s: Source, start: u64, n: u64) -> bool needs { btar.report.Report } fails { btar.report.Stop } {
+    let record = (start / s.record + 1) * s.record
+    if s.seekable && record > s.ahead && start + n >= record + s.record { fail btar.report.fatal(b"rmtlseek not stopped at a record boundary") }
+    false
+}
+
+/// The bytes in all records so far.
+pub fn Source.records(s: Source) -> u64 { (s.place() + s.record - 1) / s.record * s.record }
