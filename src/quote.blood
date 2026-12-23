@@ -1,0 +1,199 @@
+/// How names are shown, in each of the styles `--quoting-style` offers.
+namespace btar.quote
+
+@derive(Copy, Eq)
+pub enum Style { Literal, Shell, ShellAlways, ShellEscape, ShellEscapeAlways, C, CMaybe, Escape, Locale, CLocale }
+
+pub const STYLES: [(str, Style); 10] = [
+    ("literal", .Literal), ("shell", .Shell), ("shell-always", .ShellAlways), ("shell-escape", .ShellEscape),
+    ("shell-escape-always", .ShellEscapeAlways), ("c", .C), ("c-maybe", .CMaybe), ("escape", .Escape),
+    ("locale", .Locale), ("clocale", .CLocale),
+]
+
+/// A style, with characters to quote besides or to leave alone.
+pub struct Quoting {
+    pub style: Style = .Escape
+    pub also: Vec<u8> = []
+    pub never: Vec<u8> = []
+    /// Whether characters over 127 may be shown as they are.
+    pub utf8: bool = false
+}
+
+/// Whether text in this locale is UTF-8.
+pub fn locale_is_utf8() -> bool needs { btar.sys.Sys } {
+    let name = btar.sys.codeset()
+    name == "UTF-8" || name == "utf8"
+}
+
+@inline
+priv fn plain(c: u8) -> bool { c >= ' ' && c < 0x7f && c != '\\' }
+
+/// Append `name` the way `q` wants it.
+pub fn Quoting.push(q: Quoting, mut out: std.bytes.Bytes, name: [u8]) needs { btar.sys.Sys } {
+    if q.style is .Escape && q.also.len() == 0 {
+        // Nearly every name is all plain characters.
+        let i: u64 = 0
+        while i < name.len() && plain(name[i]) { i += 1 }
+        if i == name.len() { out.push_bytes(name); return }
+    }
+    match q.style {
+        .Literal => out.push_bytes(name),
+        .Escape => q.push_escaped(mut out, name, 0),
+        .C => { out.push_byte('"'); q.push_escaped(mut out, name, '"'); out.push_byte('"') }
+        .CMaybe => {
+            let quoted = std.bytes.Bytes.new()
+            q.push_escaped(mut quoted, name, '"')
+            // A backslash on its own is no reason for quotes.
+            if quoted.len() == name.len() + std.bytes.count_byte(name, '\\') { out.push_bytes(name) } else {
+                out.push_byte('"')
+                out.push_bytes(quoted.view_of())
+                out.push_byte('"')
+            }
+        }
+        .Locale | .CLocale => {
+            let (open, close) = if q.utf8 { ("\u{2018}", "\u{2019}") } else if q.style is .CLocale { ("\"", "\"") } else { ("'", "'") }
+            out.push_str(open)
+            q.push_escaped(mut out, name, if q.utf8 { 0 } else if q.style is .CLocale { '"' } else { '\'' })
+            out.push_str(close)
+        }
+        .Shell | .ShellAlways | .ShellEscape | .ShellEscapeAlways => q.push_shell(mut out, name),
+    }
+}
+
+/// How many bytes from `at` make up one printable character, or 0.
+priv fn printable(name: [u8], at: u64) -> u64 needs { btar.sys.Sys } {
+    let d = try { std.bytes.decode_utf8_at(name, at)? } catch { _ => return 0 }
+    if btar.sys.Sys.iswprint(d.c) != 0 { d.len } else { 0 }
+}
+
+/// Append `name` with C's escapes, and a backslash before `mark`.
+priv fn Quoting.push_escaped(q: Quoting, mut out: std.bytes.Bytes, name: [u8], mark: u8) needs { btar.sys.Sys } {
+    let i: u64 = 0
+    while i < name.len() {
+        let c = name[i]
+        if q.never.contains(c) { out.push_byte(c); i += 1; continue }
+        if q.also.contains(c) { out.push_byte('\\'); out.push_byte(c); i += 1; continue }
+        let short: u8 = match c {
+            7 => 'a',
+            8 => 'b',
+            9 => 't',
+            10 => 'n',
+            11 => 'v',
+            12 => 'f',
+            13 => 'r',
+            '\\' => '\\',
+            _ => 0,
+        }
+        if short != 0 {
+            out.push_byte('\\')
+            out.push_byte(short)
+        } else if c == mark && mark != 0 {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if plain(c) {
+            out.push_byte(c)
+        } else {
+            let n = if c >= 0x80 && q.utf8 { printable(name, i) } else { 0 }
+            if n > 0 {
+                out.push_bytes(name[i..i + n])
+                i += n
+                continue
+            }
+            push_octal(mut out, c)
+        }
+        i += 1
+    }
+}
+
+priv fn push_octal(mut out: std.bytes.Bytes, c: u8) {
+    out.push_byte('\\')
+    out.push_byte('0' + (c >> 6))
+    out.push_byte('0' + ((c >> 3) & 7))
+    out.push_byte('0' + (c & 7))
+}
+
+/// Append `name` as a shell would need it written.
+priv fn Quoting.push_shell(q: Quoting, mut out: std.bytes.Bytes, name: [u8]) needs { btar.sys.Sys } {
+    let escapes = q.style is .ShellEscape | .ShellEscapeAlways
+    let quote = q.style is .ShellAlways | .ShellEscapeAlways || name.len() == 0
+    let odd = false
+    let single = false
+    for i in 0..name.len() {
+        let c = name[i]
+        if q.also.contains(c) { quote = true }
+        if c == '\'' { single = true; quote = true }
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 0x80) {
+            quote = quote || !(match c { '%' | '+' | ',' | '-' | '.' | '/' | ':' | '@' | '_' | ']' | '{' | '}' => true, '#' | '~' => i > 0, _ => false })
+        }
+        if c < ' ' || c == 0x7f || (c >= 0x80 && !q.utf8) { odd = true }
+    }
+    if odd && escapes { quote = true }
+    if !quote { out.push_bytes(name); return }
+    if single && !odd && std.bytes.count_byte(name, '"') == 0 && !has_expansion(name) {
+        out.push_byte('"')
+        out.push_bytes(name)
+        out.push_byte('"')
+        return
+    }
+    out.push_byte('\'')
+    let i: u64 = 0
+    // Whether what comes next is inside $'...'.
+    let dollar = false
+    while i < name.len() {
+        let c = name[i]
+        let n: u64 = if c < 0x80 { if c >= ' ' && c < 0x7f { 1 } else { 0 } } else if q.utf8 { printable(name, i) } else { 0 }
+        if n == 0 && escapes {
+            if !dollar { out.push_str("'$'"); dollar = true }
+            let short: u8 = match c { 7 => 'a', 8 => 'b', 9 => 't', 10 => 'n', 11 => 'v', 12 => 'f', 13 => 'r', _ => 0 }
+            if short != 0 { out.push_byte('\\'); out.push_byte(short) } else { push_octal(mut out, c) }
+            i += 1
+            continue
+        }
+        if dollar { out.push_str("''"); dollar = false }
+        if c == '\'' { out.push_str("'\\''") } else { out.push_bytes(name[i..i + std.num.max<u64>(n, 1)]) }
+        i += std.num.max<u64>(n, 1)
+    }
+    out.push_byte('\'')
+}
+
+/// Whether double quotes would leave something in `name` for the shell to expand.
+priv fn has_expansion(name: [u8]) -> bool {
+    for c in name { if c == '$' || c == '`' || c == '\\' || c == '!' { return true } }
+    false
+}
+
+/// Undo C's escapes in a name from the command line or a list.
+pub fn unquote(name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(name.len())
+    let i: u64 = 0
+    while i < name.len() {
+        let c = name[i]
+        i += 1
+        if c != '\\' || i == name.len() { out.push(c); continue }
+        let e = name[i]
+        i += 1
+        match e {
+            '\\' => out.push('\\'),
+            'a' => out.push(7),
+            'b' => out.push(8),
+            'f' => out.push(12),
+            'n' => out.push(10),
+            'r' => out.push(13),
+            't' => out.push(9),
+            'v' => out.push(11),
+            '?' => out.push(0x7f),
+            _ => {
+                if e < '0' || e > '7' { out.push('\\'); out.push(e); continue }
+                let v = (e - '0').to_u32()
+                let n: u64 = 1
+                while n < 3 && i < name.len() && name[i] >= '0' && name[i] <= '7' {
+                    v = v * 8 + (name[i] - '0').to_u32()
+                    i += 1
+                    n += 1
+                }
+                out.push(v.to_u8())
+            }
+        }
+    }
+    out
+}

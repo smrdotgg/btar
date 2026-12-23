@@ -4,5 +4,5 @@ Package {
     version: "0.1.0"
     src: "src"
     entry: "btar.main"
-    ffi: Ffi { symbols: ["sendfile"] }
+    ffi: Ffi { symbols: ["*"] }
 }

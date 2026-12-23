@@ -1,0 +1,178 @@
+/// Matching names against shell patterns, for exclusions and for members to pick.
+namespace btar.glob
+
+/// How a pattern applies. These are the options `--anchored` and so on, as they were where the
+/// pattern was given.
+@derive(Copy, Eq)
+pub struct Flags {
+    pub wildcards: bool
+    pub anchored: bool
+    pub ignore_case: bool = false
+    /// Whether wildcards match a slash.
+    pub slash: bool
+    /// Whether a match of a directory is one of everything in it.
+    pub recursive: bool = true
+}
+
+pub struct Pattern {
+    pub text: Vec<u8>
+    pub flags: Flags
+}
+
+/// Whether `p` matches `name`.
+pub fn Pattern.matches(p: Pattern, name: [u8]) -> bool {
+    if p.at(name, 0) { return true }
+    if p.flags.anchored { return false }
+    // A part can start after any slash.
+    for i in 1..name.len() {
+        if name[i - 1] == '/' && name[i] != '/' && p.at(name, i) { return true }
+    }
+    false
+}
+
+priv fn Pattern.at(p: Pattern, name: [u8], from: u64) -> bool {
+    let rest = name[from..name.len()]
+    if p.flags.wildcards { return glob(p.text, rest, p.flags) }
+    if rest.len() < p.text.len() { return false }
+    for i in 0..p.text.len() { if fold(p.text[i], p.flags) != fold(rest[i], p.flags) { return false } }
+    rest.len() == p.text.len() || (p.flags.recursive && (rest[p.text.len()] == '/' || (p.text.len() > 0 && p.text[p.text.len() - 1] == '/')))
+}
+
+@inline
+priv fn fold(c: u8, f: Flags) -> u8 { if f.ignore_case && c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Whether `pattern` matches all of `text`, or a leading directory of it.
+pub fn glob(pattern: [u8], text: [u8], f: Flags) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    // Where to go on after the last star when what follows doesn't match.
+    let star: Option<u64> = .None
+    let resume: u64 = 0
+    loop {
+        if p == pattern.len() && (t == text.len() || (f.recursive && text[t] == '/')) { return true }
+        if p < pattern.len() {
+            if pattern[p] == '*' {
+                p += 1
+                star = .Some(p)
+                resume = t
+                continue
+            }
+            if t < text.len() {
+                let (ok, next) = one(pattern, p, text[t], f)
+                if ok { p = next; t += 1; continue }
+            }
+        }
+        // Let the star take one more character.
+        let .Some(s) = star else { return false }
+        if resume == text.len() || (text[resume] == '/' && !f.slash) { return false }
+        resume += 1
+        p = s
+        t = resume
+    }
+}
+
+/// Whether the part of `pattern` at `p` matches the character `c`, and where the next part is.
+priv fn one(pattern: [u8], p: u64, c: u8, f: Flags) -> (bool, u64) {
+    match pattern[p] {
+        '?' => (c != '/' || f.slash, p + 1),
+        '[' => {
+            if set(pattern, p, c, f) is .Some(found) {
+                (found.0 && (c != '/' || f.slash), found.1)
+            } else {
+                (c == '[', p + 1)
+            }
+        }
+        '\\' => {
+            if p + 1 < pattern.len() { (fold(pattern[p + 1], f) == fold(c, f), p + 2) } else { (false, p + 1) }
+        }
+        x => (fold(x, f) == fold(c, f), p + 1),
+    }
+}
+
+/// Whether the set in brackets at `p` has `c`, and where it ends. `.None` if it doesn't end.
+priv fn set(pattern: [u8], p: u64, c: u8, f: Flags) -> Option<(bool, u64)> {
+    let i = p + 1
+    let not = i < pattern.len() && (pattern[i] == '!' || pattern[i] == '^')
+    if not { i += 1 }
+    let first = i
+    let hit = false
+    loop {
+        if i >= pattern.len() { return .None }
+        let x = pattern[i]
+        if x == ']' && i > first { return .Some((hit != not, i + 1)) }
+        if x == '[' && i + 1 < pattern.len() && pattern[i + 1] == ':' {
+            let end = std.bytes.find(pattern, i + 2, pattern.len(), b":]")
+            if end < pattern.len() {
+                if in_class(pattern[i + 2..end], c, f) { hit = true }
+                i = end + 2
+                continue
+            }
+        }
+        if x == '\\' && i + 1 < pattern.len() { i += 1; x = pattern[i] }
+        i += 1
+        let to = x
+        if i + 1 < pattern.len() && pattern[i] == '-' && pattern[i + 1] != ']' {
+            i += 1
+            to = pattern[i]
+            if to == '\\' && i + 1 < pattern.len() { i += 1; to = pattern[i] }
+            i += 1
+        }
+        let k = fold(c, f)
+        if (k >= fold(x, f) && k <= fold(to, f)) || (c >= x && c <= to) { hit = true }
+    }
+}
+
+priv fn in_class(name: [u8], c: u8, f: Flags) -> bool {
+    let lower = c >= 'a' && c <= 'z'
+    let upper = c >= 'A' && c <= 'Z'
+    let digit = c >= '0' && c <= '9'
+    let graph = c > ' ' && c < 0x7f
+    match std.text.from_utf8_lossy(name) {
+        "alpha" => lower || upper,
+        "digit" => digit,
+        "alnum" => lower || upper || digit,
+        "lower" => lower || (f.ignore_case && upper),
+        "upper" => upper || (f.ignore_case && lower),
+        "space" => c == ' ' || (c >= 9 && c <= 13),
+        "blank" => c == ' ' || c == 9,
+        "punct" => graph && !lower && !upper && !digit,
+        "print" => c == ' ' || graph,
+        "graph" => graph,
+        "cntrl" => c < ' ' || c == 0x7f,
+        "xdigit" => digit || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'),
+        _ => false,
+    }
+}
+
+/// Whether `text` has characters that wildcards are made of.
+pub fn has_wildcards(text: [u8]) -> bool {
+    for c in text { if c == '*' || c == '?' || c == '[' || c == '\\' { return true } }
+    false
+}
+
+priv const EXCLUDE: Flags = Flags { wildcards: true, anchored: false, slash: true }
+
+test "wildcards" {
+    assert glob(b"*.c", b"a.c", EXCLUDE)
+    assert glob(b"*.c", b"d/a.c", EXCLUDE)
+    assert !glob(b"*.c", b"d/a.c", Flags { slash: false, ..EXCLUDE })
+    assert glob(b"d", b"d/a.c", EXCLUDE)
+    assert !glob(b"d", b"dd", EXCLUDE)
+    assert glob(b"[a-c]?", b"bz", EXCLUDE)
+    assert glob(b"[!a-c]", b"z", EXCLUDE)
+    assert !glob(b"[!a-c]", b"a", EXCLUDE)
+    assert glob(b"[[:digit:]]x", b"4x", EXCLUDE)
+    assert glob(b"[]]", b"]", EXCLUDE)
+    assert glob(b"a\\*", b"a*", EXCLUDE) && !glob(b"a\\*", b"ab", EXCLUDE)
+    assert glob(b"a[", b"a[", EXCLUDE)
+    assert glob(b"*a*b*", b"xxaxxbxx", EXCLUDE) && !glob(b"*a*b", b"xxaxxbxx", EXCLUDE)
+}
+
+test "patterns can start after a slash" {
+    let p = Pattern { text: std.bytes.of_str("node_modules"), flags: EXCLUDE }
+    assert p.matches(b"node_modules") && p.matches(b"a/node_modules/x") && !p.matches(b"a/node_modules2")
+    let q = Pattern { text: std.bytes.of_str("a"), flags: Flags { anchored: true, ..EXCLUDE } }
+    assert q.matches(b"a/b") && !q.matches(b"b/a")
+    let literal = Pattern { text: std.bytes.of_str("[x]"), flags: Flags { wildcards: false, anchored: true, slash: false } }
+    assert literal.matches(b"[x]") && literal.matches(b"[x]/y") && !literal.matches(b"x")
+}

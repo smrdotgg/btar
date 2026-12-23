@@ -1,0 +1,131 @@
+/// The system calls `tar` needs, by raw path bytes. Paths passed to them end with a NUL.
+namespace btar.sys
+
+/// Calls that `std` doesn't bind, or binds only for text paths. A negative result fails with `errno`.
+pub extern service Sys {
+    fn openat(dir: i32, @ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
+    fn fstatat(dir: i32, @ptr path: [u8], mut st: std.sys.CStat, flags: i32) -> i32 fails { std.os.Errno } = "fstatat";
+    fn readlinkat(dir: i32, @ptr path: [u8], mut into: [u8]) -> i64 fails { std.os.Errno } = "readlinkat";
+    fn symlinkat(@ptr target: [u8], dir: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "symlinkat";
+    fn linkat(from: i32, @ptr old: [u8], to: i32, @ptr new: [u8], flags: i32) -> i32 fails { std.os.Errno } = "linkat";
+    fn mkdirat(dir: i32, @ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdirat";
+    @target(os: "linux") fn mknodat(dir: i32, @ptr path: [u8], mode: u32, dev: u64) -> i32 fails { std.os.Errno } = "mknodat";
+    @target(os: "macos") fn mknodat_mac(dir: i32, @ptr path: [u8], mode: u32, dev: i32) -> i32 fails { std.os.Errno } = "mknodat";
+    fn unlinkat(dir: i32, @ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "unlinkat";
+    fn renameat(from: i32, @ptr old: [u8], to: i32, @ptr new: [u8]) -> i32 fails { std.os.Errno } = "renameat";
+    fn fchmodat(dir: i32, @ptr path: [u8], mode: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchmodat";
+    fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
+    fn fchownat(dir: i32, @ptr path: [u8], uid: u32, gid: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchownat";
+    fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown";
+    fn utimensat(dir: i32, @ptr path: [u8], times: std.os.FileTimes, flags: i32) -> i32 fails { std.os.Errno } = "utimensat";
+    fn futimens(fd: i32, times: std.os.FileTimes) -> i32 fails { std.os.Errno } = "futimens";
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
+    fn pwrite(fd: i32, bytes: [u8], offset: i64) -> i64 fails { std.os.Errno } = "pwrite";
+    fn ftruncate(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate";
+    fn umask(mask: u32) -> u32 = "umask";
+    fn geteuid() -> u32 = "geteuid";
+    fn getegid() -> u32 = "getegid";
+    fn isatty(fd: i32) -> i32 = "isatty";
+    @target(os: "linux") fn sendfile(to: i32, from: i32, @ptr offset: Option<[i64]>, count: std.ffi.CSize) -> i64 fails { std.os.Errno } = "sendfile";
+    fn strncpy(@ptr mut into: [u8], from: u64, most: u64) -> u64 = "strncpy";
+    fn getpwuid_r(uid: u32, mut into: Entry, mut text: [u8], mut found: Found) -> i32 = "getpwuid_r";
+    fn getgrgid_r(gid: u32, mut into: Entry, mut text: [u8], mut found: Found) -> i32 = "getgrgid_r";
+    fn getpwnam_r(@ptr name: [u8], mut into: Entry, mut text: [u8], mut found: Found) -> i32 = "getpwnam_r";
+    fn getgrnam_r(@ptr name: [u8], mut into: Entry, mut text: [u8], mut found: Found) -> i32 = "getgrnam_r";
+    fn setlocale(category: i32, @ptr name: [u8]) -> Option<std.ffi.CStr> = "setlocale";
+    fn nl_langinfo(item: i32) -> Option<std.ffi.CStr> = "nl_langinfo";
+    fn iswprint(c: u32) -> i32 = "iswprint";
+    fn strerror(code: i32) -> Option<std.ffi.CStr> = "strerror";
+    fn localtime_r(@ptr seconds: [i64], mut into: Tm) -> std.ffi.Ptr<Tm> = "localtime_r";
+    fn mktime(mut from: Tm) -> i64 = "mktime";
+    @target(os: "linux") fn fadvise(fd: i32, offset: i64, count: i64, advice: i32) -> i32 = "posix_fadvise";
+}
+
+/// C's broken-down time.
+@derive(Copy)
+@repr(C)
+pub struct Tm {
+    pub sec: i32
+    pub min: i32
+    pub hour: i32
+    pub mday: i32
+    pub mon: i32
+    pub year: i32
+    pub wday: i32
+    pub yday: i32
+    pub isdst: i32
+    pub pad: i32
+    pub gmtoff: i64
+    pub zone: u64
+}
+
+pub fn Tm.zero() -> Tm { Tm { sec: 0, min: 0, hour: 0, mday: 0, mon: 0, year: 0, wday: 0, yday: 0, isdst: 0, pad: 0, gmtoff: 0, zone: 0 } }
+
+/// The start of C's `struct passwd` and `struct group`, which is the same.
+@derive(Copy)
+@repr(C)
+pub struct Entry {
+    pub name: u64
+    pub password: u64
+    pub id: u32
+    pub group: u32
+    pub rest: [u64; 10]
+}
+
+/// Where a lookup says whether it found something.
+@derive(Copy)
+@repr(C)
+pub struct Found { pub at: u64 }
+
+priv fn text_of(s: Option<std.ffi.CStr>) -> str { if s is .Some(c) { c.to_str() ?? "" } else { "" } }
+
+/// What the system says about `errno` value `code`.
+pub fn message(code: i32) -> str needs { Sys } { text_of(Sys.strerror(code)) }
+
+/// A copy of the C string at address `at`, at most 255 bytes of it. The string lies in `held`,
+/// which is only passed to keep it alive until now.
+@inline(never)
+priv fn copied(at: u64, held: [u8]) -> Vec<u8> needs { Sys } {
+    let room = if held.is_empty() { 1 } else { 256 }
+    let out = std.Vec.zeroed_u8(room)
+    let _ = Sys.strncpy(mut out, at, room - 1)
+    out.truncate(std.bytes.find_byte(out, 0, out.len(), 0))
+    out
+}
+
+/// The name of user or group number `id`, or nothing.
+pub fn name_of(id: u32, group: bool) -> Vec<u8> needs { Sys } {
+    let e = Entry { name: 0, password: 0, id: 0, group: 0, rest: [0; 10] }
+    let text = std.Vec.zeroed_u8(16_384)
+    let found = Found { at: 0 }
+    let code = if group { Sys.getgrgid_r(id, mut e, mut text, mut found) } else { Sys.getpwuid_r(id, mut e, mut text, mut found) }
+    if code == 0 && found.at != 0 { copied(e.name, text) } else { [] }
+}
+
+/// The number of the user or group called `name`.
+pub fn id_of(name: [u8], group: bool) -> Option<u32> needs { Sys } {
+    let e = Entry { name: 0, password: 0, id: 0, group: 0, rest: [0; 10] }
+    let text = std.Vec.zeroed_u8(16_384)
+    let found = Found { at: 0 }
+    let path = cpath(name)
+    let code = if group { Sys.getgrnam_r(path, mut e, mut text, mut found) } else { Sys.getpwnam_r(path, mut e, mut text, mut found) }
+    if code == 0 && found.at != 0 { .Some(e.id) } else { .None }
+}
+
+/// The name of the locale's character encoding, once `setlocale` has read the environment.
+pub fn codeset() -> str needs { Sys } {
+    let _ = Sys.setlocale(if std.os.linux() { 0 } else { 2 }, b"\0")
+    text_of(Sys.nl_langinfo(if std.os.linux() { 14 } else { 0 }))
+}
+
+/// Everything the program may use.
+pub layer System = { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, std.tasks.PoolTasks }
+
+/// `path` with a NUL after it.
+pub fn cpath(path: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(path.len() + 1)
+    out.push_bytes(path)
+    out.push(0)
+    out
+}
