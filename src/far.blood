@@ -1,0 +1,474 @@
+/// Archives on other machines.
+///
+/// A program there, `rmt`, opens, reads and writes files as it's told. `rsh` or `ssh` starts it, and
+/// what it reads and prints goes over their connection.
+///
+/// To everything else in here, such an archive is a pipe. At its other end is another process of this
+/// program, the ferry. It asks for one part after the other and doesn't wait for the answers, so that
+/// it doesn't matter how long they take.
+namespace btar.far
+
+pub bundle Reaching = { btar.sys.Sys, std.os.Libc, btar.child.Spawn, btar.report.Report }
+
+/// How to get to other machines.
+pub struct Far {
+    /// The program that connects to them, or nothing for the usual ones, and what to start there.
+    pub rsh: Vec<u8> = []
+    pub rmt: Vec<u8> = []
+    /// Whether all archives are on this one, whatever they are called.
+    pub off: bool = false
+    /// Bytes in a record.
+    pub record: u64 = 10_240
+    /// The environment of programs, if there's any use for it.
+    pub variables: Vec<Vec<u8>> = []
+}
+
+/// Where the colon is that ends the name of a machine at the start of an archive's, or 0.
+priv fn colon(name: [u8]) -> u64 {
+    let colon = std.bytes.find_byte(name, 0, name.len(), ':')
+    if colon < name.len() && std.bytes.find_byte(name, 0, colon, '/') == colon { colon } else { 0 }
+}
+
+/// Whether the archive called `name` is on another machine.
+pub fn Far.has(f: Far, name: [u8]) -> bool { !f.off && colon(name) > 0 }
+
+/// Get ready for the archives in `o`.
+pub fn prepare(mut o: btar.options.Options) needs { std.sys.Env } {
+    let some = false
+    for a in o.archives { if o.far.has(a) { some = true } }
+    if some { o.far.variables = btar.child.environment() }
+}
+
+/// An open archive on another machine.
+pub struct Passage {
+    /// The end of the pipe that is for us.
+    pub fd: i32 = -1
+    priv path: Vec<u8>
+    priv far: Far
+    /// The connection: what `rmt` prints, and what it reads.
+    priv answers: i32
+    priv requests: i32
+    /// Where the ferry is told to go on somewhere else, and where it says from where that counts.
+    priv orders: i32 = -1
+    priv replies: i32 = -1
+    /// The process at the other end of the pipe, and how it ended.
+    priv ferry: i32 = 0
+    priv result: Option<btar.child.End> = .None
+}
+
+/// Open the archive called `name`, wherever it is. If it's elsewhere, `fd` is only for reading it from
+/// its start to its end, or only for writing if that's all that `flags` say.
+pub fn open(name: [u8], flags: i32, f: Far) -> (i32, Option<Passage>) needs { Reaching } fails { std.os.Errno } {
+    if !f.has(name) { return (btar.sys.Sys.openat(btar.sys.AT_FDCWD, btar.sys.cpath(name), flags | std.os.O_CLOEXEC, 0o666)?, .None) }
+    let p = open_at(name, flags, 0, flags & 3 == std.os.O_WRONLY, f)?
+    (p.fd, .Some(p))
+}
+
+/// Open an archive on another machine to read or write from `at` on.
+pub fn open_at(name: [u8], flags: i32, at: u64, writing: bool, f: Far) -> Passage needs { Reaching } fails { std.os.Errno } {
+    let p = connect(name, f)?
+    let failed = try { p.begin(flags, at, writing)?; return p } catch { e => e }
+    btar.sys.close(p.answers)
+    btar.sys.close(p.requests)
+    fail failed
+}
+
+/// Start `rmt` where the archive called `name` is.
+priv fn connect(name: [u8], f: Far) -> Passage needs { Reaching } fails { std.os.Errno } {
+    let end = colon(name)
+    // A line break would end the name on its way.
+    if std.bytes.find_byte(name, 0, name.len(), '\n') < name.len() { fail std.os.Errno { code: std.os.EINVAL } }
+    let host = name[0..end]
+    let user: [u8] = []
+    if std.bytes.rfind_byte(host, '@') is .Some(at) { user = host[0..at]; host = host[at + 1..host.len()] }
+    let programs: Vec<Vec<Vec<u8>>> = []
+    if f.rsh.len() == 0 { programs = [[b"/usr/bin/rsh".to_vec()], [b"ssh".to_vec()]] } else {
+        programs.push([f.rsh.clone()])
+        let words: Vec<Vec<u8>> = []
+        let from: u64 = 0
+        while from < f.rsh.len() {
+            let to = std.bytes.find_byte(f.rsh, from, f.rsh.len(), ' ')
+            if to > from { words.push(f.rsh[from..to].to_vec()) }
+            from = to + 1
+        }
+        if words.len() > 1 { programs.push(words) }
+    }
+    let (theirs, requests) = btar.child.pipe()?
+    let (answers, printed) = btar.child.pipe()?
+    btar.child.survive_closed_pipes()
+    let failed: Option<std.os.Errno> = .None
+    for program in programs {
+        let words: Vec<Vec<u8>> = []
+        for w in program { words.push(btar.sys.cpath(w)) }
+        words.push(btar.sys.cpath(host))
+        if user.len() > 0 { words.push(b"-l\0".to_vec()); words.push(btar.sys.cpath(user)) }
+        words.push(if f.rmt.len() > 0 { btar.sys.cpath(f.rmt) } else { b"/usr/sbin/rmt\0".to_vec() })
+        failed = try { let _ = btar.child.start(words, f.variables, theirs, printed)?; Option<std.os.Errno>.None } catch { e => .Some(e) }
+        if failed is .Some(e) && e.code == std.os.ENOENT { continue }
+        break
+    }
+    btar.sys.close(theirs)
+    btar.sys.close(printed)
+    if failed is .Some(e) {
+        btar.sys.close(requests)
+        btar.sys.close(answers)
+        btar.report.failure(std.bytes.of_str("Cannot execute remote shell: ${btar.sys.message(e.code)}"))
+        fail std.os.Errno { code: std.os.EIO }
+    }
+    Passage { path: name[end + 1..name.len()].to_vec(), far: f.clone(), answers, requests }
+}
+
+/// Have `rmt` do something, and wait for it.
+priv fn Passage.ask(p: Passage, text: [u8]) needs { Reaching } fails { std.os.Errno } {
+    try { btar.sys.write_all(p.requests, text)? } catch { std.os.Errno { .. } => fail std.os.Errno { code: std.os.EIO } }
+    let said: Vec<u8> = []
+    loop {
+        let c: [u8; 1] = [0]
+        let got = try { std.os.Libc.read(p.answers, mut c)? } catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
+        if got == 0 { fail std.os.Errno { code: std.os.EIO } }
+        said.push(c[0])
+        if answer(said, 0)? is .Some(_) { return }
+    }
+}
+
+/// The number in the answer that starts at `at`, and where it ends, or nothing if there's more of it to
+/// come. Fails if the answer is an error.
+priv fn answer(said: Vec<u8>, at: u64) -> Option<(u64, u64)> fails { std.os.Errno } {
+    let end = std.bytes.find_byte(said, at, said.len(), '\n')
+    if end == said.len() { if end - at > 99 { fail std.os.Errno { code: std.os.EIO } }; return .None }
+    let number = if end > at { btar.args.number(said[at + 1..end]) ?? { fail std.os.Errno { code: std.os.EIO } } } else { 0 }
+    if end > at && said[at] == 'A' { return .Some((number, end + 1)) }
+    // After an error, there's its text on a line of its own.
+    if end > at && said[at] == 'E' && std.bytes.find_byte(said, end + 1, said.len(), '\n') == said.len() { return .None }
+    fail std.os.Errno { code: if end > at && (said[at] == 'E' || said[at] == 'F') && number > 0 && number < 126 { number.to_i32() } else { std.os.EIO } }
+}
+
+/// Open the archive's file, go to `at`, and send off the ferry.
+priv fn Passage.begin(mut p: Passage, flags: i32, at: u64, writing: bool) needs { Reaching } fails { std.os.Errno } {
+    let way = flags & 3
+    let said = std.bytes.Bytes.new()
+    said.push_str("O")
+    said.push_bytes(p.path)
+    // The numbers are different on some systems, so there are words as well.
+    said.push_str("\n$flags ${if way == std.os.O_RDONLY { "O_RDONLY" } else if way == std.os.O_WRONLY { "O_WRONLY" } else { "O_RDWR" }}")
+    if flags & std.os.O_CREAT != 0 { said.push_str("|O_CREAT") }
+    if flags & std.os.O_TRUNC != 0 { said.push_str("|O_TRUNC") }
+    said.push_str("\n")
+    p.ask(said.view_of())?
+    if at > 0 { p.ask(std.bytes.of_str("L0\n$at\n"))? }
+    let (from, to) = btar.child.pipe()?
+    btar.child.widen(from)
+    let (ours, theirs) = if writing { (to, from) } else { (from, to) }
+    // On a tape, each record counts, and so does how far it's read.
+    let tape = std.bytes.starts_with(p.path, b"/dev/")
+    let record = p.far.record
+    let part = if tape || record >= PART { record } else { PART / record * record }
+    let most = if tape { 1 } else { std.num.max<u64>(WINDOW / part, 2) }
+    let what = if writing { "write" } else if way == std.os.O_RDWR { "read-first" } else { "read" }
+    let numbers = [(if writing { p.answers } else { p.requests }).to_u64(), part, most, 0, 0]
+    let ends: [i32; 3] = [numbers[0].to_i32(), -1, -1]
+    if !writing {
+        let (orders, told) = btar.child.pipe()?
+        let (replies, said) = btar.child.pipe()?
+        ends[1] = orders
+        ends[2] = said
+        p.orders = told
+        p.replies = replies
+        numbers[3] = orders.to_u64()
+        numbers[4] = said.to_u64()
+    }
+    let words: Vec<Vec<u8>> = [btar.child.executable(), b"--ferry\0".to_vec(), std.bytes.of_str("$what\0")]
+    for n in numbers { words.push(std.bytes.of_str("$n\0")) }
+    for fd in ends { if fd >= 0 { btar.child.pass_on(fd) } }
+    p.result = .None
+    let pid = try btar.child.start(words, p.far.variables, if writing { theirs } else { p.answers }, if writing { p.requests } else { theirs })
+    btar.child.keep_back(ends[0])
+    for i in 1..3 { if ends[i] >= 0 { btar.sys.close(ends[i]) } }
+    btar.sys.close(theirs)
+    p.fd = ours
+    match pid {
+        .Ok(n) => p.ferry = n,
+        .Err(e) => { btar.sys.close(ours); fail e }
+    }
+}
+
+/// What went wrong, if anything did, after a pipe to read from is at its end or one to write to was
+/// closed. Only then all of the archive is where it should be.
+pub fn Passage.trouble(mut p: Passage) -> Option<std.os.Errno> needs { btar.child.Spawn } {
+    let end = p.result ?? btar.child.wait(p.ferry)
+    p.result = .Some(end)
+    match end {
+        .Status { code: 0 } => .None,
+        .Status { code } => .Some(std.os.Errno { code }),
+        .Signal { .. } => .Some(std.os.Errno { code: std.os.EIO }),
+    }
+}
+
+/// Have what's read from here on come from `to`, instead of what's between that and `at`, where we are.
+/// Returns how much has to be read before that. If it's nothing, there's no gap.
+pub fn Passage.leap(p: Passage, at: u64, to: u64) -> Option<u64> needs { std.os.Libc } {
+    let from = try {
+        btar.sys.write_all(p.orders, std.bytes.of_str("$to\n"))?
+        line(p.replies)?
+    } catch { std.os.Errno { .. } => .None }
+    if from is .Some(n) && n < to { .Some(n - at) } else { .None }
+}
+
+/// The number on the next line.
+priv fn line(fd: i32) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno } {
+    let text: Vec<u8> = []
+    loop {
+        let c: [u8; 1] = [0]
+        if read(fd, mut c)? == 0 { return .None }
+        if c[0] == '\n' { return btar.args.number(text) }
+        text.push(c[0])
+    }
+}
+
+/// Let go of the connection.
+pub fn Passage.leave(p: Passage) needs { btar.sys.Sys } {
+    btar.sys.close(p.answers)
+    btar.sys.close(p.requests)
+    p.hush()
+}
+
+priv fn Passage.hush(p: Passage) needs { btar.sys.Sys } { for fd in [p.orders, p.replies] { if fd >= 0 { btar.sys.close(fd) } } }
+
+/// Open the same file again, to go on at `at`. That ends what was going on before.
+pub fn Passage.again(mut p: Passage, flags: i32, at: u64, writing: bool) needs { Reaching } fails { std.os.Errno } {
+    btar.sys.close(p.fd)
+    if p.trouble() is .Some(e) { fail e }
+    p.hush()
+    p.orders = -1
+    p.replies = -1
+    // `rmt` closes the old one when it opens another. If it's told to, it ends.
+    p.begin(flags, at, writing)?
+}
+
+/// How much may be on its way.
+const WINDOW: u64 = 4 << 20
+/// How much to ask for at once.
+const PART: u64 = 128 << 10
+
+/// Be the ferry, if these are the arguments for that. Returns the exit status, which is the number of
+/// the error if there was one.
+pub fn ferry(words: Vec<std.bytes.Bytes>) -> Option<u8> needs { btar.sys.Sys, std.os.Libc, btar.child.Spawn } {
+    if words.len() != 7 || !std.bytes.eq(words[0].view_of(), b"--ferry") { return .None }
+    let numbers: Vec<u64> = []
+    for w in words[2..7] { numbers.push(btar.args.number(w.view_of()) ?? { return .None }) }
+    let (side, part) = (numbers[0].to_i32(), numbers[1])
+    if part == 0 { return .None }
+    btar.child.survive_closed_pipes()
+    let code = try {
+        if std.bytes.eq(words[1].view_of(), b"write") { bring(side, part)? } else {
+            btar.child.wait_never(1, true)
+            let c = Courier { requests: side, orders: numbers[3].to_i32(), replies: numbers[4].to_i32(), part, most: numbers[2], again: std.bytes.eq(words[1].view_of(), b"read-first"), data: std.Vec.zeroed_u8(256 << 10) }
+            c.fetch()?
+        }
+        0
+    } catch { std.os.Errno { code } => if code > 0 && code < 126 { code } else { std.os.EIO } }
+    .Some(code.to_u8())
+}
+
+/// Read what there is, or wait for something.
+priv fn read(fd: i32, mut into: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    loop {
+        let failed = try { return std.os.Libc.read(fd, mut into)?.to_u64() } catch { e => e }
+        if failed.code != std.os.EINTR { fail failed }
+    }
+}
+
+/// Records on their way to the machine.
+priv struct Fleet {
+    answers: i32
+    /// How much each of those has that weren't answered yet, from `first` on, and all together.
+    sizes: Vec<u64> = []
+    first: u64 = 0
+    away: u64 = 0
+    said: Vec<u8> = []
+}
+
+/// Bring what comes on standard input to the machine, in whole records, and close the file there.
+priv fn bring(answers: i32, record: u64) needs { btar.sys.Sys, std.os.Libc, btar.child.Spawn } fails { std.os.Errno } {
+    let f = Fleet { answers }
+    let data = std.Vec.zeroed_u8(std.num.max<u64>(record, (1 << 20) / record * record))
+    let have: u64 = 0
+    let out = std.bytes.Bytes.new()
+    btar.child.wait_never(1, true)
+    loop {
+        let size = data.len()
+        let got = read(0, mut data[have..size])?
+        have += got
+        let at: u64 = 0
+        out.clear()
+        while have - at >= record || got == 0 && have > at {
+            let n = std.num.min<u64>(record, have - at)
+            out.push_str("W$n\n")
+            out.push_bytes(data[at..at + n])
+            f.sizes.push(n)
+            f.away += n
+            at += n
+        }
+        if got == 0 { out.push_str("C\n"); f.sizes.push(0) }
+        f.send(out.view_of())?
+        while f.first < f.sizes.len() && (got == 0 || f.away > WINDOW) { f.listen()? }
+        if got == 0 { break }
+        have -= at
+        std.slice.copy_within(mut data, 0, at, have)
+    }
+    btar.child.wait_never(1, false)
+}
+
+/// Send `bytes`, and take the answers that come meanwhile.
+priv fn Fleet.send(mut f: Fleet, bytes: [u8]) needs { btar.sys.Sys, std.os.Libc } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let both: [btar.sys.Watch; 2] = [btar.sys.Watch { fd: 1, events: 4, revents: 0 }, btar.sys.Watch { fd: f.answers, events: 1, revents: 0 }]
+        let _ = btar.sys.Sys.poll(mut both, 2, -1)
+        if both[1].revents != 0 { f.listen()? }
+        if both[0].revents == 0 { continue }
+        at += try { std.os.Libc.write(1, bytes[at..bytes.len()])?.to_u64() } catch { std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { 0 } else { fail std.os.Errno { code: std.os.EIO } } }
+    }
+}
+
+/// Take the answers that are there, or wait for one.
+priv fn Fleet.listen(mut f: Fleet) needs { std.os.Libc } fails { std.os.Errno } {
+    let part: [u8; 4096] = [0; 4096]
+    let got = read(f.answers, mut part)?
+    if got == 0 { fail std.os.Errno { code: std.os.EIO } }
+    f.said.push_bytes(part[0..got])
+    let at: u64 = 0
+    while answer(f.said, at)? is .Some((n, next)) {
+        if f.first == f.sizes.len() || n < f.sizes[f.first] { fail std.os.Errno { code: std.os.ENOSPC } }
+        f.away -= f.sizes[f.first]
+        f.first += 1
+        at = next
+    }
+    let left = f.said.len() - at
+    std.slice.copy_within(mut f.said, 0, at, left)
+    f.said.truncate(left)
+    if f.first == f.sizes.len() { f.sizes.clear(); f.first = 0 }
+}
+
+/// What was asked for: a part of the file, one that isn't wanted anymore, or to go somewhere else in it.
+@derive(Copy, Eq)
+priv enum Request { Part, Stale, Seek }
+
+/// Brings the file on the machine to standard output.
+priv struct Courier {
+    requests: i32
+    orders: i32
+    replies: i32
+    /// How much to ask for at once, and how many requests may be on their way.
+    part: u64
+    most: u64
+    /// Whether the connection is to be used again, so that it's left in order.
+    again: bool
+    /// What was asked for, in this order, and how many of these are for parts that are wanted. Those who
+    /// only want to see the first members aren't sent much more than that.
+    asked: Vec<Request> = []
+    wanted: u64 = 0
+    pace: u64 = 2
+    /// What the answer at hand is to, and how much of it is still to come.
+    now: Request = .Part
+    left: u64 = 0
+    /// Where in the file the next byte for standard output is from, and how many come before it.
+    place: u64 = 0
+    unwanted: u64 = 0
+    /// Whether that's all there is, or all that anybody wants.
+    over: bool = false
+    /// What came. Bytes `at..end` are still to be used.
+    data: Vec<u8>
+    at: u64 = 0
+    end: u64 = 0
+}
+
+priv fn Courier.fetch(mut c: Courier) needs { btar.sys.Sys, std.os.Libc } fails { std.os.Errno } {
+    let ask = std.bytes.of_str("R${c.part}\n")
+    c.pace = std.num.min<u64>(c.pace, c.most)
+    let said: Vec<u8> = []
+    loop {
+        if !c.over && c.wanted < c.pace {
+            let text: Vec<u8> = []
+            while c.wanted < c.pace { text.push_bytes(ask); c.asked.push(.Part); c.wanted += 1 }
+            btar.sys.write_all(c.requests, text)?
+        }
+        if c.asked.len() == 0 { return }
+        c.now = c.asked.try_remove(0) ?? .Stale
+        said.clear()
+        let n: u64 = 0
+        loop {
+            c.more()?
+            said.push(c.data[c.at])
+            c.at += 1
+            if said[said.len() - 1] != '\n' && said.len() < 100 { continue }
+            if answer(said, 0)? is .Some((number, _)) { n = number; break }
+        }
+        if c.now is .Seek { continue }
+        if c.now is .Part {
+            c.wanted -= 1
+            if n == 0 { c.over = true } else if c.pace < c.most { c.pace += 1 }
+        }
+        c.left = n
+        while c.left > 0 {
+            c.more()?
+            let n = std.num.min<u64>(c.left, c.end - c.at)
+            if c.now is .Part {
+                if c.unwanted > 0 { n = std.num.min<u64>(n, c.unwanted); c.unwanted -= n } else {
+                    // Another order changes what to do.
+                    if c.wait(1, 4)? { continue }
+                    let gone = false
+                    n = try { std.os.Libc.write(1, c.data[c.at..c.at + n])?.to_u64() } catch {
+                        std.os.Errno { code } => { if code != std.os.EAGAIN && code != std.os.EINTR { gone = true }; 0 }
+                    }
+                    if gone && !c.again { return }
+                    if gone { c.over = true; c.forget() }
+                    c.place += n
+                }
+            }
+            c.at += n
+            c.left -= n
+        }
+    }
+}
+
+/// Nothing that was asked for is wanted anymore.
+priv fn Courier.forget(mut c: Courier) {
+    if c.now is .Part { c.now = .Stale }
+    for i in 0..c.asked.len() { if c.asked[i] is .Part { c.asked[i] = .Stale } }
+    c.wanted = 0
+    c.unwanted = 0
+}
+
+/// See to it that some of what came is there.
+priv fn Courier.more(mut c: Courier) needs { btar.sys.Sys, std.os.Libc } fails { std.os.Errno } {
+    if c.at < c.end { return }
+    while c.wait(0, 1)? {}
+    c.at = 0
+    c.end = read(0, mut c.data)?
+    if c.end == 0 { fail std.os.Errno { code: std.os.EIO } }
+}
+
+/// Wait until something can be done with `fd`, or do what an order says. That's when it returns true.
+priv fn Courier.wait(mut c: Courier, fd: i32, events: i16) -> bool needs { btar.sys.Sys, std.os.Libc } fails { std.os.Errno } {
+    let both: [btar.sys.Watch; 2] = [btar.sys.Watch { fd, events, revents: 0 }, btar.sys.Watch { fd: c.orders, events: 1, revents: 0 }]
+    let _ = btar.sys.Sys.poll(mut both, 2, -1)
+    if both[1].revents == 0 { return false }
+    let .Some(to) = line(c.orders)? else {
+        // Nobody gives any more of them.
+        c.orders = -1
+        return true
+    }
+    // The rest of what there is may be on its way already.
+    let from = if c.over { to } else { c.place }
+    btar.sys.write_all(c.replies, std.bytes.of_str("$from\n"))?
+    if from >= to { return true }
+    let gap = c.unwanted + to - c.place
+    c.place = to
+    if gap <= c.wanted * c.part + (if c.now is .Part { c.left } else { 0 }) { c.unwanted = gap; return true }
+    btar.sys.write_all(c.requests, std.bytes.of_str("L0\n$to\n"))?
+    c.forget()
+    c.asked.push(.Seek)
+    c.pace = std.num.min<u64>(2, c.most)
+    true
+}

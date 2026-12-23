@@ -19,7 +19,7 @@ pub fn verify(o: btar.options.Options, tally: btar.checkpoint.Tally, shortened: 
     let items: Vec<btar.options.Item> = []
     for i in o.items { if i is .Directory { path } { items.push(.Directory { path: path.clone() }) } }
     let all = btar.options.Options {
-        mode: .Compare, archives: o.archives.clone(), items, blocking: o.blocking, verify: true, dereference: o.dereference, access_time: o.access_time,
+        mode: .Compare, archives: o.archives.clone(), far: o.far.clone(), items, blocking: o.blocking, verify: true, dereference: o.dereference, access_time: o.access_time,
         numeric_owner: o.numeric_owner, absolute_names: o.absolute_names, verbose: o.verbose, block_number: o.block_number, full_time: o.full_time, utc: o.utc,
         warnings: o.warnings, quoting: o.quoting.clone(),
     }

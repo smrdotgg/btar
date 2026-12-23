@@ -294,6 +294,18 @@ pub struct Shelf {
     flags: i32
     writing: bool
     restricted: bool
+    /// The way to the volume in use, if that's on another machine.
+    way: Option<btar.far.Passage> = .None
+    far: btar.far.Far
+}
+
+/// What went wrong with the volume in use on its way to another machine or from there, if anything did.
+priv fn Shelf.trouble(mut s: Shelf) -> Option<std.os.Errno> needs { Spreading } {
+    let .Some(p) = s.way.take() else { return .None }
+    let p = p
+    let why = p.trouble()
+    s.way = .Some(move p)
+    why
 }
 
 pub fn Shelf.new(o: btar.options.Options, writing: bool) -> Shelf needs { btar.report.Report, btar.sys.Sys, std.os.Libc, std.sys.Env } fails { btar.report.Stop } {
@@ -304,14 +316,14 @@ pub fn Shelf.new(o: btar.options.Options, writing: bool) -> Shelf needs { btar.r
     variables.push(btar.child.variable(b"TAR_BLOCKING_FACTOR", std.bytes.of_str("${o.blocking}")))
     variables.push(btar.child.variable(b"TAR_SUBCOMMAND", std.bytes.of_str(btar.args.letter(o.mode))))
     Shelf {
-        names, number: read_number(o)?, file: o.volno_file.clone(), script: o.info_script.clone(), variables, restricted: o.restricted, writing,
+        names, number: read_number(o)?, file: o.volno_file.clone(), script: o.info_script.clone(), variables, restricted: o.restricted, writing, far: o.far.clone(),
         flags: std.os.O_CLOEXEC | (if writing { std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC } else { std.os.O_RDONLY }),
     }
 }
 
 /// Open the next volume. If it's `another` one because the last wasn't the right one, it has the same
 /// number as that.
-priv fn Shelf.next(mut s: Shelf, another: bool, format: btar.options.Format) -> i32 needs { btar.report.Report, btar.sys.Sys } fails { btar.report.Stop } {
+priv fn Shelf.next(mut s: Shelf, another: bool, format: btar.options.Format) -> i32 needs { Spreading } fails { btar.report.Stop } {
     if !another {
         s.number += 1
         s.count += 1
@@ -341,7 +353,11 @@ priv fn Shelf.next(mut s: Shelf, another: bool, format: btar.options.Format) -> 
             }
         }
         if std.bytes.eq(s.names[s.at], b"-") { return if s.writing { 1 } else { 0 } }
-        let failed = try { return btar.sys.Sys.openat(btar.sys.AT_FDCWD, btar.sys.cpath(s.names[s.at]), s.flags, 0o666)? } catch { e => e }
+        let failed = try {
+            let (fd, way) = btar.far.open(s.names[s.at], s.flags, s.far)?
+            s.way = move way
+            return fd
+        } catch { e => e }
         btar.report.note(btar.report.about(s.names[s.at], ": Warning: Cannot open: ${btar.sys.message(failed.code)}").view_of())
         asking = true
     }
@@ -419,11 +435,14 @@ pub struct Writer {
     lister: btar.listing.Lister
 }
 
-pub bundle Spreading = { btar.report.Report, btar.sys.Sys, std.os.Libc }
+pub bundle Spreading = { btar.report.Report, btar.sys.Sys, std.os.Libc, btar.child.Spawn }
 
 pub fn Writer.new(o: btar.options.Options) -> Writer needs { Spreading, std.sys.Env } fails { btar.report.Stop } {
     Writer { shelf: Shelf.new(o, true)?, fd: 1, record: o.blocking * BLOCK, length: o.tape_length, verbose: o.verbose > 0, lister: btar.listing.Lister.of(o, o.verbose > 1) }
 }
+
+/// Take the first volume, which is open already.
+pub fn Writer.start(mut w: Writer, fd: i32, move way: Option<btar.far.Passage>) { w.fd = fd; w.shelf.way = move way }
 
 pub fn Writer.write(mut w: Writer, bytes: [u8]) needs { Spreading } fails { btar.report.Stop } {
     w.waiting.push_bytes(bytes)
@@ -440,6 +459,14 @@ priv fn Writer.put(mut w: Writer) -> bool needs { Spreading } fails { btar.repor
     let to = w.start + w.record
     let failed: Option<std.os.Errno> = .None
     try { btar.sys.write_all(w.fd, w.waiting[w.start..to])? } catch { e => failed = .Some(e) }
+    if failed is .Some(_) && w.shelf.way is .Some(_) {
+        // It's too late to have the same on another volume.
+        btar.sys.close(w.fd)
+        let why = w.shelf.trouble()
+        if why is .Some(_) { failed = why }
+        if failed is .Some(e) { btar.report.cannot("write", w.shelf.names[w.shelf.at], e) }
+        fail btar.report.gone()
+    }
     if failed is .Some(e) {
         // If nothing fits on a new volume, others won't do either.
         let full = e.code == std.os.ENOSPC || e.code == btar.holes.ENXIO || e.code == std.os.EIO
@@ -495,6 +522,7 @@ priv fn Writer.turn(mut w: Writer) needs { Spreading } fails { btar.report.Stop 
 priv fn Writer.close(mut w: Writer) needs { Spreading } fails { btar.report.Stop } {
     if w.fd == 1 { return }
     try { let _ = btar.sys.Sys.close(w.fd)? } catch { e => { btar.report.cannot("close", w.shelf.names[w.shelf.at], e); fail btar.report.gone() } }
+    if w.shelf.trouble() is .Some(e) { btar.report.cannot("write", w.shelf.names[w.shelf.at], e); fail btar.report.gone() }
 }
 
 /// End the archive, and fill up the last record.
@@ -532,9 +560,10 @@ pub struct Reader {
     fresh: bool
 }
 
-pub fn Reader.new(o: btar.options.Options, fd: i32, writing: bool) -> Reader needs { Spreading, std.sys.Env } fails { btar.report.Stop } {
+pub fn Reader.new(o: btar.options.Options, fd: i32, move way: Option<btar.far.Passage>, writing: bool) -> Reader needs { Spreading, std.sys.Env } fails { btar.report.Stop } {
     let s = Shelf.new(o, false)?
     if writing { s.flags = std.os.O_RDWR | std.os.O_CLOEXEC }
+    s.way = move way
     Reader { shelf: s, fd, record: o.blocking * BLOCK, data: std.Vec.zeroed_u8(std.num.max<u64>(o.blocking * BLOCK, 256 << 10)), endless: o.ignore_zeros, fresh: writing }
 }
 
@@ -577,7 +606,10 @@ priv fn Reader.have(mut r: Reader, n: u64) -> bool needs { Spreading } fails { b
                 fail btar.report.gone()
             }
         }
-        if got == 0 { return false }
+        if got == 0 {
+            if r.shelf.trouble() is .Some(e) { btar.report.cannot("read", r.shelf.names[r.shelf.at], e); fail btar.report.gone() }
+            return false
+        }
         r.filled += got
     }
     true
@@ -693,7 +725,21 @@ pub fn Reader.writer(move r: Reader, o: btar.options.Options, end: u64) -> Write
     let start = std.Vec.zeroed_u8(at - from)
     let done: u64 = 0
     let name = r.shelf.names[r.shelf.at].clone()
+    let way = r.shelf.way.take()
     try {
+        if way.take() is .Some(p) {
+            let p = p
+            p.again(std.os.O_RDWR, from, false)?
+            while done < start.len() {
+                let size = start.len()
+                let got = std.os.Libc.read(p.fd, mut start[done..size])?.to_u64()
+                if got == 0 { break }
+                done += got
+            }
+            p.again(std.os.O_RDWR, from, true)?
+            r.fd = p.fd
+            r.shelf.way = .Some(move p)
+        } else {
         while done < start.len() {
             let size = start.len()
             let got = std.os.Libc.pread(r.fd, mut start[done..size], (from + done).to_i64())?.to_u64()
@@ -701,6 +747,7 @@ pub fn Reader.writer(move r: Reader, o: btar.options.Options, end: u64) -> Write
             done += got
         }
         let _ = btar.sys.Sys.lseek(r.fd, from.to_i64(), 0)?
+        }
     } catch { e => { btar.report.cannot("seek", name, e); fail btar.report.gone() } }
     let fd = r.fd
     let s = move r.shelf

@@ -3,6 +3,7 @@ namespace btar
 
 pub fn main() -> u8 {
     provide { btar.sys.System } {
+        if btar.far.ferry(std.os.args_bytes()) is .Some(code) { return code }
         let name = if std.os.argv0_bytes() is .Some(n) { n.view_of().to_vec() } else { std.bytes.of_str("tar") }
         let status = Shared.new_atomic<u8>(0)
         let voice = Shared.new_mutex<btar.report.Voice>(btar.report.Voice {})
@@ -38,6 +39,7 @@ priv fn run(name: Vec<u8>, utf8: bool, status: Shared<Atomic<u8>>, voice: Shared
         .Text { text } => { btar.sys.write_all(1, text.view_of()) ?? (); 0 }
         .Work { options } => {
             options.quoting.utf8 = utf8
+            btar.far.prepare(mut options)
             let plan = plan_of(options)
             provide { btar.report.Report.Terminal(name.clone(), options.quoting.clone(), status.share(), voice.share(), move plan, options.totals_signal ?? 0) } {
                 btar.attributes.regret(options)

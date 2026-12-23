@@ -97,7 +97,7 @@ pub struct Options {
     pub volno_file: Option<Vec<u8>> = .None
     /// Whether nobody may start a shell when volumes are changed.
     pub restricted: bool = false
-    pub force_local: bool = false
+    pub far: btar.far.Far = btar.far.Far {}
     pub seek: Option<bool> = .None
     pub label: Option<Vec<u8>> = .None
     pub verify: bool = false

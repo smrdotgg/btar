@@ -1,7 +1,7 @@
 /// Where archives are written to.
 namespace btar.output
 
-pub bundle Writing = { btar.sys.Sys, std.os.Libc, btar.report.Report }
+pub bundle Writing = { btar.sys.Sys, std.os.Libc, btar.report.Report, btar.child.Spawn }
 
 pub struct Sink {
     pub fd: i32
@@ -26,6 +26,8 @@ pub struct Sink {
     priv room: u64 = 0
     /// Contents on their way from a file to an archive that isn't compressed.
     priv copy: Vec<u8> = []
+    /// The way there, if the archive is on another machine.
+    pub far: Option<btar.far.Passage> = .None
     /// What cuts the archive into volumes, if there may be several.
     pub spread: Vec<btar.volumes.Writer> = []
     /// Counts records for those who want to know.
@@ -41,12 +43,16 @@ const STEP: u64 = if std.os.linux() { 4096 } else { 512 }
 /// Open the archive called `name` for writing.
 pub fn open(name: Vec<u8>, o: btar.options.Options, width: u64) -> Sink needs { Writing, btar.child.Spawn, std.sys.Env } fails { btar.report.Stop } {
     let fd: i32 = 1
+    let far: Option<btar.far.Passage> = .None
     let spread: Vec<btar.volumes.Writer> = if o.multi_volume { [btar.volumes.Writer.new(o)?] } else { [] }
     if std.bytes.eq(name, b"-") {
         if btar.sys.Sys.isatty(1) == 1 { fail btar.report.fatal(b"Refusing to write archive contents to terminal (missing -f option?)") }
     } else {
-        let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC
-        fd = try { btar.sys.Sys.openat(btar.sys.AT_FDCWD, btar.sys.cpath(name), flags, 0o666)? } catch {
+        try {
+            let (there, way) = btar.far.open(name, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, o.far)?
+            fd = there
+            far = move way
+        } catch {
             e => { btar.report.cannot("open", name, e); fail btar.report.gone() }
         }
     }
@@ -54,7 +60,8 @@ pub fn open(name: Vec<u8>, o: btar.options.Options, width: u64) -> Sink needs { 
     if coding is .None { coding = o.coding }
     let s = on(fd, name, o, 0)
     s.nowhere = s.nowhere && coding is .None
-    if spread.len() > 0 { spread[0].fd = fd; s.spread = spread; s.nowhere = false; return s }
+    if spread.len() > 0 { spread[0].start(fd, move far); s.spread = spread; s.nowhere = false; return s }
+    s.far = move far
     if btar.coding.known(coding) && !(coding is .Zstd && btar.pack.zstd_level() > bgzip.zstd.MAX_LEVEL) {
         s.packer.push(btar.pack.Packer.new(btar.pack.Plan.of(coding), width))
     } else if !(coding is .None) { s.feed(btar.coding.encoders(coding, o.program))? }
@@ -119,14 +126,27 @@ priv fn Sink.release_room(s: Sink) needs { Writing } {
 }
 
 /// Give up on the archive because it can't be written.
-priv fn Sink.stuck(s: Sink, e: std.os.Errno) -> btar.report.Stop needs { Writing, btar.child.Spawn } {
+priv fn Sink.stuck(mut s: Sink, e: std.os.Errno) -> btar.report.Stop needs { Writing, btar.child.Spawn } {
     s.release_room()
+    if s.far is .Some(_) && s.child == 0 {
+        btar.sys.close(s.fd)
+        if s.gone_wrong() { return btar.report.gone() }
+    }
     btar.report.cannot("write", s.name, e)
     if s.child != 0 {
         btar.sys.close(s.fd)
         btar.child.report(btar.child.wait(s.child))
     }
     btar.report.gone()
+}
+
+/// Whether something kept the archive from getting to another machine, which is said then.
+priv fn Sink.gone_wrong(mut s: Sink) -> bool needs { Writing } {
+    let .Some(p) = s.far.take() else { return false }
+    let p = p
+    let .Some(e) = p.trouble() else { return false }
+    btar.report.cannot("write", s.name, e)
+    true
 }
 
 /// Whether `fd` is `/dev/null`.
@@ -311,4 +331,5 @@ pub fn Sink.finish(mut s: Sink, b: btar.board.Board) needs { Writing, btar.child
         btar.child.report(end)
         if !(end is .Status { code: 0 }) { fail btar.report.gone() }
     }
+    if s.gone_wrong() { fail btar.report.gone() }
 }

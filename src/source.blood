@@ -43,6 +43,8 @@ pub struct Source {
     priv failed: bool = false
     /// Whether it was found out by looking that the archive is compressed.
     pub guessed: bool = false
+    /// The way there, if the archive is on another machine.
+    pub far: Option<btar.far.Passage> = .None
     /// Counts records for those who want to know.
     pub tally: btar.checkpoint.Tally = btar.checkpoint.Tally {}
 }
@@ -60,33 +62,43 @@ const PATIENCE: u64 = 2_000_000
 const MOST: u64 = 500_000
 const CREDIT: u64 = 10_000
 
+/// How much there has to be before it's worth telling another machine not to send it.
+const LEAP: u64 = 256 << 10
+
 /// Open the archive called `name` for reading.
 pub fn open(name: Vec<u8>, o: btar.options.Options) -> Source needs { btar.unpack.Unpacking, btar.child.Spawn, std.sys.Env } fails { btar.report.Stop } {
     let fd: i32 = 0
+    let far: Option<btar.far.Passage> = .None
     if !std.bytes.eq(name, b"-") {
-        fd = try { btar.sys.Sys.openat(btar.sys.AT_FDCWD, btar.sys.cpath(name), std.os.O_RDONLY | std.os.O_CLOEXEC, 0)? } catch {
+        try {
+            let (there, way) = btar.far.open(name, std.os.O_RDONLY, o.far)?
+            fd = there
+            far = move way
+        } catch {
             e => { btar.report.cannot("open", name, e); fail btar.report.gone() }
         }
     } else if btar.sys.Sys.isatty(0) == 1 {
         fail btar.report.fatal(b"Refusing to read archive contents from terminal (missing -f option?)")
     }
-    on(fd, name, o, true)?
+    on(fd, move far, name, o, true)?
 }
 
-/// Read the archive called `name` from `fd`. If it's compressed, that's an error unless `unpack`.
-pub fn on(fd: i32, name: Vec<u8>, o: btar.options.Options, unpack: bool) -> Source needs { btar.unpack.Unpacking, btar.child.Spawn, std.sys.Env } fails { btar.report.Stop } {
+/// Read the archive called `name` from `fd`, which is one end of `far` if it's on another machine. If
+/// it's compressed, that's an error unless `unpack`.
+pub fn on(fd: i32, move far: Option<btar.far.Passage>, name: Vec<u8>, o: btar.options.Options, unpack: bool) -> Source needs { btar.unpack.Unpacking, btar.child.Spawn, std.sys.Env } fails { btar.report.Stop } {
     let st = std.sys.zero_stat()
     let _ = std.os.Libc.fstat(fd, mut st) ?? 0
     let regular = std.sys.stat_mode(st) & 0o170000 == 0o100000
     // Standard input may not be at its start.
     let base: u64 = if fd == 0 && regular { (btar.sys.Sys.lseek(0, 0, 1) ?? 0).to_u64() } else { 0 }
-    let s = Source { fd, name: name.clone(), record: o.blocking * 512, seekable: o.seek ?? regular, regular, ahead: base, data: [] }
+    let s = Source { fd, name: name.clone(), record: o.blocking * 512, seekable: far is .None && (o.seek ?? regular), regular, ahead: base, data: [] }
     s.origin(base)
     if o.multi_volume {
-        s.volumes.push(btar.volumes.Reader.new(o, fd, !unpack)?)
+        s.volumes.push(btar.volumes.Reader.new(o, fd, far.take(), !unpack)?)
         s.seekable = false
         s.regular = false
     }
+    s.far = move far
     if !(o.coding is .None) { s.unpack(o.coding, o.program, regular)?; return s }
     let whole = s.need(512)?
     let head = s.data[s.at..s.end]
@@ -142,10 +154,25 @@ pub fn Source.finish(mut s: Source, early: bool) needs { btar.unpack.Unpacking, 
             let _ = s.pull(1)?
         }
         if s.failed { fail btar.report.gone() }
+        if !early { s.arrived()? }
         return
     }
     if s.unpacker.len() > 0 { s.unpacker[0].finish(early)? }
     if s.volumes.len() > 0 { s.volumes[0].finish() }
+    if s.packed() && !early { s.arrived()? }
+}
+
+/// Complain if there's no more of the archive because the way to another machine broke off.
+priv fn Source.arrived(mut s: Source) needs { btar.unpack.Unpacking } fails { btar.report.Stop } {
+    let .Some(p) = s.far.take() else { return }
+    let p = p
+    let why = p.trouble()
+    s.far = .Some(move p)
+    if why is .Some(e) {
+        btar.report.cannot("read", s.name, e)
+        if s.ahead == 0 { btar.report.failure(b"At beginning of tape, quitting now") }
+        fail btar.report.gone()
+    }
 }
 
 /// Whether the archive is compressed.
@@ -302,6 +329,7 @@ priv fn Source.read_at(mut s: Source, at: u64) -> u64 needs { btar.unpack.Unpack
             let took = btar.sys.ticks() - started
             if took > SLOW { s.lost += std.num.min<u64>(took, MOST) } else { s.lost -= std.num.min<u64>(s.lost, CREDIT) }
         }
+        if got == 0 { s.arrived()? }
         return got
     }
 }
@@ -350,8 +378,28 @@ pub fn Source.skip(mut s: Source, n: u64) -> bool needs { btar.unpack.Unpacking 
             }
             return true
         }
+        // The last block shows whether the archive goes that far.
+        if s.far is .Some(_) && left > LEAP && s.unpacker.len() == 0 && s.leap(left - 512)? { left = 512; continue }
         if !s.fill(1)? { return s.lacks(start, n)? }
     }
+}
+
+/// Move `n` bytes on without having them brought from another machine. The window has to be used up.
+/// False if they are on their way anyway.
+priv fn Source.leap(mut s: Source, n: u64) -> bool needs { btar.unpack.Unpacking } fails { btar.report.Stop } {
+    let gone: Option<u64> = if s.far is .Some(p) { p.leap(s.ahead, s.ahead + n) } else { .None }
+    let .Some(before) = gone else { return false }
+    s.move_on(WINDOW)
+    let left = before
+    while left > 0 {
+        let to = std.num.min<u64>(left, s.data.len())
+        let got = try { std.os.Libc.read(s.fd, mut s.data[0..to])?.to_u64() } catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
+        if got == 0 { break }
+        left -= got
+    }
+    s.ahead += n
+    s.base += n
+    true
 }
 
 /// The archive ends before `n` bytes after `start`. GNU tar has its own words for that if it would

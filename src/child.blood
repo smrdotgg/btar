@@ -14,6 +14,7 @@ pub shareable extern service Spawn {
     fn signal(which: i32, handler: u64) -> u64 = "signal";
     fn pipe(@ptr mut ends: [i32]) -> i32 fails { std.os.Errno } = "pipe";
     fn fcntl(fd: i32, what: i32, ...value: i32) -> i32 = "fcntl";
+    @target(os: "macos") fn own_path(@ptr mut into: [u8], @ptr mut size: [u32]) -> i32 = "_NSGetExecutablePath";
 }
 
 pub const SIGPIPE: i32 = 13
@@ -30,8 +31,24 @@ pub fn pipe() -> (i32, i32) needs { Spawn } fails { std.os.Errno } {
     (ends[0], ends[1])
 }
 
-/// Let programs that are started have `fd` as well.
+/// Let programs that are started have `fd` as well, or not anymore.
 pub fn pass_on(fd: i32) needs { Spawn } { let _ = Spawn.fcntl(fd, 2, 0) }
+pub fn keep_back(fd: i32) needs { Spawn } { let _ = Spawn.fcntl(fd, 2, 1) }
+
+/// Have writing to the pipe `fd` fail when it would have to wait, or have it wait again.
+pub fn wait_never(fd: i32, yes: bool) needs { Spawn } { let _ = Spawn.fcntl(fd, 4, if yes { std.os.O_NONBLOCK } else { 0 }) }
+
+/// Make room for more in a pipe, if the system lets us.
+pub fn widen(fd: i32) needs { Spawn } { if std.os.linux() { let _ = Spawn.fcntl(fd, 1031, 1 << 20) } }
+
+/// Where this program is, with a NUL at the end.
+pub fn executable() -> Vec<u8> needs { Spawn } {
+    if std.os.linux() { return b"/proc/self/exe\0".to_vec() }
+    let into = std.Vec.zeroed_u8(8192)
+    let size: [u32; 1] = [8192]
+    let _ = Spawn.own_path(mut into, mut size)
+    into
+}
 
 /// Start the program `words[0]`, with `from` as its standard input and `to` as its standard output.
 /// Every word and every one of the `variables`, which are its environment, ends with a NUL.

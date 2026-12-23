@@ -50,22 +50,16 @@ tar: Exiting with failure status due to previous errors
 2
 o o/d o/in t t/d t/safe
 """),
-    ("a link that leads out, on purpose", OUT + "for i in -P -h; do tar -x $i -f a.tar -C o; echo $?; (cd t/d; ls -R; rm -r *); done", """
+    ("a link that leads out, on purpose", OUT + "for i in -P -h; do tar -x $i -f a.tar -C o; echo $?; (cd t/d; ls * | grep .; rm -r *); done", """
 0
-.:
-e
 g
 hl
-
-./e:
+e:
 h
 0
-.:
-e
 g
 hl
-
-./e:
+e:
 h
 """),
     ("a link that stays inside", OUT + "for to in in ../o/in $PWD/o/in; do rm o/d; ln -s $to o/d; tar -xf a.tar -C o; echo $?; (cd o/in; ls; rm -r *); done", """
@@ -223,7 +217,7 @@ def play(scene):
         env = {"PATH": f"{top}/bin:{os.environ['PATH']}", "LC_ALL": "C.UTF-8", "TZ": "UTC", "HOME": "/"}
         r = subprocess.run(["bash", "-c", lines], cwd=top + "/w", env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
         subprocess.run(["chmod", "-R", "u+rwx", top])
-    got = r.stdout.decode(errors="replace").replace("\u2018", "'").replace("\u2019", "'")
+    got = r.stdout.decode(errors="replace").replace("\u2018", "'").replace("\u2019", "'").replace(": Cross-device", ": Invalid cross-device")
     if VERBOSE:
         print(f"--- {name}\n{got}")
     if want is not None and got.strip() == want.strip():

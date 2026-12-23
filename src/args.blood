@@ -831,8 +831,9 @@ priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: s
         }
         "info-script" => { p.o.info_script = .Some(v); p.o.multi_volume = true }
         "volno-file" => p.o.volno_file = .Some(v),
-        "force-local" => p.o.force_local = true,
-        "rmt-command" | "rsh-command" => {}
+        "force-local" => p.o.far.off = true,
+        "rmt-command" => p.o.far.rmt = v,
+        "rsh-command" => p.o.far.rsh = v,
         "seek" => p.o.seek = .Some(true),
         "no-seek" => p.o.seek = .Some(false),
         "label" => p.o.label = .Some(v),
@@ -1119,9 +1120,7 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys, s
         if m is .Create | .Append | .Update && p.o.format is .V7 | .Ustar { fail usage(b"GNU features wanted on incompatible archive format") }
         if m is .Delete | .Concatenate { fail usage("'${letter(m)}' cannot be used with multi-volume archives") }
     }
-    if !p.o.force_local {
-        for a in p.o.archives { if is_remote(a) { fail btar.report.fatal(btar.report.plainly(a, ": Archives on other machines aren't supported yet. With --force-local, this is a file here").view_of()) } }
-    }
+    p.o.far.record = p.o.blocking * 512
     if m is .Append | .Update | .Concatenate {
         for a in p.o.archives { if a.len() == 1 && a[0] == '-' { fail usage(b"Options '-Aru' are incompatible with '-f -'") } }
     }
@@ -1150,12 +1149,6 @@ priv fn level(v: [u8]) -> Option<u64> {
         i += 1
     }
     if i == v.len() { .Some(n) } else { .None }
-}
-
-/// Whether an archive's name is that of a machine and of a file there, with a colon in between.
-priv fn is_remote(name: [u8]) -> bool {
-    let colon = std.bytes.find_byte(name, 0, name.len(), ':')
-    colon > 0 && colon < name.len() && std.bytes.find_byte(name, 0, colon, '/') == colon
 }
 
 /// Say how a time was understood.

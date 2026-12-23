@@ -4,7 +4,7 @@
 /// to a pipe.
 namespace btar.unpack
 
-pub bundle Unpacking = { btar.sys.Sys, std.os.Libc, btar.report.Report, btar.mill.Help }
+pub bundle Unpacking = { btar.sys.Sys, std.os.Libc, btar.report.Report, btar.mill.Help, btar.child.Spawn }
 
 @derive(Copy, Eq)
 priv enum Phase {

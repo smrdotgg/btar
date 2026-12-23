@@ -50,8 +50,7 @@ That takes effect where `~/.local/bin` comes before `/usr/bin` in your `PATH`. T
   care as there. Nothing is extracted through a link that was there before and leads out of the
   directory (CVE-2025-45582), which many GNU tars in use still do. `-h` or `-P` allow it.
 
-Not there yet, and refused with a message: archives on other machines (`host:file`). On macOS btar
-doesn't keep extended attributes and access control lists, and says so if you ask for them.
+On macOS btar doesn't keep extended attributes and access control lists, and says so if you ask for them.
 
 Some things are better on purpose:
 
@@ -64,6 +63,9 @@ Some things are better on purpose:
 - Incremental archives (`-g`) restore the tree also after directories were moved into each other or
   swapped, with btar as well as with GNU tar. Those that GNU tar makes then often don't. Files that
   were left out of one archive, by `--exclude` for example, are in the next that wants them.
+- Archives on other machines (`-f host:file`, through `rsh` or `ssh`) take a fraction of the time, as btar
+  doesn't wait for one record to arrive before it sends the next. Every host that `ssh` knows will do,
+  and `--rsh-command` may have options (`"ssh -p 2222"`).
 - `-u --wildcards` updates the members that a pattern matches, each of them once.
 
 ## Benchmarks
@@ -164,6 +166,8 @@ them, run the [Bench workflow](.github/workflows/bench.yml) in a fork, or
   [bgzip](https://github.com/smrdotgg/bgzip), also in Blood.
 - **Decompressing** happens on a thread of its own, ahead of whoever reads the archive, and checksums
   on others.
+- **Other machines**: The archive is a pipe for everything above. At its other end, a second process talks
+  to `rmt` on the other machine, with up to 4 MB on their way at any time.
 - **Listing** jumps from header to header if that's possible, and reads on if the disk is too slow for that.
 
 An archive that is so small that other threads wouldn't be worth it is done by one.
