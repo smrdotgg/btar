@@ -210,6 +210,9 @@ tar: big: File shrank; padding with zeros
 tar: b.tar: Cannot write: No space left on device
 tar: Error is not recoverable: exiting now
 """),
+    ("a mount that takes writes in order only", "command -v rclone > /dev/null && [ -w /dev/fuse ] || exec echo right\n"
+     "mkdir store m src; seq 5000000 > src/a; seq 700000 > src/b; tar -cf ref.tar src; rclone mount --config /dev/null --daemon --vfs-cache-mode off $PWD/store $PWD/m 2> /dev/null || exec echo right\n"
+     "tar -cf m/o.tar src; tar -xmf ref.tar --no-same-permissions --no-same-owner -C m; fusermount3 -u m; for i in 1 2 3 4 5 6 7 8 9; do [ -d m/src ] || break; sleep 1; done; cmp ref.tar store/o.tar && diff -r src store/src && echo right", "right"),
     ("arguments that are gone", "echo > a; tar -cvf x.tar gone a; echo $?; tar -cvf x.tar --ignore-failed-read gone a; echo $?", """
 tar: gone: Cannot stat: No such file or directory
 a

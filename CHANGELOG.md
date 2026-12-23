@@ -10,6 +10,8 @@
 - Replacing an existing archive no longer waits until the new one is on the disk, which ext4 and XFS
   have programs do when they close the file. As with archives that are new, that happens within the
   next half minute.
+- Large files can be extracted to mounts that take writes in order only, as some for storage on the net
+  do (`rclone mount`, for example).
 - Any number of names to leave out (`--exclude`, `-X`) takes hardly longer than one. Before, each file was
   compared with each name.
 - Listing a small archive takes less time than before.

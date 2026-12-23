@@ -235,7 +235,7 @@ pub fn Sink.copy_together(mut s: Sink, fd: i32, at: u64, len: u64) -> u64 needs 
     if len < MUCH || !s.helped || !s.room.wanted || s.nowhere { return 0 }
     if s.packer.len() > 0 || s.spread.len() > 0 || s.tally.on() || s.tally.asked() { return 0 }
     let here = btar.sys.Sys.lseek(s.fd, 0, 1) ?? -1
-    if here < 0 { return 0 }
+    if here < 0 || !btar.sys.in_any_order(s.fd) { return 0 }
     let start = here.to_u64()
     s.room.expect(s.fd, len)
     let to = s.fd

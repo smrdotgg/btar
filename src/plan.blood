@@ -77,6 +77,8 @@ priv struct Flowing {
     /// The first job it's in, and the last so far.
     first: u64
     last: Option<u64> = .None
+    /// Whether each part has to wait for the one before.
+    in_order: bool = false
 }
 
 /// Whether the directory that a name is in can be used.
@@ -1056,7 +1058,7 @@ priv fn Planner.begin(mut p: Planner, path: Vec<u8>, base: u32, own: u64, wanted
     if !btar.place.prepare(p.rules, path, base.to_u64(), wanted) { return }
     let .Some(fd) = btar.place.create(p.rules, path, base.to_u64(), wanted) else { return }
     if far { btar.sys.reserve(fd, 0, p.m.stored) }
-    let f = Flowing { fd, number: p.flowed + 1, path: path.clone(), base, own, wanted, more: std.mem.take(mut p.more), flow: btar.members.Flow.new(), far, at: p.m.data_at, left: p.m.stored, first: 0 }
+    let f = Flowing { fd, number: p.flowed + 1, path: path.clone(), base, own, wanted, more: std.mem.take(mut p.more), flow: btar.members.Flow.new(), far, at: p.m.data_at, left: p.m.stored, first: 0, in_order: !far || !btar.sys.in_any_order(fd) }
     p.flowed += 1
     if far {
         // What's left of the window is in the middle of this file.
@@ -1068,10 +1070,17 @@ priv fn Planner.begin(mut p: Planner, path: Vec<u8>, base: u32, own: u64, wanted
     p.flowing.push(f)
 }
 
+/// Have the job at hand wait for the one before that writes to the same file.
+priv fn Planner.line_up(mut p: Planner) {
+    if p.flowing[0].last is .Some(job) { p.need(job) }
+    p.flowing[0].last = .Some(p.job.id)
+}
+
 /// Have the next part of the file at hand written.
 priv fn Planner.flow(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.Event>>>) needs { Planning } fails { btar.report.Stop } {
     let t = btar.crew.Task { what: .Part, fd: p.flowing[0].fd, number: p.flowing[0].number, base: p.flowing[0].base, wanted: p.flowing[0].wanted, far: p.flowing[0].far }
     if t.far {
+        if p.flowing[0].in_order { p.line_up() }
         t.len = std.num.min<u64>(p.flowing[0].left, UNIT)
         t.at = p.flowing[0].at
         t.to = p.flowing[0].to
@@ -1082,9 +1091,8 @@ priv fn Planner.flow(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
         let next = p.reader.piece(p.m, mut p.flowing[0].flow)?
         p.turn()
         p.hear(log)
-        // One after the other: only one can write to a file at a time.
-        if p.flowing[0].last is .Some(job) { p.need(job) }
-        p.flowing[0].last = .Some(p.job.id)
+        // Only one can write to a file at a time.
+        p.line_up()
         if next is .Some(s) {
             t.at = s.from
             t.len = s.to - s.from

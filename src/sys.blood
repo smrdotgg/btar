@@ -58,7 +58,7 @@ pub shareable extern service Sys {
     @target(os: "linux") fn lremovexattr(@ptr path: [u8], @ptr name: [u8]) -> i32 fails { std.os.Errno } = "lremovexattr";
     @target(os: "linux") fn fremovexattr(fd: i32, @ptr name: [u8]) -> i32 fails { std.os.Errno } = "fremovexattr";
     @target(os: "linux") fn fallocate(fd: i32, mode: i32, offset: i64, count: i64) -> i32 = "fallocate";
-    @target(os: "linux") fn fstatfs(fd: i32, @ptr mut into: [u64]) -> i32 = "fstatfs";
+    fn fstatfs(fd: i32, @ptr mut into: [u64]) -> i32 = "fstatfs";
     @target(os: "linux") fn fadvise(fd: i32, offset: i64, count: i64, advice: i32) -> i32 = "posix_fadvise";
 }
 
@@ -211,6 +211,15 @@ pub fn reserve(fd: i32, at: u64, count: u64) needs { Sys } {
     if !(about[0] is 0xef53 | 0x5846_5342 | 0x794c_7630) { return }
     // The size stays what it is.
     let _ = Sys.fallocate(fd, 1, at.to_i64(), count.to_i64())
+}
+
+/// Whether parts of the file `fd` may be written in any order. Where a program is the file system, as
+/// with those for storage on the net, it may only take one after the other.
+pub fn in_any_order(fd: i32) -> bool needs { Sys } {
+    let about: [u64; 272] = [0; 272]
+    if Sys.fstatfs(fd, mut about) != 0 { return false }
+    // On Linux, FUSE and 9P are such. On macOS, `apfs` and `hfs` certainly aren't.
+    if std.os.linux() { !(about[0] is 0x6573_5546 | 0x0102_1997) } else { about[9] is 0x7366_7061 | 0x0073_6668 }
 }
 
 /// The name of the locale's character encoding, once `setlocale` has read the environment.
