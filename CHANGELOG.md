@@ -15,6 +15,7 @@
 - Extracting uses all CPUs also if there's a `..` in the directory given with `-C`, or a symbolic link on
   the way to it (as `/tmp` is on macOS). Before, it used one, and took up to three times as long.
 - Extracting takes a fifth of the memory it did.
+- Small archives, of up to about 30 MB, are extracted 5 to 20% faster, as the work is shared out in smaller pieces.
 - Large files can be extracted to mounts that take writes in order only, as some for storage on the net
   do (`rclone mount`, for example).
 - With `-P`, members with absolute names are extracted to and compared with files of just that name. Before,

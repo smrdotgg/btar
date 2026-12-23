@@ -22,6 +22,9 @@ pub struct Source {
     /// Whether windows are kept in `old` when they're through, for someone still using them.
     pub keep: bool = false
     pub old: Vec<Vec<u8>> = []
+    /// How large the next one may be, which doubles up to `most`.
+    priv window: u64 = EARLY
+    pub most: u64 = WINDOW
     /// Windows that are free to be used.
     pub spare: Vec<Vec<u8>> = []
     /// The size of the archive when we last asked, if it's a file.
@@ -52,8 +55,13 @@ pub struct Source {
 }
 
 pub const WINDOW: u64 = 1 << 20
+/// The first ones and the last ones are smaller, so that others get something to do sooner, and end at the same
+/// time. That's also best if there are no others: these fit in the processor's cache.
+pub const EARLY: u64 = 128 << 10
 /// How much to read at first, and after a jump.
 const FIRST: u64 = 64 << 10
+/// How much one thread extracts before others would be there to help.
+const ALONE: u64 = 1536 << 10
 const PEEK: u64 = 4 << 10
 /// Jumping over less than a window only pays off while the archive is in memory. When reading a bit
 /// takes `SLOW` nanoseconds, it isn't. After `PATIENCE` of them, all that's near is read. On a busy
@@ -95,7 +103,7 @@ pub fn on(fd: i32, move far: Option<btar.far.Passage>, name: Vec<u8>, o: btar.op
     if std.sys.stat_mode(st) & 0o170000 == 0o010000 { btar.child.widen(fd) }
     // Standard input may not be at its start.
     let base: u64 = if fd == 0 && regular { (btar.sys.Sys.lseek(0, 0, 1) ?? 0).to_u64() } else { 0 }
-    let s = Source { fd, name: name.clone(), record: o.blocking * 512, seekable: far is .None && (o.seek ?? regular), regular, ahead: base, data: [] }
+    let s = Source { fd, name: name.clone(), record: o.blocking * 512, seekable: far is .None && (o.seek ?? regular), regular, ahead: base, data: [], keep: o.mode is .Extract | .Compare }
     s.origin(base)
     if o.multi_volume {
         s.volumes.push(btar.volumes.Reader.new(o, fd, far.take(), !unpack)?)
@@ -223,9 +231,12 @@ priv fn Source.fill(mut s: Source, n: u64) -> bool needs { btar.unpack.Unpacking
     if s.pumped { return s.pull(n)? }
     let size = std.num.max<u64>(WINDOW, n + n / 2)
     let room = s.data.len() - s.end
-    if room >= WINDOW / 8 && room >= n - have && (s.regular || room >= s.record) {
+    if room >= s.data.len() / 8 && room > 0 && room >= n - have && (s.regular || room >= s.record) {
         // What came last was short, so go on with this window.
-    } else if s.keep || s.data.len() < size { s.move_on(size) } else {
+    } else if s.keep || s.data.len() < size {
+        if s.keep { size = std.num.max<u64>(s.next(), n + n / 2) }
+        s.move_on(size)
+    } else {
         if s.at > 0 { std.slice.copy_within(mut s.data, 0, s.at, have) }
         s.base += s.at
         s.at = 0
@@ -304,6 +315,7 @@ pub fn Source.move_on(mut s: Source, size: u64) {
     let have = s.held()
     let next: Vec<u8> = s.spare.pop() ?? []
     if next.len() < size || next.len() < have { next = std.Vec.zeroed_u8(std.num.max<u64>(size, have)) }
+    if next.len() > size && have <= size { next.truncate(size) }
     let _ = std.slice.copy_bytes(mut next[0..have], s.data[s.at..s.end])
     let old = std.mem.replace(mut s.data, move next)
     // There's none after a jump.
@@ -311,6 +323,19 @@ pub fn Source.move_on(mut s: Source, size: u64) {
     s.base += s.at
     s.at = 0
     s.end = have
+}
+
+/// Whether so little is left that it isn't worth starting threads for.
+pub fn Source.nearly_done(mut s: Source) -> bool needs { std.os.Libc } {
+    if s.regular { !s.reaches(s.ahead + ALONE) } else { s.ahead < WINDOW }
+}
+
+/// The size for a new window.
+pub fn Source.next(mut s: Source) -> u64 needs { std.os.Libc } {
+    let size = s.window
+    s.window = std.num.min<u64>(size * 2, s.most)
+    if s.regular && s.reaches(s.ahead + 1) { size = std.num.min<u64>(size, std.num.max<u64>((s.size - s.ahead) / 16, EARLY)) }
+    size
 }
 
 /// Read more of the archive into the window, from `at` on.

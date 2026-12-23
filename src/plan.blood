@@ -235,8 +235,8 @@ pub fn Planner.step(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.E
 }
 
 /// Hand out what there is of the job, with the window that it's about.
-priv fn Planner.give_away(mut p: Planner) {
-    if p.job.tasks.len() > 0 { p.reader.source.move_on(btar.source.WINDOW); p.turn() }
+priv fn Planner.give_away(mut p: Planner) needs { std.os.Libc } {
+    if p.job.tasks.len() > 0 { p.reader.source.move_on(p.reader.source.next()); p.turn() }
 }
 
 /// Take what was said since, and have it said when the job at hand comes to it.

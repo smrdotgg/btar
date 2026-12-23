@@ -3,7 +3,6 @@ namespace btar.extract
 
 pub fn extract(o: btar.options.Options, move source: btar.source.Source, started: i64) needs { btar.pour.Pouring, std.tasks.Tasks } fails { btar.report.Stop } {
     let compare = o.mode is .Compare
-    source.keep = true
     let root = btar.sys.Sys.geteuid() == 0
     let rules = btar.place.Rules {
         existing: o.existing, recursive_unlink: o.recursive_unlink, keep_directory_symlink: o.keep_directory_symlink, umask: btar.sys.Sys.umask(0),
@@ -34,6 +33,7 @@ pub fn extract(o: btar.options.Options, move source: btar.source.Source, started
 priv fn work(move p: btar.plan.Planner, rules: btar.place.Rules, log: Shared<std.sync.Mutex<Vec<btar.report.Event>>>) -> (btar.plan.Planner, u8) needs { btar.plan.Planning, std.tasks.Tasks } {
     let width = std.num.min<u64>(std.tasks.Tasks.width(), 63)
     let w = btar.crew.Worker.new()
+    if width == 1 { p.reader.source.most = btar.source.EARLY }
     // A small archive is done before other threads would have started.
     loop {
         let step = advance(mut p, log)
@@ -42,7 +42,7 @@ priv fn work(move p: btar.plan.Planner, rules: btar.place.Rules, log: Shared<std
             .End => return (p, 0),
             .Failed { code } => return (p, code),
             .Drain => {}
-            .Jobs => if width > 1 { break },
+            .Jobs => if width > 1 && !p.reader.source.nearly_done() { break },
         }
         p.clear = true
     }
