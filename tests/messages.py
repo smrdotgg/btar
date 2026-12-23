@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Compare what btar and GNU tar say about files, all of which have a colon in their names.
+
+usage: messages.py BTAR [GNU_TAR]
+
+Both go through the same steps, each in a directory of its own. Lines that start with `$` are for the
+shell, and the others are arguments for tar."""
+import concurrent.futures, os, re, shlex, shutil, subprocess, sys, tempfile
+
+btar = os.path.abspath(sys.argv[1])
+gnu = shutil.which(sys.argv[2] if len(sys.argv) > 2 else "tar")
+LONG, LONGER = "n:" + "n" * 120, "n:" + "n" * 300
+
+SETUP = f"""
+echo a > a:b; mkdir d:d; echo b > d:d/f:f; ln a:b h:h; ln -s a:b s:s; mkfifo p:p; echo z > z:z
+mkdir r:r; echo Signature: 8a477f597d28d172789f06886806bc55 > r:r/CACHEDIR.TAG; echo z > r:r/z
+echo 1 > u:u; chmod 0 u:u; mkdir l:l; chmod 0 l:l; echo > {LONG}; ln -s {LONG} q:q; ln -s {LONGER} w:w; echo > o:o; echo > m:m; echo > y:y
+"""
+
+STEPS = {"making": f"""
+-cf x.tar --exclude-caches r:r
+-cf x.tar --exclude-caches-all r:r
+-cf x.tar --exclude-tag=z r:r
+-cf x.tar u:u
+-cf x.tar l:l
+-cf x.tar --ignore-failed-read u:u l:l
+-cf ./x:y ./x:y a:b
+-cvf x.tar --newer=2021-01-01 a:b
+-cvvf x.tar --newer=2021-01-01 ./a:b
+-clf x.tar a:b
+-cf x.tar -C no:dir a
+-cf x.tar -C d:d f:f -C ../no:p x
+-cf x.tar -X no:x a:b
+-cf x.tar -T no:t
+-cf ./no:dir/x a:b
+--force-local -cf no:dir/x a:b
+-cf x.tar --format=v7 {LONG}
+-cf x.tar --format=v7 q:q
+-cf x.tar --format=ustar w:w
+-cf x.tar --format=v7 p:p
+-cf x.tar --format=ustar o:o
+-cf x.tar --remove-files no:pe
+-cf x.tar --index-file=no:d/i a:b
+-cf x.tar --owner-map=no:m a:b
+-cf x.tar --quoting-style=shell no:pe
+-cf x.tar --quoting-style=literal no:pe
+-cf x.tar --quoting-style=c no:pe
+-cf x.tar --quoting-style=locale no:pe
+-cf x.tar --no-quote-chars=: no:pe
+-cvf x.tar --quote-chars=b a:b no:pe
+-cvWf x.tar -C d:d f:f -C .. a:b
+-cWf x.tar --mtime=2020-01-01 a:b
+""", "changing": """
+-cf ./all a:b d:d h:h s:s p:p
+-Af ./all no:arch
+-f ./all --delete no:pe
+-f ./all --delete a:b
+-rf ./all no:pe
+-uvf ./all a:b
+""", "taking": """
+-cf all.tar a:b d:d h:h s:s p:p z:z
+$ mkdir e:e
+-xf all.tar -C e:e
+-xkf all.tar -C e:e
+-xf all.tar -C e:e --skip-old-files
+-xvf all.tar -C e:e --keep-newer-files
+-xvf all.tar -C e:e --backup=simple a:b
+-xf all.tar no:member
+-xf all.tar --occurrence=3 -C e:e z:z
+-tf all.tar --show-omitted a:b
+-xvf all.tar -C e:e --show-omitted a:b
+-tf all.tar -K no:p
+-xf all.tar -C no:g
+$ mkdir f; chmod 555 f
+-xf all.tar -C f
+$ mkdir g; echo > g/d:d
+-xf all.tar -C g d:d/f:f
+-xkf all.tar -C g d:d
+-xf all.tar -C g --unlink-first
+-xf all.tar -C g --recursive-unlink
+-xf all.tar -C g --to-command='exit 3' z:z
+-xf all.tar -C g --one-top-level=t:t
+-cf m.tar m:m
+-cf y.tar --format=posix y:y
+-xf m.tar -C g
+-xf y.tar -C g
+-xf k.tar -C g
+-tvf k.tar
+-xf sp.tar -C g
+""", "comparing": """
+-cf all.tar a:b d:d h:h s:s p:p z:z
+$ mkdir e; echo b > e/a:b; echo 1 > e/d:d; echo q > e/h:h; ln -s zz e/s:s; mkfifo e/p:p; echo > e/z:z
+-df all.tar -C e
+$ echo cc > e/a:b; chmod 700 e/a:b
+-df all.tar -C e
+$ rm e/a:b e/s:s e/p:p; mkdir e/a:b e/s:s e/p:p
+-df all.tar -C e
+-xf all.tar -C e
+$ rm e/a:b; mkdir e/a:b; echo > e/a:b/x
+-xf all.tar -C e
+$ mkdir g; echo > g/k:k; echo > g/7:7
+-df k.tar -C g
+-df all.tar -C no:g
+"""}
+
+
+def header(name, kind=b"0", size=0, link=b"", more=()):
+    h = bytearray(512)
+    for at, data in ((0, name), (100, b"0000644\0"), (108, b"0001750\0"), (116, b"0001750\0"), (124, b"%011o\0" % size), (136, b"%011o\0" % 0), (156, kind), (157, link), (257, b"ustar  \0"), *more):
+        h[at:at + len(data)] = data
+    h[148:156] = b" " * 8
+    h[148:156] = b"%06o\0 " % sum(h)
+    return bytes(h)
+
+
+ODD = header(b"k:k", b"Q") + header(b"7:7", b"7") + header(b"../x:x") + header(b"/y:y") + header(b"a:l", b"1", link=b"/no:no") + header(b"b:l", b"1", link=b"no:no") + header(b"m:v", b"M") + bytes(1024)
+SPARSE = header(b"s:p", b"S", 512, more=((386, b"%011o\0" % 1000), (398, b"%011o\0" % 100_000), (483, b"%011o\0" % 5))) + bytes(1536)
+
+
+def plain(text, here):
+    text = text.replace(here.encode(), b"HERE")
+    text = re.sub(rb"is [\d.]+ s in the future", b"is SOME s in the future", text)
+    return re.sub(rb"tar: \d+: Child", b"tar: PID: Child", text)
+
+
+def go(tool, part):
+    here = f"{work}/{part}.{'gnu' if tool == gnu else 'btar'}"
+    os.mkdir(here)
+    env = {"PATH": os.environ["PATH"], "LC_ALL": "C.UTF-8", "TZ": "UTC", "HOME": "/"}
+    subprocess.run(["sh", "-ec", SETUP], cwd=here, env=env, check=True)
+    for name, data in (("k.tar", ODD), ("sp.tar", SPARSE)):
+        with open(f"{here}/{name}", "wb") as f:
+            f.write(data)
+    times = {"o:o": 99_999_999_999, "m:m": 2_209_000_000, "y:y": -5}
+    for d, names, files in os.walk(here, topdown=False):
+        for name in names + files + ["."]:
+            os.utime(f"{d}/{name}", (0, times.get(name, 1_600_000_000)), follow_symlinks=False)
+    said = []
+    for line in STEPS[part].strip().split("\n"):
+        if line.startswith("$ "):
+            subprocess.run(["sh", "-c", line[2:]], cwd=here, env=env, check=True)
+            continue
+        r = subprocess.run(["tar"] + shlex.split(line), executable=tool, cwd=here, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        said.append((line, plain(r.stdout, here), plain(r.stderr, here), r.returncode))
+    return said
+
+
+work = tempfile.mkdtemp(prefix="btar-messages.")
+try:
+    count = failed = 0
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        both = [(pool.submit(go, gnu, part), pool.submit(go, btar, part)) for part in STEPS]
+    for want, got in both:
+        for a, b in zip(want.result(), got.result()):
+            count += 1
+            if a != b:
+                failed += 1
+                print(f"tar {a[0]}")
+                for what, x, y in zip(("stdout", "stderr", "exit status"), a[1:], b[1:]):
+                    if x != y:
+                        print(f"  {what}:\n    GNU  {x!r}\n    btar {y!r}")
+    print(f"{count - failed} of {count} the same")
+    sys.exit(failed > 0)
+finally:
+    subprocess.run(["chmod", "-R", "u+rwx", work], stderr=subprocess.DEVNULL)
+    shutil.rmtree(work)

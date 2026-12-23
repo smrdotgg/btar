@@ -154,7 +154,7 @@ priv fn recover(r: Rules, path: [u8], base: u64, mut e: std.os.Errno, mut tries:
 }
 
 pub fn skipping(r: Rules, path: [u8], base: u64) needs { btar.report.Report } {
-    if r.warnings & btar.warnings.EXISTING_FILE != 0 { btar.report.note(btar.report.about("", shown_trimmed(path, base), ": skipping existing file").view_of()) }
+    if r.warnings & btar.warnings.EXISTING_FILE != 0 { btar.report.note(btar.report.plainly(shown_trimmed(path, base), ": skipping existing file").view_of()) }
 }
 
 /// What has to happen before a file can be made, whatever kind it is. False if there's no file to be made.
@@ -233,13 +233,13 @@ priv fn odd_time(r: Rules, name: [u8], t: btar.dates.Time) needs { btar.report.R
     let when = std.bytes.Bytes.new()
     btar.dates.push_time(mut when, t, true, false)
     let text = std.text.from_utf8_lossy(when.view_of())
-    if t.sec < 0 { btar.report.note(btar.report.about("", name, ": implausibly old time stamp $text").view_of()); return }
+    if t.sec < 0 { btar.report.note(btar.report.plainly(name, ": implausibly old time stamp $text").view_of()); return }
     let sec = t.sec - r.now.sec
     let nsec = t.nsec - r.now.nsec
     if nsec < 0 { sec -= 1; nsec += 1_000_000_000 }
     if sec < 0 { return }
     let digits = std.bytes.of_str("${1_000_000_000 + nsec}")
-    btar.report.note(btar.report.about("", name, ": time stamp $text is $sec.${std.text.from_utf8_lossy(digits[1..10])} s in the future").view_of())
+    btar.report.note(btar.report.plainly(name, ": time stamp $text is $sec.${std.text.from_utf8_lossy(digits[1..10])} s in the future").view_of())
 }
 
 /// Set owner, mode and time by name. For what can't be opened, or needn't be.
@@ -278,7 +278,7 @@ pub fn symlink(r: Rules, path: [u8], base: u64, target: [u8], w: Wanted) needs {
 }
 
 pub fn cannot_link(what: str, name: [u8], target: [u8], e: std.os.Errno) needs { btar.report.Report, btar.sys.Sys } {
-    let out = btar.report.about("", name, ": Cannot $what to ")
+    let out = btar.report.about(name, ": Cannot $what to ")
     btar.report.Report.push_quoted(mut out, target)
     out.push_str(": ")
     out.push_str(btar.sys.message(e.code))
@@ -387,7 +387,7 @@ pub fn directory(r: Rules, path: [u8], base: u64, w: Wanted) -> Made needs { Pla
                 if !r.recursive_unlink && !(r.existing is .KeepNewer | .UnlinkFirst) { return .Old }
                 let gone = try { remove(r, path)?; true } catch { std.os.Errno { .. } => false }
                 if gone && tries < 3 { tries += 1; continue }
-                btar.report.failure(btar.report.about("", shown_trimmed(path, base), ": Unexpected inconsistency when making directory").view_of())
+                btar.report.failure(btar.report.about(shown_trimmed(path, base), ": Unexpected inconsistency when making directory").view_of())
                 return .Nothing
             }
             if kind == 0o120000 && r.keep_directory_symlink {

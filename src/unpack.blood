@@ -208,7 +208,7 @@ priv fn Unpacker.hand_out(mut u: Unpacker, mut into: [u8]) -> u64 {
 
 /// Say what is wrong with the data. That's where it ends.
 priv fn Unpacker.complain(mut u: Unpacker, what: str) needs { btar.report.Report } {
-    btar.report.failure(btar.report.about("", u.name, ": $what").view_of())
+    btar.report.failure(btar.report.about(u.name, ": $what").view_of())
     u.failed = true
     u.phase = .Over
 }

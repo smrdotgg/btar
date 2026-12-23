@@ -1,0 +1,39 @@
+/// Reading an archive again that was just written, to see whether it's like the files it's made from.
+namespace btar.verify
+
+pub bundle Verifying = { btar.pour.Pouring, std.tasks.Tasks }
+
+/// Complain if the archive can't be read again.
+pub fn possible(o: btar.options.Options) needs { btar.report.Report } fails { btar.report.Stop } {
+    if o.verify && std.bytes.eq(btar.archive.name(o), b"-") { fail btar.report.fatal(b"Cannot verify stdin/stdout archive") }
+}
+
+/// Compare the archive that `o` had made or changed. False if anything's different. `shortened` tells
+/// whether names in it lack their first part.
+pub fn verify(o: btar.options.Options, tally: btar.checkpoint.Tally, shortened: bool) -> bool needs { Verifying } fails { btar.report.Stop } {
+    let changed = o.transforms.len() > 0
+    if shortened { btar.report.note(b"Archive contains file names with leading prefixes removed.") }
+    if changed { btar.report.note(b"Archive contains transformed file names.") }
+    if shortened || changed { btar.report.note(b"Verification may fail to locate original files.") }
+    // Names are looked up where the last `-C` leads to, as with GNU tar.
+    let items: Vec<btar.options.Item> = []
+    for i in o.items { if i is .Directory { path } { items.push(.Directory { path: path.clone() }) } }
+    let all = btar.options.Options {
+        mode: .Compare, archives: o.archives.clone(), items, blocking: o.blocking, verify: true, dereference: o.dereference, access_time: o.access_time,
+        numeric_owner: o.numeric_owner, absolute_names: o.absolute_names, verbose: o.verbose, block_number: o.block_number, full_time: o.full_time, utc: o.utc,
+        warnings: o.warnings, quoting: o.quoting.clone(),
+    }
+    let same = Shared.new_atomic<bool>(true)
+    let stop: Option<btar.report.Stop> = .None
+    provide { btar.report.Report.Judge(same.share()) } {
+        try {
+            let source = btar.source.open(btar.archive.name(o), all)?
+            source.tally = tally.again()
+            btar.extract.extract(all, source, std.time.wall_ns())?
+        } catch { e => stop = .Some(e) }
+    }
+    let good = same.with { s => s.load(.Relaxed) }
+    same.release_atomic()
+    if stop is .Some(e) { fail e }
+    good
+}

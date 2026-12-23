@@ -154,6 +154,8 @@ pub linear struct Board {
     priv waiting: std.sync.Atomic<u64>
     priv workers: std.sync.Atomic<u64>
     priv budget: u64
+    /// When files with several names were last read before us, by device and number.
+    priv times: std.sync.Mutex<Map<(u64, u64), std.os.Timespec>>
 }
 
 /// What the writer has to do next.
@@ -193,11 +195,26 @@ pub fn Board.new(move first: Vec<Part>, budget: u64) -> Board {
         waiting: std.sync.Atomic.new(waiting),
         workers: std.sync.Atomic.new(0u64),
         budget,
+        times: std.sync.Mutex.new(Map.new()),
+    }
+}
+
+/// When the file that `st` is about was last read before us. Somebody else may be reading it by another
+/// name, and nobody does before asking here.
+pub fn Board.read_before(b: Board, st: std.sys.CStat) -> std.os.Timespec {
+    let now = std.sys.stat_atime(st)
+    if std.sys.stat_nlink(st) < 2 { return now }
+    b.times.with { mut all =>
+        let own = (std.sys.stat_dev(st), std.sys.stat_ino(st))
+        if all.index_of_opt(own) is .Some(i) { return all.values_view()[i] }
+        all.insert(own, now)
+        now
     }
 }
 
 pub fn Board.release(move b: Board) {
-    let Board { all, work: _, ready: _, waiting: _, workers: _, budget: _ } = move b
+    let Board { all, work: _, ready: _, waiting: _, workers: _, budget: _, times } = move b
+    let _ = times.into_inner()
     let _ = all.into_inner()
 }
 

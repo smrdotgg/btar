@@ -210,7 +210,7 @@ priv fn Walker.shown(w: Walker, s: Spot) -> [u8] from { w } { w.path[s.base..w.p
 priv fn Walker.about(w: Walker, s: Spot, text: str) -> Vec<u8> needs { btar.report.Report } {
     let name = w.shown(s)
     let out = std.bytes.Bytes.new()
-    btar.report.Report.push_name(mut out, name)
+    btar.report.Report.push_subject(mut out, name)
     out.push_str(": ")
     out.push_str(text)
     out.view_of().to_vec()
@@ -245,7 +245,7 @@ priv fn Walker.items(mut w: Walker, job: Job, b: btar.board.Board, from: u64, to
                 let here = btar.sys.cpath(job.bases[job.base_of[i].to_u64()])
                 let fd = try { open_directory(btar.sys.AT_FDCWD, here, true, 0)? } catch {
                     e => {
-                        let text = btar.report.about("", path, ": Cannot open: ${btar.sys.message(e.code)}")
+                        let text = btar.report.about(path, ": Cannot open: ${btar.sys.message(e.code)}")
                         w.say(.Failure, text.view_of().to_vec())
                         w.say(.Failure, std.bytes.of_str("Error is not recoverable: exiting now"))
                         w.events.push(.Stop)
@@ -566,8 +566,10 @@ priv fn Walker.regular(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, n
     }
     let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | quiet(job) | (if job.options.dereference { 0 } else { std.os.o_nofollow() })
     let fd = try { btar.sys.Sys.openat(dir, name, flags, 0)? } catch { e => { w.unusable(job, "open", e, s); return } }
+    // When it was last read before us, if that is to be put back.
+    let before: Option<std.os.Timespec> = .None
     let handed = false
-    defer if !handed { btar.sys.close(fd) }
+    defer if !handed { if before is .Some(a) { btar.sys.touch_access(fd, a) }; btar.sys.close(fd) }
     if w.out.room() < READ + HEADER { w.flush(b, .None) }
     // The contents go where they belong if the header is as long as the last one.
     let from = w.out.len
@@ -575,14 +577,14 @@ priv fn Walker.regular(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, n
     let st = std.sys.zero_stat()
     let got: u64 = 0
     try {
-        if job.options.access_time is .Replace { let _ = std.os.Libc.fstat(fd, mut st)? }
+        if job.options.access_time is .Replace { let _ = std.os.Libc.fstat(fd, mut st)?; before = .Some(b.read_before(st)) }
         got = read_some(fd, mut w.out.data[from + head..from + head + READ])?
         if !(job.options.access_time is .Replace) { let _ = std.os.Libc.fstat(fd, mut st)? }
     } catch { e => { w.unusable(job, "read", e, s); return } }
     if std.sys.stat_mode(st) & 0o170000 != 0o100000 { return }
     if w.unwanted(job, s, st) { return }
     let size = std.sys.stat_size(st).to_u64()
-    if job.options.sparse && std.sys.stat_blocks(st).to_u64() < (size + 511) / 512 { handed = w.sparse(job, b, fd, st, s); return }
+    if job.options.sparse && std.sys.stat_blocks(st).to_u64() < (size + 511) / 512 { handed = w.sparse(job, b, fd, st, before, s); return }
     if !w.member(job, s, st, '0', size, [], []) { return }
     let changed = false
     if got == size && std.sys.stat_ctime(st).sec >= job.settled {
@@ -604,7 +606,7 @@ priv fn Walker.regular(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, n
         let c = std.sys.stat_ctime(st)
         handed = true
         if job.options.remove_files { w.remove(false) }
-        w.flush(b, .Some(btar.board.Contents { fd, size, runs: [btar.board.Run { at: 0, len: size }], shown: w.shown(s).to_vec(), changed: btar.dates.Time { sec: c.sec, nsec: c.nsec }, accessed: accessed(job, st) }))
+        w.flush(b, .Some(btar.board.Contents { fd, size, runs: [btar.board.Run { at: 0, len: size }], shown: w.shown(s).to_vec(), changed: btar.dates.Time { sec: c.sec, nsec: c.nsec }, accessed: before }))
         return
     }
     w.out.len += got
@@ -614,23 +616,17 @@ priv fn Walker.regular(mut w: Walker, job: Job, b: btar.board.Board, dir: i32, n
     w.stored_file(job, fd, st, s, changed)
 }
 
-/// When the file was last read before us, if that is to be put back.
-priv fn accessed(job: Job, st: std.sys.CStat) -> Option<std.os.Timespec> {
-    if job.options.access_time is .Replace { .Some(std.sys.stat_atime(st)) } else { .None }
-}
-
 /// What's left to do about a file that is in the archive now.
 priv fn Walker.stored_file(mut w: Walker, job: Job, fd: i32, st: std.sys.CStat, s: Spot, changed: bool) needs { Files } {
     if changed {
         let text = if job.options.warnings & btar.warnings.FILE_CHANGED != 0 { w.about(s, "file changed as we read it") } else { [] }
         w.say(.Differs, text)
     }
-    if accessed(job, st) is .Some(a) { btar.sys.touch_access(fd, a) }
     if job.options.remove_files { w.remove(false) }
 }
 
 /// A file with holes, which are left out. Returns whether the writer has `fd` now.
-priv fn Walker.sparse(mut w: Walker, job: Job, b: btar.board.Board, fd: i32, st: std.sys.CStat, s: Spot) -> bool needs { Files } {
+priv fn Walker.sparse(mut w: Walker, job: Job, b: btar.board.Board, fd: i32, st: std.sys.CStat, before: Option<std.os.Timespec>, s: Spot) -> bool needs { Files } {
     let size = std.sys.stat_size(st).to_u64()
     let runs = try { btar.holes.runs(fd, size, job.options.holes_by_reading)? } catch { e => { w.unusable(job, "read", e, s); return false } }
     if !w.member(job, s, st, '0', size, [], runs) { return false }
@@ -643,7 +639,7 @@ priv fn Walker.sparse(mut w: Walker, job: Job, b: btar.board.Board, fd: i32, st:
         w.link(job, s, st, '0', size, [], from)
         let c = std.sys.stat_ctime(st)
         if job.options.remove_files { w.remove(false) }
-        w.flush(b, .Some(btar.board.Contents { fd, size, runs, shown: w.shown(s).to_vec(), changed: btar.dates.Time { sec: c.sec, nsec: c.nsec }, accessed: accessed(job, st) }))
+        w.flush(b, .Some(btar.board.Contents { fd, size, runs, shown: w.shown(s).to_vec(), changed: btar.dates.Time { sec: c.sec, nsec: c.nsec }, accessed: before }))
         return true
     }
     if w.out.room() < w.head.len + stored + 512 { w.flush(b, .None) }

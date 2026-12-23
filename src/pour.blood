@@ -7,7 +7,7 @@ pub fn pour(mut p: btar.plan.Planner, o: btar.options.Options) needs { Pouring }
     let environment = if o.to_command.is_some() && !o.to_stdout { btar.child.survive_closed_pipes(); btar.child.environment() } else { [] }
     while p.advance()? {
         if p.m.is_file() {
-            if p.m.sparse && !p.sparse_fits() { btar.report.failure(btar.report.about("", p.m.name, ": malformed sparse archive member").view_of()) } else {
+            if p.m.sparse && !p.sparse_fits() { btar.report.failure(btar.report.plainly(p.m.name, ": invalid sparse archive member").view_of()) } else {
                 p.cast()
                 btar.report.Report.flush()
                 if o.to_command is .Some(c) && !o.to_stdout { feed(mut p, o, c, environment)? } else { let _ = give(mut p, 1)? }

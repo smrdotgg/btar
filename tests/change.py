@@ -66,6 +66,7 @@ CASES += [("big", [["--delete", "-f", "A", "1"]]), ("big", [["--delete", "-f", "
 # What GNU tar makes of several is no use, as it has marks for the end in between.
 for one in ["old-gnu", "old-pax", "empty", "zeros", "noend", "label", "links", "mixed-pax", "none", "stale"]:
     CASES += [(one, [["-Af", "A", "../" + other + ".tar"]]) for other in ("old-gnu", "old-pax", "twice", "links", "big", "zeros", "empty", "noend", "nope", "global", "long")]
+CASES += [("old-gnu", [["-rvWf", "A", "small"]]), ("old-gnu", [["-uvWf", "A", "small"]]), ("old-gnu", [["-rWf", "A", "--transform=s,s,z,", "small"]]), ("links", [["-rvWf", "A", "small"]]), ("old-gnu", [["-AvWf", "A", "../links.tar"]]), ("none", [["-rvvWf", "A", "small"]])]
 CASES += [("old-gnu", [["-Af", "A"]]), ("old-gnu", [["-Af", "A", "nope"]]), ("old-gnu", [["-Af", "A", "-C", "small", "../../twice.tar"]]), ("pack.gz", [["-Af", "A", "../twice.tar"]]), ("old-gnu", [["-Avvf", "A", "../twice.tar"]])]
 if sys.platform == "darwin":
     # There, GNU tar has the kind of file in the mode of this format.

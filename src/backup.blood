@@ -16,7 +16,7 @@ pub fn move_away(r: btar.place.Rules, path: [u8], base: u64) -> bool needs { bta
     let failed = try { let _ = btar.sys.Sys.renameat(btar.sys.AT_FDCWD, path, btar.sys.AT_FDCWD, new)?; Option<std.os.Errno>.None } catch { e => .Some(e) }
     if failed is .Some(e) {
         btar.place.cannot_link("rename", shown_old, shown_new, e)
-        btar.report.failure(btar.report.about("", shown_old, ": Was unable to backup this file: ${btar.sys.message(e.code)}").view_of())
+        btar.report.failure(btar.report.about(shown_old, ": Was unable to backup this file: ${btar.sys.message(e.code)}").view_of())
         return false
     }
     if r.verbose > 0 {

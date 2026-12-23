@@ -82,7 +82,7 @@ pub struct Reader {
 }
 
 pub fn Reader.new(move source: btar.source.Source, o: btar.options.Options) -> Reader needs { btar.report.Report } {
-    source.tally = btar.checkpoint.Tally.new(o)
+    if !source.tally.on() { source.tally = btar.checkpoint.Tally.new(o) }
     // GNU tar starts over when it finds that the archive is compressed.
     if source.guessed { source.tally.missed(0) }
     Reader {
@@ -521,12 +521,12 @@ priv fn Reader.sparse_map(mut r: Reader, h: [u8], mut m: Member) needs { Reading
     let v: u64 = 0
     let used: u64 = 0
     loop {
-        if used >= m.stored || !r.source.need(BLOCK)? { fail btar.report.fatal(btar.report.about("", m.name, ": numeric overflow in sparse archive member").view_of()) }
+        if used >= m.stored || !r.source.need(BLOCK)? { fail btar.report.fatal(btar.report.plainly(m.name, ": numeric overflow in sparse archive member").view_of()) }
         let done = false
         for i in 0..BLOCK {
             let c = r.source.data[r.source.at + i]
             if c >= '0' && c <= '9' { v = v * 10 + (c - '0').to_u64(); continue }
-            if c != 10 { fail btar.report.fatal(btar.report.about("", m.name, ": malformed sparse archive member").view_of()) }
+            if c != 10 { fail btar.report.fatal(btar.report.plainly(m.name, ": malformed sparse archive member").view_of()) }
             if count is .None { count = .Some(v) } else { numbers.push(v) }
             v = 0
             if count is .Some(n) { if numbers.len() == 2 * n { done = true; break } }

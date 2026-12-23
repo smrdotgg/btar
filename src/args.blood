@@ -579,7 +579,7 @@ priv fn name_for(id: u64, group: bool) -> Vec<u8> needs { btar.sys.Sys } {
 
 /// Read `--owner-map` or `--group-map`.
 priv fn read_map(path: Vec<u8>, group: bool, mut into: Vec<btar.options.Mapping>) needs { btar.report.Report, btar.sys.Sys, std.os.Libc } fails { btar.report.Stop } {
-    let data = read_list(path)?
+    let data = read_list(path, "open")?
     let n: u64 = 0
     for line in lines(data, 10) {
         n += 1
@@ -605,9 +605,10 @@ priv fn read_map(path: Vec<u8>, group: bool, mut into: Vec<btar.options.Mapping>
 }
 
 /// All of a list of names, or of standard input for `-`.
-priv fn read_list(path: Vec<u8>) -> Vec<u8> needs { btar.report.Report, btar.sys.Sys, std.os.Libc } fails { btar.report.Stop } {
+/// All of a file. Without it, there's no going on. `what` is what GNU tar says it can't do then.
+priv fn read_list(path: Vec<u8>, what: str) -> Vec<u8> needs { btar.report.Report, btar.sys.Sys, std.os.Libc } fails { btar.report.Stop } {
     try { btar.sys.read_file(path)? } catch {
-        e => { btar.report.cannot("stat", path, e); btar.report.failure(b"Error is not recoverable: exiting now"); fail btar.report.Stop { code: 2 } }
+        e => { btar.report.cannot(what, path, e); btar.report.failure(b"Error is not recoverable: exiting now"); fail btar.report.Stop { code: 2 } }
     }
 }
 
@@ -631,7 +632,7 @@ priv fn Parser.files_from(mut p: Parser, path: Vec<u8>) needs { btar.report.Repo
             return
         }
     }
-    let data = read_list(path)?
+    let data = read_list(path, "stat")?
     p.listed = true
     p.lists.push(path.clone())
     let nul = p.nul
@@ -717,7 +718,7 @@ priv fn Parser.option(mut p: Parser, name: str, given: Option<Vec<u8>>, shown: s
         "exclude-from" => {
             p.dangle("--exclude-from", given)
             let data = try { btar.sys.read_file(v)? } catch {
-                e => fail btar.report.fatal(btar.report.about("", v, ": ${btar.sys.message(e.code)}").view_of()),
+                e => fail btar.report.fatal(btar.report.about(v, ": ${btar.sys.message(e.code)}").view_of()),
             }
             for l in lines(data, 10) {
                 let end = l.len()
@@ -1027,7 +1028,7 @@ priv fn Parser.finish(mut p: Parser) needs { btar.report.Report, btar.sys.Sys, s
     if p.o.verify {
         if p.o.multi_volume { fail usage(b"Cannot verify multi-volume archives") }
         if packed { fail usage(b"Cannot verify compressed archives") }
-        if !(m is .Create | .Append | .Update | .Delete) { fail usage("'--verify' cannot be used with '${letter(m)}'") }
+        if !(m is .Create | .Append | .Update | .Concatenate | .Delete) { fail usage("'--verify' cannot be used with '${letter(m)}'") }
     }
     if packed {
         if p.o.multi_volume { fail usage(b"Cannot use multi-volume compressed archives") }

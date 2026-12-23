@@ -38,7 +38,7 @@ pub fn list(o: btar.options.Options, move source: btar.source.Source, started: i
             btar.report.Report.print(out.view_of())
         } else {
             if picker.done(m.name) { early = true; break }
-            if o.show_omitted && m.meta.kind == '5' { btar.report.note(btar.report.about("", m.name[0..btar.names.trimmed(m.name)], ": Omitting").view_of()) }
+            if o.show_omitted && m.meta.kind == '5' { btar.report.note(btar.report.about(m.name[0..btar.names.trimmed(m.name)], ": Omitting").view_of()) }
         }
         r.pass(m)?
     }

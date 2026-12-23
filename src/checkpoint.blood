@@ -72,6 +72,9 @@ pub struct Tally {
 
 pub fn Tally.new(o: btar.options.Options) -> Tally { Tally { every: o.checkpoint, signal: o.totals_signal ?? 0, record: o.blocking * 512, format: o.format } }
 
+/// The same, for reading what was just written from its start.
+pub fn Tally.again(t: Tally) -> Tally { Tally { next: 0, ..t } }
+
 /// Whether anyone wants to know.
 @inline
 pub fn Tally.on(t: Tally) -> bool { t.every > 0 || t.signal > 0 }

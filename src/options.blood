@@ -7,6 +7,8 @@ pub enum Mode { None, Create, Extract, List, Append, Update, Concatenate, Delete
 @derive(Copy, Eq)
 pub enum Format { Default, V7, OldGnu, Ustar, Gnu, Pax }
 
+priv fn by_reading() -> bool { !std.os.linux() }
+
 /// What programs are told about it.
 pub fn format_name(f: Format) -> str { match f { .V7 => "v7", .Ustar => "ustar", .Pax => "posix", _ => "gnu" } }
 
@@ -109,7 +111,8 @@ pub struct Options {
     pub sparse: bool = false
     pub sparse_major: u64 = 1
     pub sparse_minor: u64 = 0
-    pub holes_by_reading: bool = false
+    /// Elsewhere, file systems aren't as exact about their holes as Linux.
+    pub holes_by_reading: bool = by_reading()
     pub incremental: bool = false
     pub snapshot: Option<Vec<u8>> = .None
     pub level: Option<u64> = .None

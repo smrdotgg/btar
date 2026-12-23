@@ -261,7 +261,7 @@ def difference(a, b):
 
 
 # With these, GNU tar takes what follows for the contents of the file.
-BETTER = {n: ({"g"}, b"tar: s: malformed sparse archive member\ntar: Exiting with failure status due to previous errors\n", 2) for n in ("sparsebad", "sparsebig")}
+BETTER = {n: ({"g"}, b"tar: s: invalid sparse archive member\ntar: Exiting with failure status due to previous errors\n", 2) for n in ("sparsebad", "sparsebig")}
 
 
 def check(job):

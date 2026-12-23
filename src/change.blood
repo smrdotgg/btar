@@ -1,7 +1,7 @@
 /// Changing archives that are there already.
 namespace btar.change
 
-pub bundle Changing = { btar.create.Making, btar.unpack.Unpacking, std.sys.Env, std.sys.Clock, std.tasks.Tasks }
+pub bundle Changing = { btar.create.Making, btar.unpack.Unpacking, btar.verify.Verifying }
 
 const BLOCK: u64 = 512
 /// As much as is moved in one go.
@@ -172,6 +172,7 @@ priv fn Target.carry(mut t: Target, mut r: btar.members.Reader, m: btar.members.
 
 /// Take members out of an archive.
 pub fn delete(move o: btar.options.Options) needs { Changing } fails { btar.report.Stop } {
+    btar.verify.possible(o)?
     let started = std.time.wall_ns()
     // GNU tar has no eye for these here.
     o.exclude = []
@@ -223,6 +224,7 @@ pub fn delete(move o: btar.options.Options) needs { Changing } fails { btar.repo
         }
     }
     picker.report()
+    if o.verify { let _ = btar.verify.verify(o, t.tally, false)? }
     if o.totals {
         let ns = std.time.wall_ns() - started
         btar.totals.say("read", read, ns)
@@ -269,6 +271,7 @@ pub fn concatenate(move o: btar.options.Options) needs { Changing } fails { btar
     } catch { btar.report.Stop { code } => .Some(btar.report.Stop { code }) }
     if t.at > end || t.waiting.len() > 0 || end == 0 { t.finish()? }
     if failed is .Some(f) { fail f }
+    if o.verify { let _ = btar.verify.verify(o, t.tally, false)? }
     if o.totals { btar.totals.say("written", t.at - end / t.record * t.record, std.time.wall_ns() - started) }
 }
 

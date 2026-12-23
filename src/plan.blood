@@ -176,7 +176,7 @@ pub fn Planner.step(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.E
             p.turn()
             p.hear(log)
             if !(next is .Member) {
-                if p.o.block_number { p.blocks(next) }
+                if p.o.block_number && !p.o.verify { p.blocks(next) }
                 p.hear(log)
                 return .End
             }
@@ -285,14 +285,14 @@ priv fn Planner.choose(mut p: Planner) -> bool needs { Planning } fails { btar.r
     p.link.clear()
     if kind == 'V' { p.name.push_bytes(p.m.name) } else {
         let .Some(b) = p.picker.pick(p.m) else {
-            if p.o.show_omitted && kind == '5' { btar.report.note(btar.report.about("", p.m.name[0..btar.names.trimmed(p.m.name)], ": Omitting").view_of()) }
+            if p.o.show_omitted && kind == '5' { btar.report.note(btar.report.about(p.m.name[0..btar.names.trimmed(p.m.name)], ": Omitting").view_of()) }
             return false
         }
         base = b
         if !p.entered[b.to_u64()] { p.picker.check(b)?; p.entered[b.to_u64()] = true; p.alias = p.alias || p.at != b && p.at != 0 }
         p.namer.member(p.m.name, mut p.name)
         if !p.o.absolute_names && !(p.o.mode is .Compare) && has_dots(p.m.name) {
-            btar.report.failure(btar.report.about("", p.m.name, ": Member name contains '..'").view_of())
+            btar.report.failure(btar.report.about(p.m.name, ": Member name contains '..'").view_of())
             return false
         }
         // What's left of a name after its first parts isn't meant to be absolute.
@@ -304,9 +304,10 @@ priv fn Planner.choose(mut p: Planner) -> bool needs { Planning } fails { btar.r
     p.at = base
     if p.o.verbose > 0 {
         let out = std.bytes.Bytes.new()
+        if p.o.verify { out.push_str("Verify ") }
         p.lister.push(mut out, btar.listing.Line {
             meta: p.m.meta, user: p.m.user.clone(), group: p.m.group.clone(), name: if p.o.show_transformed { p.name.clone() } else { p.m.name.clone() },
-            link: p.link.clone(), block: p.m.header_at / BLOCK + 1, offset: p.m.offset,
+            link: p.link.clone(), block: p.m.header_at / BLOCK + (if p.o.verify { 0 } else { 1 }), offset: p.m.offset,
         })
         btar.report.Report.print(out.view_of())
         if p.lister.long && p.lister.indent() != p.job.indent {
@@ -317,7 +318,7 @@ priv fn Planner.choose(mut p: Planner) -> bool needs { Planning } fails { btar.r
     }
     if kind == 'V' { return false }
     if kind == 'M' && !(p.o.mode is .Compare) {
-        btar.report.failure(btar.report.about("", p.m.name, ": Cannot extract -- file is continued from another volume").view_of())
+        btar.report.failure(btar.report.about(p.m.name, ": Cannot extract -- file is continued from another volume").view_of())
         return false
     }
     if p.o.top_level is .Some(top) {
@@ -451,7 +452,7 @@ priv fn Planner.deal(mut p: Planner, log: Shared<std.sync.Mutex<Vec<btar.report.
         '3' | '4' | '6' => p.job.tasks.push(btar.crew.Task { what: .Node, path: add(mut p.job.text, path), major: (p.m.meta.major & 0xffff_ffff).to_u32(), minor: (p.m.meta.minor & 0xffff_ffff).to_u32(), ..t }),
         _ => {
             if p.m.sparse && !p.sparse_fits() {
-                btar.report.failure(btar.report.about("", p.m.name, ": malformed sparse archive member").view_of())
+                btar.report.failure(btar.report.plainly(p.m.name, ": invalid sparse archive member").view_of())
                 return true
             }
             if clear { p.begin(path, base, k.own, wanted, far); return true }
@@ -519,7 +520,7 @@ priv fn Planner.check(mut p: Planner, far: bool, stream: bool) needs { Planning 
     if kind == '5' || kind == 'D' { path.truncate(btar.names.trimmed(path)) }
     path.push(0)
     if p.m.sparse && !p.sparse_fits() {
-        btar.report.failure(btar.report.about("", p.m.name, ": malformed sparse archive member").view_of())
+        btar.report.failure(btar.report.plainly(p.m.name, ": invalid sparse archive member").view_of())
         return
     }
     if stream { p.watch(path, t)?; return }
@@ -779,7 +780,7 @@ pub fn Planner.cast(mut p: Planner) needs { btar.report.Report } {
         p.said_contiguous = true
     } else if p.o.warnings & btar.warnings.UNKNOWN_CAST != 0 {
         // GNU tar takes this for an error when it compares.
-        btar.report.Report.say(if compare { .Failure } else { .Note }, btar.report.about("", p.name, ": Unknown file type '${std.text.from_utf8_lossy([kind])}', ${if compare { "diffed" } else { "extracted" }} as normal file").view_of())
+        btar.report.Report.say(if compare { .Failure } else { .Note }, btar.report.about(p.name, ": Unknown file type '${std.text.from_utf8_lossy([kind])}', ${if compare { "diffed" } else { "extracted" }} as normal file").view_of())
     }
 }
 

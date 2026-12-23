@@ -147,12 +147,12 @@ pub fn Writer.push(w: Writer, mut out: btar.buffer.Buffer, m: Meta, n: Names, re
         .Pax => w.extended(mut out, m, n, records),
         .Ustar => if n.member.len() > 100 { split = split_at(n.member)? },
         .V7 => if n.member.len() > 99 {
-            fail Refused { why: btar.report.about("", n.member, ": file name is too long (max 99); not dumped").view_of().to_vec() }
+            fail Refused { why: btar.report.about(n.member, ": file name is too long (max 99); not dumped").view_of().to_vec() }
         },
     }
     let complaint: Vec<u8> = []
     if w.format is .Ustar | .V7 && n.link.len() > 100 {
-        complaint = btar.report.about("", n.link, ": link name is too long; not dumped").view_of().to_vec()
+        complaint = btar.report.about(n.link, ": link name is too long; not dumped").view_of().to_vec()
     }
     let at = block(mut out)
     let h = out.data.slice_mut(at, at + BLOCK)
@@ -316,7 +316,7 @@ priv fn split_at(name: [u8]) -> u64 needs { btar.report.Report } fails { Refused
         }
     }
     let why = if name.len() > 256 { ": file name is too long (max 256); not dumped" } else { ": file name is too long (cannot be split); not dumped" }
-    fail Refused { why: btar.report.about("", name, why).view_of().to_vec() }
+    fail Refused { why: btar.report.about(name, why).view_of().to_vec() }
 }
 
 priv fn is_ascii(s: [u8]) -> bool { std.bytes.is_ascii(s) }

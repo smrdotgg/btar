@@ -23,6 +23,8 @@ pub shareable service Report {
     /// How names are shown.
     fn style() -> btar.quote.Style;
     fn push_name(mut out: std.bytes.Bytes, name: [u8]);
+    /// A name with something said about it after a colon, so that it can't have a plain one itself.
+    fn push_subject(mut out: std.bytes.Bytes, name: [u8]);
     /// `text` in the quotes of the locale.
     fn push_quoted(mut out: std.bytes.Bytes, text: [u8]);
     /// Say where to read about options: under this program's name, or as `getopt` does.
@@ -74,6 +76,13 @@ pub layer Report.Terminal(move program: Vec<u8>, move quoting: btar.quote.Quotin
     fn once(number: u64, text: [u8]) { speak(program, status, voice, .Failure, text) }
     fn style() -> btar.quote.Style { quoting.style }
     fn push_name(mut out: std.bytes.Bytes, name: [u8]) { quoting.push(mut out, name) }
+    fn push_subject(mut out: std.bytes.Bytes, name: [u8]) {
+        if std.bytes.find_byte(name, 0, name.len(), ':') == name.len() { quoting.push(mut out, name); return }
+        let q = quoting.clone()
+        q.never.retain { c => c != ':' }
+        if !q.also.contains(':') { q.also.push(':') }
+        q.push(mut out, name)
+    }
     fn push_quoted(mut out: std.bytes.Bytes, text: [u8]) { btar.quote.Quoting { style: .Locale, utf8: quoting.utf8 }.push(mut out, text) }
     fn hint(short: bool) {
         let from = if short && std.bytes.rfind_byte(program, '/') is .Some(slash) { slash + 1 } else { 0 }
@@ -108,6 +117,7 @@ pub layer Report.Recorder(move into: Shared<std.sync.Mutex<Vec<Event>>>): Report
     fn once(number: u64, text: [u8]) { into.with_mutex { mut v => v.push(.Once { number, text: text.to_vec() }) } }
     fn style() -> btar.quote.Style { Report.style() }
     fn push_name(mut out: std.bytes.Bytes, name: [u8]) { Report.push_name(mut out, name) }
+    fn push_subject(mut out: std.bytes.Bytes, name: [u8]) { Report.push_subject(mut out, name) }
     fn push_quoted(mut out: std.bytes.Bytes, text: [u8]) { Report.push_quoted(mut out, text) }
     fn hint(short: bool) { Report.hint(short) }
     fn program() -> str { Report.program() }
@@ -116,6 +126,26 @@ pub layer Report.Recorder(move into: Shared<std.sync.Mutex<Vec<Event>>>): Report
     fn flush() {}
     fn redirect(fd: i32) { Report.redirect(fd) }
     fn mark(m: btar.checkpoint.Mark) { if m.now { Report.mark(m) } else { into.with_mutex { mut v => v.push(.Mark { mark: m }) } } }
+}
+
+/// Remembers in `same` whether anything differed or went wrong.
+pub layer Report.Judge(move same: Shared<Atomic<bool>>): Report needs { Report } {
+    fn say(kind: Kind, text: [u8]) {
+        if kind != .Note { same.with { s => s.store(false, .Relaxed) } }
+        Report.say(kind, text)
+    }
+    fn once(number: u64, text: [u8]) { same.with { s => s.store(false, .Relaxed) }; Report.once(number, text) }
+    fn style() -> btar.quote.Style { Report.style() }
+    fn push_name(mut out: std.bytes.Bytes, name: [u8]) { Report.push_name(mut out, name) }
+    fn push_subject(mut out: std.bytes.Bytes, name: [u8]) { Report.push_subject(mut out, name) }
+    fn push_quoted(mut out: std.bytes.Bytes, text: [u8]) { Report.push_quoted(mut out, text) }
+    fn hint(short: bool) { Report.hint(short) }
+    fn program() -> str { Report.program() }
+    fn tell(text: str) { Report.tell(text) }
+    fn print(text: [u8]) { Report.print(text) }
+    fn flush() { Report.flush() }
+    fn redirect(fd: i32) { Report.redirect(fd) }
+    fn mark(m: btar.checkpoint.Mark) { Report.mark(m) }
 }
 
 /// Add to the last text, if nothing was said since.
@@ -150,10 +180,17 @@ priv fn raise(status: Atomic<u8>, kind: Kind) {
     }
 }
 
-/// `before`, a name as it's shown, and `after`.
-pub fn about(before: str, name: [u8], after: str) -> std.bytes.Bytes needs { Report } {
+/// A name and what there is to say about it.
+pub fn about(name: [u8], after: str) -> std.bytes.Bytes needs { Report } {
     let out = std.bytes.Bytes.new()
-    out.push_str(before)
+    Report.push_subject(mut out, name)
+    out.push_str(after)
+    out
+}
+
+/// The same where GNU tar leaves colons in names as they are.
+pub fn plainly(name: [u8], after: str) -> std.bytes.Bytes needs { Report } {
+    let out = std.bytes.Bytes.new()
     Report.push_name(mut out, name)
     out.push_str(after)
     out
@@ -169,7 +206,7 @@ pub fn failure(text: [u8]) needs { Report } { Report.say(.Failure, text) }
 pub fn cannot(what: str, name: [u8], e: std.os.Errno) needs { Report, btar.sys.Sys } { failure(failing(what, name, e).view_of()) }
 
 /// That text.
-pub fn failing(what: str, name: [u8], e: std.os.Errno) -> std.bytes.Bytes needs { Report, btar.sys.Sys } { about("", name, ": Cannot $what: ${btar.sys.message(e.code)}") }
+pub fn failing(what: str, name: [u8], e: std.os.Errno) -> std.bytes.Bytes needs { Report, btar.sys.Sys } { about(name, ": Cannot $what: ${btar.sys.message(e.code)}") }
 
 /// Say why, and that this is the end.
 pub fn fatal(text: [u8]) -> Stop needs { Report } {

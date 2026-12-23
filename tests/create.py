@@ -67,7 +67,9 @@ CASES += [["-cvf", "A"] + t + ["tags"] for t in TAGS] + [["-cf", "A", "--exclude
 
 
 CASES += [["-cvf", "A", "--sort=name", *o, *a] for o in (["--exclude-ignore=I"], ["--exclude-ignore-recursive=I"], ["--exclude-vcs-ignores"], ["--exclude-vcs-ignores", "--exclude-ignore=I", "--exclude=lib2"])
-          for a in (["ignored"], ["./ignored"], ["-C", "ignored", "."], ["-C", "ignored", "a", "d1", "lib2", "sub.3"], [".//ignored/."])]
+          for a in (["ignored"], ["./ignored"], ["-C", "ignored", "."], ["-C", "ignored", "a", "d1", "lib2", "sub.3"], [".//ignored/."])
+          # The GNU tar of Homebrew sees something else in such names.
+          if sys.platform != "darwin" or a != [".//ignored/."]]
 CASES += [["-cf", "A", "--exclude-ignore=I", "ignored"], ["-chvf", "A", "--exclude-ignore=I", "unignored/link"], ["-cf", "A", "tags", "--exclude-ignore=I"], ["-cf", "A", "tags", "--exclude-ignore-recursive=I"], ["-cf", "A", "tags", "--exclude-vcs-ignores"], ["-cPf", "A", "--exclude-vcs-ignores", "../w/ignored"]]
 CASES += [["-cvf", "A", "--sort=name", "--exclude-ignore=I", *("unignored/" + n for n in ns)] for ns in (["dangling", "loop", "link", "nul", "plain"], ["locked", "plain"])]
 CASES += [["-cvf", "A", "--exclude-ignore=I", "--no-recursion", "unignored/locked"], ["-cvf", "A", "--exclude-ignore=I", "tags", "unignored/directory"], ["-cvf", "A", "--exclude-ignore=I", "--exclude-tag-all=x", "unignored/directory/I"]]
@@ -77,6 +79,10 @@ HOLES = ["-C", "../holes", "sparse"]
 for f in ("--format=gnu", "--format=oldgnu", "--format=pax", "--sparse-version=0.1", "--sparse-version=0.0", "--sparse-version=3.7"):
     f = [f] if "format" in f else [f, "--format=pax"]
     CASES += [["-cSf", "A", *f, *HOLES], ["-cSvvRf", "A", *f, *HOLES], ["-cf", "A", "--hole-detection=raw", "--exclude=vast", *f, *HOLES], ["-cSf", "A", *f, "--transform=s,s,S/,g", *HOLES]]
+CASES += [["-cWf", "A", "mixed/links"], ["-cvWf", "A", "--sort=name", "mixed"], ["-cvvWf", "A", "--sort=name", "tags"], ["-cvWf", "A", "--format=pax", "--sort=name", "mixed"], ["-cWf", "-", "tags"], ["-cWf", "/dev/null", "tags"], ["-czWf", "A", "tags"],
+          ["-cvWf", "A", "-C", "tags", "plain", "-C", "..", "tags/plain"], ["-cvWf", "A", "--sort=name", "--transform=s,^t,zz,", "tags"], ["-cvWf", "A", "--transform=s,^t,zz,", "--show-transformed", "tags/plain"], ["-cWf", "A", "--transform=s,qq,zz,", "tags"],
+          ["-cvWf", "A", "../w/tags/plain"], ["-cvWPf", "A", "../w/tags/plain"], ["-cWf", "A", "--mtime=2020-01-01", "tags/plain"], ["-cvWf", "A", "--mode=0", "--owner=x:5", "--group=y:6", "tags/plain"], ["-cvWf", "A", "-V", "label", "tags/plain"],
+          ["-cvf", "A", "-V", "label", "tags/plain"], ["-cvvf", "A", "-V", "label", "--format=pax", "tags/plain"], ["-cWf", "A", "missing/x", "tags"], ["-cvWf", "A", "--index-file=INDEX", "tags/plain"], ["-cWf", "A", "--totals=USR1", "-T", "/dev/null"]]
 CASES += [["-cSf", "A", "--format=" + f, "tags"] for f in ("ustar", "v7")] + [
     ["-cSf", "A", "--atime-preserve", "-C", "../holes", "again"], ["-cf", "A", "--atime-preserve", "-C", "../holes", "again2/large", "again2/start"],
     ["-cSf", "A", "--hard-dereference", *HOLES], ["-cSf", "A", "--format=pax", "--pax-option=delete=GNU.sparse.*", *HOLES],

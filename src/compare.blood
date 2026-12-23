@@ -111,7 +111,7 @@ priv fn Eye.contents(mut e: Eye, r: btar.place.Rules, job: btar.crew.Job, t: bta
 
 /// Say what's different about a file.
 priv fn differs(path: [u8], base: u64, what: str) needs { btar.report.Report } {
-    btar.report.Report.print(btar.report.about("", path[base..path.len() - 1], ": $what\n").view_of())
+    btar.report.Report.print(btar.report.about(path[base..path.len() - 1], ": $what\n").view_of())
     btar.report.Report.say(.Differs, b"")
 }
 
@@ -126,7 +126,7 @@ pub fn Verdict.say(v: Verdict, path: [u8], base: u64) needs { btar.report.Report
 /// Say that a file can't be looked at. One that is missing is only different.
 priv fn unknown(path: [u8], base: u64, what: str, e: std.os.Errno) needs { btar.report.Report, btar.sys.Sys } {
     let name = path[base..path.len() - 1]
-    if e.code == std.os.ENOENT { btar.report.Report.say(.Differs, btar.report.about("", name, ": Warning: Cannot $what: ${btar.sys.message(e.code)}").view_of()) } else { btar.report.cannot(what, name, e) }
+    if e.code == std.os.ENOENT { btar.report.Report.say(.Differs, btar.report.about(name, ": Warning: Cannot $what: ${btar.sys.message(e.code)}").view_of()) } else { btar.report.cannot(what, name, e) }
 }
 
 priv fn look(r: btar.place.Rules, path: [u8], base: u64, mut st: std.sys.CStat) -> bool needs { btar.place.Placing } {
@@ -145,8 +145,8 @@ pub fn compare(mut e: Eye, r: btar.place.Rules, job: btar.crew.Job, t: btar.crew
             let other = std.sys.zero_stat()
             if !look(r, path, base, mut st) || !look(r, target, base, mut other) { return }
             if std.sys.stat_dev(st) != std.sys.stat_dev(other) || std.sys.stat_ino(st) != std.sys.stat_ino(other) {
-                let text = btar.report.about("", path[base..path.len() - 1], ": Not linked to ")
-                btar.report.Report.push_name(mut text, target[base..target.len() - 1])
+                let text = btar.report.about(path[base..path.len() - 1], ": Not linked to ")
+                btar.report.Report.push_subject(mut text, target[base..target.len() - 1])
                 text.push_byte('\n')
                 btar.report.Report.print(text.view_of())
                 btar.report.Report.say(.Differs, b"")
