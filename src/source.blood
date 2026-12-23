@@ -89,6 +89,8 @@ pub fn on(fd: i32, move far: Option<btar.far.Passage>, name: Vec<u8>, o: btar.op
     let st = std.sys.zero_stat()
     let _ = std.os.Libc.fstat(fd, mut st) ?? 0
     let regular = std.sys.stat_mode(st) & 0o170000 == 0o100000
+    // Whoever writes to a pipe should be able to get ahead, so that there's something to share out.
+    if std.sys.stat_mode(st) & 0o170000 == 0o010000 { btar.child.widen(fd) }
     // Standard input may not be at its start.
     let base: u64 = if fd == 0 && regular { (btar.sys.Sys.lseek(0, 0, 1) ?? 0).to_u64() } else { 0 }
     let s = Source { fd, name: name.clone(), record: o.blocking * 512, seekable: far is .None && (o.seek ?? regular), regular, ahead: base, data: [] }
@@ -131,6 +133,9 @@ priv fn Source.unpack(mut s: Source, coding: btar.options.Coding, program: Vec<u
     s.ended = false
     s.seekable = false
 }
+
+/// Whether btar decompresses the archive itself.
+pub fn Source.is_packed(s: Source) -> bool { s.unpacker.len() > 0 }
 
 /// Have the pump decode the archive, if that's worth it. This is what it needs for that.
 pub fn Source.hand_over(mut s: Source) -> Option<btar.unpack.Unpacker> needs { std.os.Libc } {

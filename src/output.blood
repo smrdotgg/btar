@@ -57,6 +57,7 @@ pub fn open(name: Vec<u8>, o: btar.options.Options, width: u64) -> Sink needs { 
         }
     }
     let standard = fd == 1
+    if standard { btar.child.widen(1) }
     if spread.len() == 0 && is_device(fd) {
         let way = try { btar.far.to_device(fd, o.far)? } catch { e => { btar.report.cannot("write", name, e); fail btar.report.gone() } }
         fd = way.fd

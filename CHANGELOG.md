@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- gzip archives from a pipe (`curl … | tar -xz`) are decompressed on all CPUs from the start, and
+  archives go to pipes in larger pieces.
+- Listing a small archive takes less time than before.
+
 ## 0.2.0
 
 - Archives of several volumes: `-M`, `-L`, `-F`, `--volno-file` and more than one `-f`.

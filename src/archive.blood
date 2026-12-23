@@ -8,7 +8,8 @@ pub fn open(o: btar.options.Options) needs { Opening } fails { btar.report.Stop 
     btar.report.Report.redirect(voice(o, if o.to_stdout { 2 } else { 1 })?)
     let started = std.time.wall_ns()
     let source = btar.source.open(name(o), o)?
-    let width = std.tasks.Tasks.width()
+    // Asking how many CPUs there are takes a while, so only do it where it matters.
+    let width: u64 = if source.is_packed() { std.tasks.Tasks.width() } else { 1 }
     let unpacker = if width > 1 { source.hand_over() } else { Option<btar.unpack.Unpacker>.None }
     if unpacker is .None { act(o, move source, started)?; return }
     let helpers = btar.mill.helpers_for(width)
